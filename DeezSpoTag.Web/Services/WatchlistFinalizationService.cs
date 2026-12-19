@@ -112,7 +112,9 @@ public sealed class WatchlistFinalizationService
             return WatchlistFinalizationOutcome.TemporaryFailure("Finalized audio is missing or not indexed in the library DB yet.");
         }
 
-        var notifications = await ResolveNotificationsAsync(item, payloadJson, cancellationToken);
+        var lookup = new FinalizationLookupContext(this);
+        await lookup.LoadPlaylistsAsync(cancellationToken);
+        var notifications = await ResolveNotificationsAsync(item, payloadJson, lookup, cancellationToken);
         if (notifications.Count == 0)
         {
             // ResolveNotificationsAsync already exhausted payload context, durable claims and
@@ -138,11 +140,9 @@ public sealed class WatchlistFinalizationService
 
         var localTrackId = selected.LocalTrackId;
         var identity = selected.Identity;
-        var watchedPlaylists = (await _libraryRepository.GetPlaylistWatchlistAsync(cancellationToken))
-            .Select(static playlist => $"{NormalizeSource(playlist.Source)}|{playlist.SourceId}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var watchedNotifications = notifications
-            .Where(notification => watchedPlaylists.Contains($"{NormalizeSource(notification.Source)}|{notification.PlaylistId}"))
+            .Where(notification => lookup.WatchedKeys.Contains(
+                PlaylistLookupKey(notification.Source, notification.PlaylistId)))
             .ToList();
         if (watchedNotifications.Count == 0)
         {
@@ -159,9 +159,19 @@ public sealed class WatchlistFinalizationService
             localTrackId > 0 ? localTrackId : null,
             selected.Paths,
             localTrackIds,
+            lookup,
             cancellationToken);
 
         var sent = 0;
+        var claimStatusByKey = (await _libraryRepository.GetPlaylistWatchDownloadClaimsAsync(
+                item.QueueUuid,
+                status: null,
+                cancellationToken))
+            .Where(static claim => !string.IsNullOrWhiteSpace(claim.Source)
+                && !string.IsNullOrWhiteSpace(claim.SourceId)
+                && !string.IsNullOrWhiteSpace(claim.TrackSourceId))
+            .GroupBy(ClaimIdentity, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static group => group.Key, static group => group.First().Status, StringComparer.OrdinalIgnoreCase);
         foreach (var notification in verified)
         {
             // Claim completion only. Finalization verifies the file against the library
@@ -169,25 +179,66 @@ public sealed class WatchlistFinalizationService
             // never request a reconciliation cycle: a finished download is not a reason
             // to re-fetch every monitored playlist. Target sync is recorded by the
             // verified library link / stored server ids, not here.
-            await _libraryRepository.UpdatePlaylistWatchDownloadClaimStatusAsync(
+            var updated = await _libraryRepository.UpdatePlaylistWatchDownloadClaimStatusAsync(
                 item.QueueUuid,
                 notification.Source,
                 notification.PlaylistId,
                 notification.TrackId,
                 "completed",
                 cancellationToken);
-            sent++;
+            // Count only what this call settled and keep the snapshot current: an update
+            // that matched no row while the matching claim is still unresolved must not be
+            // reported as sent, and a claim this call just completed must not keep the
+            // outbox incomplete through a stale snapshot.
+            var claimKey = NotificationIdentity(notification);
+            if (updated > 0)
+            {
+                claimStatusByKey[claimKey] = "completed";
+                sent++;
+            }
+            else if (!claimStatusByKey.TryGetValue(claimKey, out var claimStatus)
+                || !IsUnresolvedClaimStatus(claimStatus))
+            {
+                sent++;
+            }
         }
 
-        // The payload identity already verified against the downloaded file, so a
-        // candidate mismatch here is deterministic: retrying the same candidate
-        // cannot change the answer. Terminate immediately (track goes to review)
-        // instead of burning ten attempts over ~an hour while holding admission.
+        if (verified.Count == 0)
+        {
+            // The payload identity already verified against the downloaded file, so a
+            // candidate mismatch here is deterministic: retrying the same candidate
+            // cannot change the answer. Terminate immediately (track goes to review)
+            // instead of burning ten attempts over ~an hour while holding admission.
+            return WatchlistFinalizationOutcome.UnresolvedWork(
+                "Finalized audio identity does not match the monitored playlist track(s).");
+        }
+
+        // The single claim read above plus each successful update's refresh is the whole
+        // picture; re-reading here would only reintroduce a stale second snapshot.
+        var unresolvedClaims = claimStatusByKey.Values.Count(IsUnresolvedClaimStatus);
+        if (unresolvedClaims > 0)
+        {
+            // Completing the outbox row while claims remain pending would strand them
+            // forever: no later attempt would revisit this queue uuid.
+            return WatchlistFinalizationOutcome.UnresolvedWork(
+                $"{unresolvedClaims} watchlist download claim(s) for this finalized item remain unresolved.");
+        }
+
         return sent > 0
             ? WatchlistFinalizationOutcome.Completed(sent, "Finalized audio verified and reconciled.")
             : WatchlistFinalizationOutcome.UnresolvedWork(
                 "Finalized audio identity does not match the monitored playlist track(s).");
     }
+
+    private static bool IsUnresolvedClaimStatus(string? status)
+        => string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "processing", StringComparison.OrdinalIgnoreCase);
+
+    private static string ClaimIdentity(PlaylistWatchDownloadClaimDto claim)
+        => $"{NormalizeSource(claim.Source)}|{claim.SourceId.Trim()}|{claim.TrackSourceId.Trim()}";
+
+    private static string NotificationIdentity(WatchlistFinalizedNotification notification)
+        => $"{NormalizeSource(notification.Source)}|{notification.PlaylistId.Trim()}|{notification.TrackId.Trim()}";
 
     private async Task<List<WatchlistFinalizedNotification>> VerifyNotificationsAsync(
         IReadOnlyCollection<WatchlistFinalizedNotification> notifications,
@@ -195,51 +246,27 @@ public sealed class WatchlistFinalizationService
         long? localTrackId,
         IReadOnlyList<string> verifiedPaths,
         IReadOnlyDictionary<string, long> localTrackIdsByPath,
+        FinalizationLookupContext lookup,
         CancellationToken cancellationToken)
     {
         var verified = new List<WatchlistFinalizedNotification>(notifications.Count);
-        var playlists = (await _libraryRepository.GetPlaylistWatchlistAsync(cancellationToken))
-            .GroupBy(
-                static item => $"{NormalizeSource(item.Source)}|{item.SourceId}",
-                StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(
-                static group => group.Key,
-                static group => group.First(),
-                StringComparer.OrdinalIgnoreCase);
-        var candidatesByPlaylist = new Dictionary<string, IReadOnlyList<PlaylistTrackCandidate>>(
-            StringComparer.OrdinalIgnoreCase);
-        var missingByPlaylist = new Dictionary<string, IReadOnlyList<PlaylistWatchMissingTrackDto>>(
-            StringComparer.OrdinalIgnoreCase);
         foreach (var notification in notifications)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var playlistKey = $"{NormalizeSource(notification.Source)}|{notification.PlaylistId}";
-            playlists.TryGetValue(playlistKey, out var playlist);
-            if (!candidatesByPlaylist.TryGetValue(playlistKey, out var candidates))
-            {
-                candidates = playlist == null
-                    ? []
-                    : await TryGetPlaylistTrackCandidatesAsync(playlist, cancellationToken);
-                candidatesByPlaylist[playlistKey] = candidates;
-            }
-            var candidate = candidates.FirstOrDefault(item =>
-                string.Equals(item.TrackSourceId, notification.TrackId, StringComparison.OrdinalIgnoreCase));
+            var playlist = lookup.FindPlaylist(notification.Source, notification.PlaylistId);
+            var candidate = playlist == null
+                ? null
+                : await lookup.FindCandidateAsync(playlist, notification.TrackId, cancellationToken);
             if (candidate == null)
             {
                 // Artist-watch containers (and other cache misses) still have
                 // their monitored snapshot in the missing-track ledger; verify
                 // against it instead of flagging a review on a cache miss alone.
-                if (!missingByPlaylist.TryGetValue(playlistKey, out var missingTracks))
-                {
-                    missingTracks = await _libraryRepository.GetPlaylistWatchMissingTracksAsync(
-                        notification.Source,
-                        notification.PlaylistId,
-                        cancellationToken);
-                    missingByPlaylist[playlistKey] = missingTracks;
-                }
-
-                var missing = missingTracks.FirstOrDefault(item =>
-                    string.Equals(item.TrackSourceId, notification.TrackId, StringComparison.OrdinalIgnoreCase));
+                var missing = await lookup.FindMissingTrackAsync(
+                    notification.Source,
+                    notification.PlaylistId,
+                    notification.TrackId,
+                    cancellationToken);
                 if (missing != null)
                 {
                     candidate = new PlaylistTrackCandidate(
@@ -301,13 +328,14 @@ public sealed class WatchlistFinalizationService
                 // One review system: the same mismatch also routes the file into
                 // the Review tab (source = monitored candidate, candidate =
                 // finalized identity), exactly like an AutoTag flag.
-                TryRouteWatchlistReview(
+                await TryRouteWatchlistReviewAsync(
                     notification,
                     candidate,
                     effectiveIdentity,
                     effectiveLocalTrackId,
                     verifiedPaths,
-                    localTrackIdsByPath);
+                    localTrackIdsByPath,
+                    cancellationToken);
                 continue;
             }
 
@@ -350,13 +378,14 @@ public sealed class WatchlistFinalizationService
         return verifiedPaths.Count == 1 ? verifiedPaths[0] : null;
     }
 
-    private void TryRouteWatchlistReview(
+    private async Task TryRouteWatchlistReviewAsync(
         WatchlistFinalizedNotification notification,
         PlaylistTrackCandidate? candidate,
         FinalizedTrackIdentity effectiveIdentity,
         long? effectiveLocalTrackId,
         IReadOnlyList<string> verifiedPaths,
-        IReadOnlyDictionary<string, long> localTrackIdsByPath)
+        IReadOnlyDictionary<string, long> localTrackIdsByPath,
+        CancellationToken cancellationToken)
     {
         if (_reviewStore == null || _settingsService == null)
         {
@@ -430,23 +459,23 @@ public sealed class WatchlistFinalizationService
             reviewRoot,
             settings.DownloadLocation,
             _logger,
-            TryResolveReviewSourceRoots());
+            await TryResolveReviewSourceRootsAsync(cancellationToken));
     }
 
     /// <summary>
     /// Best-effort library folder roots for review routing, so a finalized file
     /// keeps its Artist/Album hierarchy (and artwork/sidecar bundle) in Review.
-    /// This routing helper is synchronous, hence the guarded synchronous folder
-    /// read; any failure falls back to the download root plus hierarchy
-    /// inference in the routing service.
+    /// Genuinely asynchronous: the previous guarded synchronous read could deadlock
+    /// a caller's context. Any failure falls back to the download root plus
+    /// hierarchy inference in the routing service.
     /// </summary>
-    private IReadOnlyList<string> TryResolveReviewSourceRoots()
+    private async Task<IReadOnlyList<string>> TryResolveReviewSourceRootsAsync(CancellationToken cancellationToken)
     {
         try
         {
             if (_libraryRepository is { IsConfigured: true })
             {
-                return _libraryRepository.GetFoldersAsync().GetAwaiter().GetResult()
+                return (await _libraryRepository.GetFoldersAsync(cancellationToken))
                     .Where(folder => folder.Enabled && !string.IsNullOrWhiteSpace(folder.RootPath))
                     .Select(folder => folder.RootPath)
                     .ToList();
@@ -593,6 +622,8 @@ public sealed class WatchlistFinalizationService
             .Select(static playlist => $"{NormalizeSource(playlist.Source)}|{playlist.SourceId}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var items = await _queueRepository.GetTasksAsync(cancellationToken: cancellationToken);
+        var lookup = new FinalizationLookupContext(this);
+        await lookup.LoadPlaylistsAsync(cancellationToken);
         var sent = 0;
         foreach (var item in items)
         {
@@ -602,7 +633,7 @@ public sealed class WatchlistFinalizationService
                 continue;
             }
 
-            var notifications = await ResolveNotificationsAsync(item, item.PayloadJson, cancellationToken);
+            var notifications = await ResolveNotificationsAsync(item, item.PayloadJson, lookup, cancellationToken);
             if (!notifications.Any(notification => playlistKeys.Contains(
                     $"{NormalizeSource(notification.Source)}|{notification.PlaylistId}")))
             {
@@ -623,6 +654,7 @@ public sealed class WatchlistFinalizationService
     private async Task<List<WatchlistFinalizedNotification>> ResolveNotificationsAsync(
         DownloadQueueItem item,
         string? payloadJson,
+        FinalizationLookupContext lookup,
         CancellationToken cancellationToken)
     {
         var notifications = new List<WatchlistFinalizedNotification>();
@@ -648,7 +680,7 @@ public sealed class WatchlistFinalizationService
                 claim.DestinationFolderId ?? item.DestinationFolderId));
         }
 
-        var inferred = await ResolveCrossPlaylistMatchesAsync(item, payloadJson, cancellationToken);
+        var inferred = await ResolveCrossPlaylistMatchesAsync(item, payloadJson, lookup, cancellationToken);
         notifications.AddRange(inferred);
 
         return notifications
@@ -666,6 +698,7 @@ public sealed class WatchlistFinalizationService
     private async Task<List<WatchlistFinalizedNotification>> ResolveCrossPlaylistMatchesAsync(
         DownloadQueueItem item,
         string? payloadJson,
+        FinalizationLookupContext lookup,
         CancellationToken cancellationToken)
     {
         var identity = BuildFinalizedTrackIdentity(item, payloadJson);
@@ -674,20 +707,20 @@ public sealed class WatchlistFinalizationService
             return new List<WatchlistFinalizedNotification>();
         }
 
-        var playlists = await _libraryRepository.GetPlaylistWatchlistAsync(cancellationToken);
-        if (playlists.Count == 0)
+        if (lookup.Playlists.Count == 0)
         {
             return new List<WatchlistFinalizedNotification>();
         }
 
         var results = new List<WatchlistFinalizedNotification>();
-        foreach (var playlist in playlists)
+        foreach (var playlist in lookup.Playlists)
         {
             cancellationToken.ThrowIfCancellationRequested();
             results.AddRange(await ResolveCrossPlaylistMatchesForPlaylistAsync(
                 playlist,
                 item.DestinationFolderId,
                 identity,
+                lookup,
                 cancellationToken));
         }
 
@@ -698,6 +731,7 @@ public sealed class WatchlistFinalizationService
         PlaylistWatchlistDto playlist,
         long? queueDestinationFolderId,
         FinalizedTrackIdentity identity,
+        FinalizationLookupContext lookup,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(playlist.Source) || string.IsNullOrWhiteSpace(playlist.SourceId))
@@ -705,7 +739,7 @@ public sealed class WatchlistFinalizationService
             return [];
         }
 
-        var candidates = await TryGetPlaylistTrackCandidatesAsync(playlist, cancellationToken);
+        var candidates = await lookup.GetCandidatesAsync(playlist, cancellationToken);
         if (candidates.Count == 0)
         {
             return [];
@@ -1155,6 +1189,131 @@ public sealed class WatchlistFinalizationService
 
         value = default;
         return false;
+    }
+
+    private static string PlaylistLookupKey(string source, string playlistId)
+        => $"{NormalizeSource(source)}|{playlistId}";
+
+    /// <summary>
+    /// Per-finalization lookup index. The watched playlist list is read once and each
+    /// playlist's cached candidates / missing-ledger rows are materialized once, indexed by
+    /// provider track id. Previously every stage re-read the same caches per notification,
+    /// which is O(finalized × playlists × cached tracks) across a pass.
+    /// </summary>
+    private sealed class FinalizationLookupContext(WatchlistFinalizationService owner)
+    {
+        private static readonly string[] ArtistWatchContainerSources = ["spotify", "apple", "deezer", "qobuz", "tidal"];
+        private readonly Dictionary<string, IReadOnlyList<PlaylistTrackCandidate>> _candidates =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, IReadOnlyDictionary<string, PlaylistTrackCandidate>> _candidateIndexes =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, IReadOnlyList<PlaylistWatchMissingTrackDto>> _missing =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, IReadOnlyDictionary<string, PlaylistWatchMissingTrackDto>> _missingIndexes =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PlaylistWatchlistDto> _playlistsByKey =
+            new(StringComparer.OrdinalIgnoreCase);
+        private bool _loaded;
+
+        public IReadOnlyList<PlaylistWatchlistDto> Playlists { get; private set; } = [];
+        public HashSet<string> WatchedKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public async Task LoadPlaylistsAsync(CancellationToken cancellationToken)
+        {
+            if (_loaded)
+            {
+                return;
+            }
+
+            Playlists = await owner._libraryRepository.GetPlaylistWatchlistAsync(cancellationToken);
+            foreach (var playlist in Playlists)
+            {
+                var key = PlaylistLookupKey(playlist.Source, playlist.SourceId);
+                WatchedKeys.Add(key);
+                _playlistsByKey.TryAdd(key, playlist);
+            }
+
+            // Artist discovery writes its tracks to the shared missing ledger under an
+            // "artist:{id}" container without creating a playlist_watchlist row. Those
+            // containers are still owned while the artist is watched, so they must not be
+            // filtered out as obsolete ownership.
+            foreach (var artist in await owner._libraryRepository.GetWatchlistAsync(cancellationToken))
+            {
+                var containerId = WatchlistEngine.BuildArtistWatchContainerId(artist.ArtistId);
+                foreach (var source in ArtistWatchContainerSources)
+                {
+                    WatchedKeys.Add(PlaylistLookupKey(source, containerId));
+                }
+            }
+
+            _loaded = true;
+        }
+
+        public PlaylistWatchlistDto? FindPlaylist(string source, string playlistId)
+            => _playlistsByKey.TryGetValue(PlaylistLookupKey(source, playlistId), out var playlist)
+                ? playlist
+                : null;
+
+        public async Task<IReadOnlyList<PlaylistTrackCandidate>> GetCandidatesAsync(
+            PlaylistWatchlistDto playlist,
+            CancellationToken cancellationToken)
+        {
+            var key = PlaylistLookupKey(playlist.Source, playlist.SourceId);
+            if (!_candidates.TryGetValue(key, out var candidates))
+            {
+                candidates = await owner.TryGetPlaylistTrackCandidatesAsync(playlist, cancellationToken);
+                _candidates[key] = candidates;
+                _candidateIndexes[key] = candidates
+                    .Where(static candidate => !string.IsNullOrWhiteSpace(candidate.TrackSourceId))
+                    .GroupBy(static candidate => candidate.TrackSourceId, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.OrdinalIgnoreCase);
+            }
+
+            return candidates;
+        }
+
+        public async Task<PlaylistTrackCandidate?> FindCandidateAsync(
+            PlaylistWatchlistDto playlist,
+            string trackId,
+            CancellationToken cancellationToken)
+        {
+            await GetCandidatesAsync(playlist, cancellationToken);
+            if (string.IsNullOrWhiteSpace(trackId))
+            {
+                return null;
+            }
+
+            var index = _candidateIndexes[PlaylistLookupKey(playlist.Source, playlist.SourceId)];
+            return index.TryGetValue(trackId, out var candidate) ? candidate : null;
+        }
+
+        public async Task<PlaylistWatchMissingTrackDto?> FindMissingTrackAsync(
+            string source,
+            string playlistId,
+            string trackId,
+            CancellationToken cancellationToken)
+        {
+            var key = PlaylistLookupKey(source, playlistId);
+            if (!_missing.TryGetValue(key, out var rows))
+            {
+                rows = await owner._libraryRepository.GetPlaylistWatchMissingTracksAsync(
+                    source,
+                    playlistId,
+                    cancellationToken);
+                _missing[key] = rows;
+                _missingIndexes[key] = rows
+                    .Where(static row => !string.IsNullOrWhiteSpace(row.TrackSourceId))
+                    .GroupBy(static row => row.TrackSourceId, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.OrdinalIgnoreCase);
+            }
+
+            if (string.IsNullOrWhiteSpace(trackId))
+            {
+                return null;
+            }
+
+            return _missingIndexes[key].TryGetValue(trackId, out var row) ? row : null;
+        }
     }
 
     private sealed record WatchlistFinalizedNotification(

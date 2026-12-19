@@ -217,7 +217,6 @@ public sealed class SecurityHardeningGuardrailTest
         "SoulseekConnectionServiceTest.cs",
         "SpotifyHomeFeedMvcActivationTest.cs",
         "WatchlistFinalizationRecoveryTest.cs",
-        "WatchlistFinalizationService.cs",
         "WatchlistRunCoordinatorHardeningTest.cs",
         "ZarzPublicApiParityTest.cs",
         "ZarzSignedSessionCoordinatorTest.cs"

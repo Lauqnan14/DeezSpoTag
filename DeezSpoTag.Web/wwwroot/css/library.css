@@ -1509,6 +1509,16 @@
     transform: translateY(0);
 }
 
+/* Touch screens never fire hover, so the kebab must be reachable without it. */
+@media (hover: none) {
+    .watchlist-kebab-btn {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+        transform: none;
+    }
+}
+
 .watchlist-action-dropdown {
     position: absolute;
     right: 0;
@@ -1528,6 +1538,11 @@
 .watchlist-action-dropdown--hover {
     top: 0;
     right: 0;
+}
+
+/* display:flex above would otherwise beat the UA [hidden] rule, leaving a closed menu visible. */
+.watchlist-action-dropdown[hidden] {
+    display: none;
 }
 
 .watchlist-action-dropdown .dropdown-item {

@@ -126,6 +126,36 @@ public sealed class PlaylistSyncSchedulerService : BackgroundService
         return wait < MinimumSleep ? MinimumSleep : wait;
     }
 
+    /// <summary>
+    /// True when the playlist is Watchlist-monitored. The watchlist row keeps its stored
+    /// spelling, and legacy rows may keep an unaliased source, so the indexed key is tried
+    /// first and normalized forms are compared only when it misses.
+    /// </summary>
+    private async Task<bool> IsWatchedPlaylistAsync(
+        LibraryRepository repository,
+        string sourceService,
+        string sourcePlaylistId,
+        CancellationToken cancellationToken)
+    {
+        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(sourceService);
+        if (await repository.GetPlaylistWatchlistEntryAsync(
+                normalizedSource, sourcePlaylistId, cancellationToken, ignoreSourceIdCase: true) is not null)
+        {
+            return true;
+        }
+
+        var watchlist = await repository.GetPlaylistWatchlistAsync(cancellationToken);
+        return watchlist.Any(item =>
+            string.Equals(
+                WatchlistPreferenceNormalizer.PlaylistSource(item.Source),
+                normalizedSource,
+                StringComparison.OrdinalIgnoreCase)
+            && string.Equals(
+                item.SourceId.Trim(),
+                sourcePlaylistId.Trim(),
+                StringComparison.OrdinalIgnoreCase));
+    }
+
     private async Task RunPassAsync(PlaylistSyncScheduleEntry entry, CancellationToken cancellationToken)
     {
         // One pass at a time. Two concurrent passes over the same playlist would each read the
@@ -142,9 +172,8 @@ public sealed class PlaylistSyncSchedulerService : BackgroundService
             // Watched playlists have exactly two automatic sync triggers (the Watchlist run
             // and stored target ids). A cadence pass over one would be a third, so it is
             // skipped and recorded; schedules for unwatched playlists are unaffected.
-            if (_libraryRepository is { IsConfigured: true }
-                && await _libraryRepository.IsPlaylistWatchlistedAsync(
-                    entry.SourceService, entry.SourcePlaylistId, cancellationToken))
+            if (_libraryRepository is { IsConfigured: true } repository
+                && await IsWatchedPlaylistAsync(repository, entry.SourceService, entry.SourcePlaylistId, cancellationToken))
             {
                 _logger.LogInformation(
                     "Scheduled sync for {Key} skipped: the playlist is Watchlist-monitored and syncs automatically.",

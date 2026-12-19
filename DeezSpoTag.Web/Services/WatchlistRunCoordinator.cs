@@ -208,6 +208,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     /// </summary>
     internal Func<int, CancellationToken, Task>? LifecycleRetryDelayForTesting { get; set; }
 
+    /// <summary>
+    /// Narrow lease-renewal delay seam so lifecycle regressions can observe the
+    /// renewal loop's cancellation without waiting five minutes. Null in production.
+    /// </summary>
+    internal Func<TimeSpan, CancellationToken, Task>? LeaseRenewalDelayForTesting { get; set; }
+
     private void ThrowInjectedLifecycleFault(string stage)
     {
         var injected = LifecycleFaultInjectionForTesting?.Invoke(stage);
@@ -848,11 +854,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         // downloads cannot proceed), but the missing table stays populated from
         // snapshots, so admission resumes immediately once a session verifies.
         var admission = _serviceProvider.GetRequiredService<WatchlistQueueAdmissionService>();
-        var queueRepository = _serviceProvider.GetRequiredService<DownloadQueueRepository>();
         var orchestrationService = _serviceProvider.GetService<DownloadOrchestrationService>();
         var queueGate = orchestrationService is null
-            ? await admission.EvaluateQueueGateAsync(queueRepository, cancellationToken)
-            : await admission.EvaluateQueueGateAsync(queueRepository, orchestrationService, cancellationToken);
+            ? await admission.EvaluateQueueGateAsync(cancellationToken)
+            : await admission.EvaluateQueueGateAsync(orchestrationService, cancellationToken);
         if (!queueGate.Allowed)
         {
             UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = queueGate.Message });
@@ -905,7 +910,11 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     {
         var claims = await repository.GetAllPlaylistWatchDownloadClaimsAsync(status: null, cancellationToken);
         var queueRepository = _serviceProvider.GetRequiredService<DownloadQueueRepository>();
-        var queueItems = await queueRepository.GetTasksAsync(cancellationToken: cancellationToken);
+        // Only queue rows linked to a Watchlist claim can affect the gate, so the whole
+        // download history is never loaded here (this runs every 15 seconds while waiting).
+        var queueItems = await queueRepository.GetTasksByUuidsAsync(
+            claims.Select(static claim => claim.QueueUuid).ToList(),
+            cancellationToken);
         return EvaluateBatchGate(claims, queueItems, batchStartedUtc, DateTimeOffset.UtcNow, GetWatchInterval());
     }
 
@@ -1250,7 +1259,18 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         Interlocked.Exchange(ref _runtimeResetRequested, 1);
         lock (_activeCycleGate)
         {
-            _activeCycleCancellation?.Cancel();
+            var activeCycle = _activeCycleCancellation;
+            // Cleared before cancelling: the run's own using-disposal can win this race, and
+            // a disposed source must be a no-op for the reset instead of an exception.
+            _activeCycleCancellation = null;
+            try
+            {
+                activeCycle?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The cycle already finished and disposed its token source.
+            }
         }
         _runSignal.Request(WatchlistWakeReason.Reset);
 
@@ -1261,6 +1281,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             acquired = true;
             using var scope = _serviceProvider.CreateScope();
             var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
+            // Cleared before the bulk cleanup: a stale marker must not survive a failed
+            // cleanup, and the explicit update is observable even though the cleanup also
+            // deletes the scheduler row.
+            await repository.ClearWatchlistSchedulerActiveItemAsync(PlaylistWatchType, cancellationToken);
             var cleanup = preserveDownloadFinalization
                 ? await repository.ClearDisabledWatchlistRuntimeAsync(cancellationToken)
                 : await repository.ClearWatchlistRuntimeAsync(cancellationToken);
@@ -1321,6 +1345,36 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         using var runMeasurement = WatchlistPerformanceMeasurement.Start(_logger, "run", "watchlist");
         try { await WatchlistPerformanceMeasurement.TimeAsync("cycle_gate_wait", () => _cycleGate.WaitAsync(stoppingToken)); }
         catch (OperationCanceledException) { runMeasurement.SetOutcome("cancelled"); throw; }
+        try
+        {
+            await ExecuteRunCoreAsync(stoppingToken, runMeasurement);
+        }
+        finally
+        {
+            try
+            {
+                // A setup fault can escape before the cycle body's own finally runs, so the
+                // active-cycle projection and health flag are also cleared here. No other
+                // run can be active while this run still holds the gate.
+                lock (_activeCycleGate)
+                {
+                    _activeCycleCancellation = null;
+                }
+                UpdateRuntimeHealth(health => health with { IsRunning = false });
+            }
+            finally
+            {
+                // Unconditional release: CTS creation, runtime-health updates and the cycle
+                // itself (including OOM-class failures) must never leak the gate.
+                _cycleGate.Release();
+            }
+        }
+    }
+
+    private async Task ExecuteRunCoreAsync(
+        CancellationToken stoppingToken,
+        WatchlistPerformanceMeasurement runMeasurement)
+    {
         using var cycleCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         lock (_activeCycleGate)
         {
@@ -1330,6 +1384,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         {
             cycleCancellation.Cancel();
         }
+        ThrowInjectedLifecycleFault("cycle-setup");
         UpdateRuntimeHealth(health => health with
         {
             IsRunning = true,
@@ -1416,11 +1471,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                             lastCyclePlatformsJson: lastCyclePlatformsJson);
                     }
                 }
-                catch (Exception schedulingError) when (!stoppingToken.IsCancellationRequested)
+                catch (Exception schedulingError) when (schedulingError is not OutOfMemoryException)
                 {
                     // A failure writing the end-of-cycle schedule must not leak the
                     // cycle gate or replace the cycle's own failure. The next
                     // successful attempt reschedules; the failure is recorded here.
+                    // Shutdown cancellation is included: the release below is unconditional.
                     _logger.LogError(schedulingError, "Failed to persist the watchlist end-of-cycle schedule.");
                 }
             }
@@ -1439,7 +1495,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             });
             await PublishRunSummaryAsync(runMeasurement, cycleStartedUtc, cycleCompletedUtc, cycleCompleted,
                 cycleCancellation.IsCancellationRequested).ConfigureAwait(false);
-            _cycleGate.Release();
         }
     }
 
@@ -1490,8 +1545,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 "/Activities?tab=watchlists"),
                 incidentKeys, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ExpectedExceptionPolicy.IsRecoverable(ex))
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            // Summary publishing is observability only: its failure must never replace the
+            // cycle's own outcome or leak the cycle gate held by the caller's finally.
             _logger.LogDebug(ex, "Failed publishing watchlist run summary toast.");
         }
     }
@@ -1573,67 +1630,90 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         foreach (var request in reconciliationRequests) _leasedRequests[request.Generation] = request;
         using var leaseRenewalCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var leaseRenewal = RenewReconciliationLeasesAsync(repository, leaseRenewalCancellation.Token);
-        var queueRepository = scope.ServiceProvider.GetRequiredService<DownloadQueueRepository>();
-        var orchestrationService = scope.ServiceProvider.GetService<DownloadOrchestrationService>();
-        var queueGate = orchestrationService is null
-            ? await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(queueRepository, stoppingToken))
-            : await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(queueRepository, orchestrationService, stoppingToken));
-        var queueAdmissionToken = 0L;
-        WatchlistBatchGate? admissionGate = queueGate.Allowed
-            ? await EvaluateBatchGateAsync(repository, null, stoppingToken)
-            : null;
-        var batchLimit = Math.Max(1, settings.WatchMaxItemsPerRun);
-        if (queueGate.Allowed)
-        {
-            // One centralized batch budget for this run. The missing-table admission
-            // path itself refuses to dispatch while the previous batch is unsettled,
-            // so beginning the run here never tops anything up: if the gate opens
-            // mid-cycle (files reaching their destination folders), later passes in
-            // this same run may admit the next batch.
-            queueAdmissionToken = queueAdmission.BeginRun(batchLimit);
-            UpdateRuntimeHealth(health => health with
-            {
-                LastAdmissionBlockReason = admissionGate!.Value.HasUnsettledDownloads
-                    ? admissionGate.Value.PausedWatchlistDownloadCount > 0
-                        ? BuildPausedWatchlistBlockReason(
-                            admissionGate.Value.PausedWatchlistDownloadCount,
-                            admissionGate.Value.UnsettledDownloadCount)
-                        : WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(
-                            admissionGate.Value.UnsettledDownloadCount)
-                    : null
-            });
-        }
-        else
-        {
-            UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = queueGate.Message });
-        }
-
-        using var activeFinalizationCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var coordinatorFinalizationWork = scope.ServiceProvider.GetService<WatchlistPostDownloadSyncService>();
-        var activeFinalizationWork = coordinatorFinalizationWork is null
-            ? Task.CompletedTask
-            : RunActiveCycleFinalizationWorkAsync(coordinatorFinalizationWork, activeFinalizationCancellation.Token);
+        Exception? runFailure = null;
         try
         {
-            await RunWatchCycleCoreAsync(
-                scope.ServiceProvider,
-                settings,
-                reconciliationRequests,
-                queueGate.Allowed,
-                stoppingToken);
+            ThrowInjectedLifecycleFault("cycle-admission");
+            var orchestrationService = scope.ServiceProvider.GetService<DownloadOrchestrationService>();            var queueGate = orchestrationService is null
+                ? await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(stoppingToken))
+                : await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(orchestrationService, stoppingToken));
+            var queueAdmissionToken = 0L;
+            WatchlistBatchGate? admissionGate = queueGate.Allowed
+                ? await EvaluateBatchGateAsync(repository, null, stoppingToken)
+                : null;
+            var batchLimit = Math.Max(1, settings.WatchMaxItemsPerRun);
+            if (queueGate.Allowed)
+            {
+                // One centralized batch budget for this run. The missing-table admission
+                // path itself refuses to dispatch while the previous batch is unsettled,
+                // so beginning the run here never tops anything up: if the gate opens
+                // mid-cycle (files reaching their destination folders), later passes in
+                // this same run may admit the next batch.
+                queueAdmissionToken = queueAdmission.BeginRun(batchLimit);
+                UpdateRuntimeHealth(health => health with
+                {
+                    LastAdmissionBlockReason = admissionGate!.Value.HasUnsettledDownloads
+                        ? admissionGate.Value.PausedWatchlistDownloadCount > 0
+                            ? BuildPausedWatchlistBlockReason(
+                                admissionGate.Value.PausedWatchlistDownloadCount,
+                                admissionGate.Value.UnsettledDownloadCount)
+                            : WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(
+                                admissionGate.Value.UnsettledDownloadCount)
+                        : null
+                });
+            }
+            else
+            {
+                UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = queueGate.Message });
+            }
+
+            using var activeFinalizationCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            var coordinatorFinalizationWork = scope.ServiceProvider.GetService<WatchlistPostDownloadSyncService>();
+            var activeFinalizationWork = coordinatorFinalizationWork is null
+                ? Task.CompletedTask
+                : RunActiveCycleFinalizationWorkAsync(coordinatorFinalizationWork, activeFinalizationCancellation.Token);
+            try
+            {
+                await RunWatchCycleCoreAsync(
+                    scope.ServiceProvider,
+                    settings,
+                    reconciliationRequests,
+                    queueGate.Allowed,
+                    stoppingToken);
+            }
+            finally
+            {
+                _leasedRequests.Clear();
+                activeFinalizationCancellation.Cancel();
+                try
+                {
+                    await activeFinalizationWork;
+                }
+                catch (OperationCanceledException) when (activeFinalizationCancellation.IsCancellationRequested)
+                {
+                    // Expected: this run's own token cancelled the finalization work, so there is nothing to report.
+                }
+                finally
+                {
+                    if (queueAdmissionToken != 0)
+                    {
+                        queueAdmission.EndRun(queueAdmissionToken);
+                    }
+                }
+            }
+        }
+        catch (Exception failure)
+        {
+            // Preserved for the finally below: a renewal fault must not replace the run's
+            // own failure.
+            runFailure = failure;
+            throw;
         }
         finally
         {
-            _leasedRequests.Clear();
-            activeFinalizationCancellation.Cancel();
-            try
-            {
-                await activeFinalizationWork;
-            }
-            catch (OperationCanceledException) when (activeFinalizationCancellation.IsCancellationRequested)
-            {
-                // Expected: this run's own token cancelled the finalization work, so there is nothing to report.
-            }
+            // The renewal loop was started before gate evaluation and admission: whatever
+            // failed in that window (or in the cycle itself), it must be cancelled and awaited
+            // before its linked CTS is disposed.
             leaseRenewalCancellation.Cancel();
             try
             {
@@ -1643,9 +1723,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             {
                 // Expected: the lease renewal was cancelled on purpose while winding the run down.
             }
-            if (queueAdmissionToken != 0)
+            catch (Exception renewalError) when (runFailure is not null)
             {
-                queueAdmission.EndRun(queueAdmissionToken);
+                // A renewal fault from a finally would otherwise replace the run's failure.
+                _logger.LogWarning(
+                    renewalError,
+                    "Watchlist lease renewal failed while the run was already failing; preserving the run failure.");
             }
         }
     }
@@ -1668,6 +1751,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             // cycle instead of launching a full snapshot run during recovery.
             _logger.LogWarning("Applied Watchlist smooth-sync recovery to clear stale backoff, identity jobs, and identity circuits.");
         }
+
+        // A hard kill leaves the scheduler's active-item projection behind. It is only a
+        // hint that the previous process was mid-playlist, and no run is active now, so
+        // clearing it at recovery keeps the per-playlist reset guard from returning 409 for
+        // a playlist nothing is processing.
+        await repository.ClearWatchlistSchedulerActiveItemAsync(PlaylistWatchType, cancellationToken);
 
         // Startup recovery resumes already-recorded sync requests (below); it never scans
         // for unsynced library tracks to invent new ones. New automatic requests come only
@@ -1778,7 +1867,15 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            await Task.Delay(TimeSpan.FromMinutes(5), cancellationToken);
+            ThrowInjectedLifecycleFault("lease-renewal");
+            if (LeaseRenewalDelayForTesting is { } renewalDelay)
+            {
+                await renewalDelay(TimeSpan.FromMinutes(5), cancellationToken);
+            }
+            else
+            {
+                await Task.Delay(TimeSpan.FromMinutes(5), cancellationToken);
+            }
             await repository.RenewClaimedWatchlistReconciliationRequestsAsync(
                 _reconciliationLeaseOwner, TimeSpan.FromMinutes(15), cancellationToken, _leasedRequests.Values.ToArray());
         }
@@ -2322,12 +2419,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         {
             return new PlaylistRunResult(
                 AbortedRun: false,
-                new HashSet<string>(StringComparer.Ordinal),
-                SnapshotCoverageComplete: true);
+                new HashSet<string>(StringComparer.Ordinal));
         }
 
         var processedKeys = new HashSet<string>(StringComparer.Ordinal);
-        var visitedItemKeys = new HashSet<string>(StringComparer.Ordinal);
         var processed = 0;
         var succeeded = 0;
         var failed = 0;
@@ -2431,155 +2526,178 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
                     RecordReconciliationStarted(activeItem.Source);
                     await TouchPlaylistHeartbeatAsync(repository, activeItem, pipelineToken);
-                    var execution = await TryProcessItemAsync(
-                        activeItem,
-                        settings,
-                        serviceProvider,
-                        pipelineToken,
-                        preparedSnapshot: preparedSnapshot,
-                        preparedRequest: request,
-                        preparationFailure: preparedWork.Failure);
-                    if (request is not null)
+                    // The per-playlist reset endpoint reads this row as its "the coordinator is
+                    // processing this playlist" gate, so the current item is written before the
+                    // long reconcile. The consume loop's finally clears it on cancellation or
+                    // failure, and the per-item progress write clears it on the normal path.
+                    // Residual TOCTOU: a reset that reads the row just before this write or just
+                    // after the clear can still interleave with the run's own state writes; the
+                    // guard narrows that window, it does not make reset and run atomic.
+                    await SaveSchedulerStateAsync(
+                        repository,
+                        activeItem.Source,
+                        activeItem.Playlist!.SourceId,
+                        DateTimeOffset.UtcNow,
+                        DateTimeOffset.UtcNow,
+                        pipelineToken);
+                    try
                     {
-                        if (execution.PlaylistResult is { Success: true })
-                            await repository.CompleteClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, pipelineToken);
-                        else if (execution.Outcome == WatchItemRunOutcome.LockBusy)
-                            await repository.RetryClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, "Playlist is busy.", pipelineToken);
-                        else if (!await repository.ReturnPreparedWatchlistRequestToFetchAsync(request, _reconciliationLeaseOwner,
-                                execution.PlaylistResult?.Message ?? execution.FailureMessage ?? "Reconciliation failed.", pipelineToken))
-                            await repository.CompleteClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, pipelineToken);
-                    }
-                    if (execution.Outcome == WatchItemRunOutcome.Success && activeItem.Playlist is { } checkedPlaylist)
-                    {
-                        try
+                        var execution = await TryProcessItemAsync(
+                            activeItem,
+                            settings,
+                            serviceProvider,
+                            pipelineToken,
+                            preparedSnapshot: preparedSnapshot,
+                            preparedRequest: request,
+                            preparationFailure: preparedWork.Failure);
+                        if (request is not null)
                         {
-                            if (await EnqueueMissingArtworkJobsAsync(repository, checkedPlaylist, pipelineToken))
+                            if (execution.PlaylistResult is { Success: true })
+                                await repository.CompleteClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, pipelineToken);
+                            else if (execution.Outcome == WatchItemRunOutcome.LockBusy)
+                                await repository.RetryClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, "Playlist is busy.", pipelineToken);
+                            else if (!await repository.ReturnPreparedWatchlistRequestToFetchAsync(request, _reconciliationLeaseOwner,
+                                    execution.PlaylistResult?.Message ?? execution.FailureMessage ?? "Reconciliation failed.", pipelineToken))
+                                await repository.CompleteClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, pipelineToken);
+                        }
+                        if (execution.Outcome == WatchItemRunOutcome.Success && activeItem.Playlist is { } checkedPlaylist)
+                        {
+                            try
                             {
-                                _serviceProvider.GetService<WatchlistTargetSyncSignal>()?.Request();
+                                if (await EnqueueMissingArtworkJobsAsync(repository, checkedPlaylist, pipelineToken))
+                                {
+                                    _serviceProvider.GetService<WatchlistTargetSyncSignal>()?.Request();
+                                }
+                            }
+                            catch (OperationCanceledException) when (pipelineToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                _logger.LogWarning(
+                                    ex,
+                                    "Watchlist artwork target sync could not be requested immediately for {Source}:{SourceId}; the post-reconciliation recovery pass will retry.",
+                                    checkedPlaylist.Source,
+                                    checkedPlaylist.SourceId);
                             }
                         }
-                        catch (OperationCanceledException) when (pipelineToken.IsCancellationRequested)
+                        await TouchPlaylistHeartbeatAsync(repository, activeItem, pipelineToken);
+                        await PersistPlaylistProgressAsync(repository, activeItem, pipelineToken);
+                        using (WatchlistPerformanceMeasurement.Current?.Measure("queue_admission"))
                         {
-                            throw;
+                            // Background dispatch: snapshot reconciliation keeps writing the
+                            // missing table while the quota-ready batch is admitted.
+                            QueueQuotaReadyAdmission(stoppingToken);
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        if (execution.Outcome == WatchItemRunOutcome.LockBusy)
                         {
-                            _logger.LogWarning(
-                                ex,
-                                "Watchlist artwork target sync could not be requested immediately for {Source}:{SourceId}; the post-reconciliation recovery pass will retry.",
-                                checkedPlaylist.Source,
-                                checkedPlaylist.SourceId);
+                            await PersistPlaylistSchedulerStateAsync(
+                                activeItem,
+                                serviceProvider,
+                                WatchlistPlaylistState.Pending,
+                                "Playlist reconciliation is already running.",
+                                null,
+                                0,
+                                pipelineToken);
+                            WatchlistPerformanceMeasurement.Current?.Increment("playlists_skipped_locked");
+                            skippedByLockBusy++;
+                            processedKeys.Add(activeItem.Key);
+                            processed++;
+                            failed++;
+                            continue;
                         }
-                    }
-                    await TouchPlaylistHeartbeatAsync(repository, activeItem, pipelineToken);
-                    await PersistPlaylistProgressAsync(repository, activeItem, pipelineToken);
-                    using (WatchlistPerformanceMeasurement.Current?.Measure("queue_admission"))
-                    {
-                        // Background dispatch: snapshot reconciliation keeps writing the
-                        // missing table while the quota-ready batch is admitted.
-                        QueueQuotaReadyAdmission(stoppingToken);
-                    }
-                    if (execution.Outcome == WatchItemRunOutcome.LockBusy)
-                    {
-                        await PersistPlaylistSchedulerStateAsync(
-                            activeItem,
-                            serviceProvider,
-                            WatchlistPlaylistState.Pending,
-                            "Playlist reconciliation is already running.",
-                            null,
-                            0,
-                            pipelineToken);
-                        WatchlistPerformanceMeasurement.Current?.Increment("playlists_skipped_locked");
-                        skippedByLockBusy++;
-                        processedKeys.Add(activeItem.Key);
+
                         processed++;
-                        failed++;
-                        continue;
-                    }
+                        WatchlistPerformanceMeasurement.Current?.Increment("playlists_processed");
+                        // The snapshot attempt reached a terminal outcome (success or a recorded
+                        // failure): this item has been visited for this cycle, so no further
+                        // missing rows will appear from it until the next cycle.
+                        processedKeys.Add(activeItem.Key);
+                        if (execution.Outcome == WatchItemRunOutcome.Success)
+                        {
+                            succeeded++;
+                            WatchlistPerformanceMeasurement.Current?.Increment(
+                                execution.PlaylistResult?.Success == false ? "playlists_failed" : "playlists_succeeded");
+                        }
+                        else
+                        {
+                            failed++;
+                            WatchlistPerformanceMeasurement.Current?.Increment("playlists_failed");
+                        }
 
-                    processed++;
-                    WatchlistPerformanceMeasurement.Current?.Increment("playlists_processed");
-                    processedKeys.Add(activeItem.Key);
-                    // The snapshot attempt reached a terminal outcome (success or a
-                    // recorded failure): this item has been visited for this cycle, so
-                    // no further missing rows will appear from it until the next cycle.
-                    visitedItemKeys.Add(activeItem.Key);
-                    if (execution.Outcome == WatchItemRunOutcome.Success)
-                    {
-                        succeeded++;
-                        WatchlistPerformanceMeasurement.Current?.Increment(
-                            execution.PlaylistResult?.Success == false ? "playlists_failed" : "playlists_succeeded");
-                    }
-                    else
-                    {
-                        failed++;
-                        WatchlistPerformanceMeasurement.Current?.Increment("playlists_failed");
-                    }
+                        WatchlistPerformanceMeasurement.Current?.RecordSummaryItem(
+                            activeItem.Playlist is { } playlist ? playlist.Name : activeItem.Source,
+                            $"Playlist {execution.Outcome.ToString().ToLowerInvariant()}"
+                            + (execution.PlaylistResult is { } queuedResult ? $" · {queuedResult.QueuedTracks} queued" : string.Empty)
+                            + (execution.PlaylistResult?.Success == false ? " · incomplete" : string.Empty));
 
-                    WatchlistPerformanceMeasurement.Current?.RecordSummaryItem(
-                        activeItem.Playlist is { } playlist ? playlist.Name : activeItem.Source,
-                        $"Playlist {execution.Outcome.ToString().ToLowerInvariant()}"
-                        + (execution.PlaylistResult is { } queuedResult ? $" · {queuedResult.QueuedTracks} queued" : string.Empty)
-                        + (execution.PlaylistResult?.Success == false ? " · incomplete" : string.Empty));
+                        // Fold this playlist's outcome into its platform's progress line. Truncation and
+                        // failure stay visible here; everything else stays in per-playlist state and history.
+                        // A change reconciliation discovered behind a RequiresExpansion head (the common
+                        // case: the head alone cannot prove change) is counted here, once, in both the
+                        // platform progress and the cycle measurement the persisted change total reads.
+                        var changedDiscovered = IsReconciledChangeDiscovered(execution.PlaylistResult, GetHeadChangeState(activeItem));
+                        if (changedDiscovered)
+                        {
+                            WatchlistPerformanceMeasurement.Current?.Increment("heads_changed");
+                        }
 
-                    // Fold this playlist's outcome into its platform's progress line. Truncation and
-                    // failure stay visible here; everything else stays in per-playlist state and history.
-                    // A change reconciliation discovered behind a RequiresExpansion head (the common
-                    // case: the head alone cannot prove change) is counted here, once, in both the
-                    // platform progress and the cycle measurement the persisted change total reads.
-                    var changedDiscovered = IsReconciledChangeDiscovered(execution.PlaylistResult, GetHeadChangeState(activeItem));
-                    if (changedDiscovered)
-                    {
-                        WatchlistPerformanceMeasurement.Current?.Increment("heads_changed");
-                    }
-
-                    RecordPlatformOutcome(
-                        activeItem.Source,
-                        BuildWatchKey(activeItem.Source, activeItem.Playlist?.SourceId),
-                        execution.Outcome == WatchItemRunOutcome.Success && execution.PlaylistResult?.Success != false,
-                        execution.PlaylistResult?.QueueStopReason is { } stopReason
-                        && stopReason.Equals(WatchQueueStopReason.Incomplete.ToString(), StringComparison.OrdinalIgnoreCase),
-                        execution.ReconciliationElapsedMs,
-                        changedDiscovered);
-
-                    var playlistResult = execution.PlaylistResult;
-                    if (playlistResult is { } systemicFailureResult && ShouldRecordSystemicFailure(systemicFailureResult))
-                    {
-                        await OpenSourceCircuitAsync(
-                            repository,
+                        RecordPlatformOutcome(
                             activeItem.Source,
-                            systemicFailureResult.FailureFingerprint,
-                            systemicFailureResult.FailureMessage,
+                            BuildWatchKey(activeItem.Source, activeItem.Playlist?.SourceId),
+                            execution.Outcome == WatchItemRunOutcome.Success && execution.PlaylistResult?.Success != false,
+                            execution.PlaylistResult?.QueueStopReason is { } stopReason
+                            && stopReason.Equals(WatchQueueStopReason.Incomplete.ToString(), StringComparison.OrdinalIgnoreCase),
+                            execution.ReconciliationElapsedMs,
+                            changedDiscovered);
+
+                        var playlistResult = execution.PlaylistResult;
+                        if (playlistResult is { } systemicFailureResult && ShouldRecordSystemicFailure(systemicFailureResult))
+                        {
+                            await OpenSourceCircuitAsync(
+                                repository,
+                                activeItem.Source,
+                                systemicFailureResult.FailureFingerprint,
+                                systemicFailureResult.FailureMessage,
+                                pipelineToken);
+                            continue;
+                        }
+
+                        if (execution.Outcome == WatchItemRunOutcome.Failure && execution.SystemicFailure)
+                        {
+                            await OpenSourceCircuitAsync(
+                                repository,
+                                activeItem.Source,
+                                fingerprint: "hosted_service_exception",
+                                reason: execution.FailureMessage,
+                                pipelineToken);
+                            continue;
+                        }
+
+                        var latestCircuit = await repository.GetWatchlistSourceCircuitStateAsync(PlaylistWatchType, activeItem.Source, pipelineToken);
+                        if (latestCircuit?.Fingerprint == "http_429" && IsCircuitOpen(latestCircuit)) continue;
+
+                        await repository.UpsertWatchlistSourceCircuitStateAsync(
+                            new LibraryRepository.WatchlistSourceCircuitStateUpsertInput(
+                                PlaylistWatchType,
+                                activeItem.Source,
+                                IsOpen: false,
+                                OpenUntilUtc: null,
+                                Reason: null,
+                                Fingerprint: null,
+                                FailureCount: 0),
                             pipelineToken);
-                        continue;
-                    }
 
-                    if (execution.Outcome == WatchItemRunOutcome.Failure && execution.SystemicFailure)
+
+                    }
+                    finally
                     {
-                        await OpenSourceCircuitAsync(
-                            repository,
-                            activeItem.Source,
-                            fingerprint: "hosted_service_exception",
-                            reason: execution.FailureMessage,
-                            pipelineToken);
-                        continue;
+                        // Any exit from this item - including the systemic-failure,
+                        // circuit-open and 429 continues - clears its marker so the reset
+                        // guard never points at a playlist this loop has left behind.
+                        await ClearSchedulerActiveItemAsync(repository);
                     }
-
-                    var latestCircuit = await repository.GetWatchlistSourceCircuitStateAsync(PlaylistWatchType, activeItem.Source, pipelineToken);
-                    if (latestCircuit?.Fingerprint == "http_429" && IsCircuitOpen(latestCircuit)) continue;
-
-                    await repository.UpsertWatchlistSourceCircuitStateAsync(
-                        new LibraryRepository.WatchlistSourceCircuitStateUpsertInput(
-                            PlaylistWatchType,
-                            activeItem.Source,
-                            IsOpen: false,
-                            OpenUntilUtc: null,
-                            Reason: null,
-                            Fingerprint: null,
-                            FailureCount: 0),
-                        pipelineToken);
-
-
                 }
 
                 var elapsedMs = runTimer.Elapsed.TotalMilliseconds;
@@ -2597,10 +2715,16 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
                 return new PlaylistRunResult(
                     AbortedRun: false,
-                    processedKeys,
-                    SnapshotCoverageComplete: visitedItemKeys.Count == playlistItems.Count);
+                    processedKeys);
             }
             catch { pipelineCancellation.Cancel(); throw; }
+            finally
+            {
+                // A cancelled or failed run must not leave the reset guard stuck on the last
+                // playlist, so this clear ignores the run's cancellation token and only touches
+                // the active columns (last progress is owned by the per-item write).
+                await ClearSchedulerActiveItemAsync(repository);
+            }
         }
     }
 
@@ -2629,7 +2753,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 if (request?.Stage == "reconcile")
                 {
                     ready["playlist:" + key].TrySetResult((request, null));
-                    RecordPreparationProgress(playlist.Source, restored: true);
+                    RecordPreparationProgress(playlist.Source);
                     continue;
                 }
                 if (request is null)
@@ -2681,7 +2805,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 if (request is not null)
                 {
                     WatchlistPerformanceMeasurement.Current?.RecordFirst("first_prepared_persisted");
-                    RecordPreparationProgress(playlist.Source, restored: false);
+                    RecordPreparationProgress(playlist.Source);
                 }
                 ready["playlist:" + key].TrySetResult((request, null));
             }
@@ -2763,15 +2887,28 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         }
     }
 
-    private void RecordPreparationProgress(string source, bool restored)
+    private void RecordPreparationProgress(string source)
     {
         lock (_runtimeHealthGate)
         {
             _runtimeHealth = _runtimeHealth with { Platforms = (_runtimeHealth.Platforms ?? []).Select(platform =>
                 string.Equals(platform.Source, source, StringComparison.OrdinalIgnoreCase)
-                    ? platform with { Prepared = platform.Prepared + 1, HeadsChecked = Math.Max(platform.HeadsChecked, platform.Prepared + 1) }
+                    ? RecordPreparation(platform)
                     : platform).ToList() };
         }
+    }
+
+    private static WatchlistPlatformProgress RecordPreparation(WatchlistPlatformProgress platform)
+    {
+        // A prepared playlist counts as checked even when head discovery did not count it
+        // (restored snapshot), but never twice and never past the playlist total: the count
+        // is the larger of the two observations, bounded by what actually exists.
+        var prepared = Math.Min(platform.TotalPlaylists, platform.Prepared + 1);
+        return platform with
+        {
+            Prepared = prepared,
+            HeadsChecked = Math.Min(platform.TotalPlaylists, Math.Max(platform.HeadsChecked, prepared))
+        };
     }
 
     private static async Task PersistPlaylistProgressAsync(
@@ -3243,6 +3380,22 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             cancellationToken);
     }
 
+    private async Task ClearSchedulerActiveItemAsync(LibraryRepository repository)
+    {
+        try
+        {
+            await repository.ClearWatchlistSchedulerActiveItemAsync(
+                PlaylistWatchType,
+                CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist scheduler active item could not be cleared; the next write overwrites it.");
+        }
+    }
+
     private static bool IsCircuitOpen(WatchlistSourceCircuitStateDto? circuitState)
     {
         if (circuitState is not { IsOpen: true })
@@ -3397,8 +3550,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         WatchlistArtistDto? Artist);
     private sealed record PlaylistRunResult(
         bool AbortedRun,
-        IReadOnlySet<string> ProcessedKeys,
-        bool SnapshotCoverageComplete = false)
+        IReadOnlySet<string> ProcessedKeys)
     {
         public static PlaylistRunResult Empty { get; } = new(
             false,

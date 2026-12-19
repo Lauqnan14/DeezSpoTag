@@ -235,7 +235,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
     public void Worker_health_renders_retrying_failed_and_stopped_states_distinctly()
     {
         RunHealthHarness("""
-            const render = parts => `<div class="watchlist-runtime-health">${escapeHtml(parts.join(' • '))}</div>`;
+            const render = parts => `<div class="watchlist-runtime-health">${parts.join(' • ')}</div>`;
 
             const failed = buildWatchlistRuntimeHealthSummary({
                 runtime: {
@@ -469,6 +469,8 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             globalThis.renderPlaylistWatchlistPresentationBadges = ()=>'';
             globalThis.renderPlaylistWatchlistPriorityBadge = ()=>'';
             globalThis.renderSharedPlaylistActions = ()=>'';
+            globalThis.renderPlaylistReorderActions = ()=>'';
+            globalThis.setMonitoredPlaylistPreferenceKeys = ()=>new Set();
             globalThis.bindPlaylistWatchlistDragOrdering = ()=>{};
             globalThis.tryOpenPendingPlaylistSettings = ()=>{};
             const runtime = {utcNow:'2026-11-13T22:29:42Z',queueStatusAvailable:true,runtime:{workerState:'waiting',isRunning:false},
@@ -682,13 +684,23 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 assert.ok(fallback.outerHTML.includes('Target sync requests'), fallback.outerHTML);
                 playlistContainer.querySelector = selector=>selector==='.watchlist-summary-grid'?grid:null;
 
-                // Neither grid nor fallback present (app was down at first load):
-                // the poll must recover by reloading in full, not give up forever.
+                // Neither grid nor fallback present on a ready (empty) watchlist: there is
+                // nothing to refresh, so the poll must not reload the whole page every tick.
                 playlistContainer.querySelector = () => null;
+                playlistContainer.dataset.loadState = 'ready';
+                const callsForEmptyWatchlist = runtimeCalls;
                 await refreshPlaylistWatchlistRuntimeCards();
                 await new Promise(resolve=>setImmediate(resolve));
                 await new Promise(resolve=>setImmediate(resolve));
-                assert.ok(runtimeCalls > 3, 'poll must reload when neither cards nor fallback exist');
+                assert.equal(runtimeCalls, callsForEmptyWatchlist, 'an empty watchlist must not trigger a full reload every 10s');
+
+                // A failed first load is different: the poll must recover by reloading in
+                // full, not give up forever.
+                playlistContainer.dataset.loadState = 'error';
+                await refreshPlaylistWatchlistRuntimeCards();
+                await new Promise(resolve=>setImmediate(resolve));
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.ok(runtimeCalls > callsForEmptyWatchlist, 'poll must reload after a failed initial load');
                 playlistContainer.querySelector = selector=>selector==='.watchlist-summary-grid'?grid:null;
 
                 globalThis.document.hidden = true;
@@ -1026,7 +1038,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
         var cardsEnd = source.IndexOf("function renderPlaylistWatchlistPresentationBadges(", cardsStart, StringComparison.Ordinal);
         var loaderStart = source.IndexOf("let playlistWatchlistLoadPromise", StringComparison.Ordinal);
         var loaderEnd = source.IndexOf("\nglobalThis.loadPlaylistWatchlist", loaderStart, StringComparison.Ordinal);
-        var harness = "const assert = require('node:assert/strict'); function formatRelativeTime(v){return String(v); }\n"
+        var harness = "const assert = require('node:assert/strict'); function formatRelativeTime(v){return String(v); } function escapeHtml(text){ if (text === null || text === undefined) return ''; return String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\"','&quot;').replaceAll(\"'\",'&#39;'); }\n"
             + source[healthStart..healthEnd] + "\n" + source[cardsStart..cardsEnd]
             + "\n" + source[loaderStart..loaderEnd] + "\n" + assertions;
         var info = new System.Diagnostics.ProcessStartInfo("node")

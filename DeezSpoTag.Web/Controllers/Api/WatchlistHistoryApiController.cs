@@ -27,8 +27,11 @@ public partial class WatchlistApiController
         var safeOffset = Math.Max(offset ?? 0, 0);
         var safeSinceId = Math.Max(sinceId ?? 0, 0);
 
-        var from = ParseHistoryDate(fromUtc);
-        var to = ParseHistoryDate(toUtc);
+        if (!TryParseHistoryDate(fromUtc, out var from)
+            || !TryParseHistoryDate(toUtc, out var to))
+        {
+            return BadRequest(new { error = "fromUtc and toUtc must be valid ISO-8601 dates." });
+        }
 
         if (safeSinceId > 0)
         {
@@ -65,8 +68,11 @@ public partial class WatchlistApiController
 
         var cappedLimit = Math.Clamp(limit ?? 50, 1, 200);
         var safeOffset = Math.Max(offset ?? 0, 0);
-        var from = ParseHistoryDate(fromUtc);
-        var to = ParseHistoryDate(toUtc);
+        if (!TryParseHistoryDate(fromUtc, out var from)
+            || !TryParseHistoryDate(toUtc, out var to))
+        {
+            return BadRequest(new { error = "fromUtc and toUtc must be valid ISO-8601 dates." });
+        }
         var entries = await _repository.GetPlaylistWatchCheckRunsAsync(
             cappedLimit, safeOffset, cancellationToken, source, sourceId, status, from, to, playlist);
         var total = await _repository.GetPlaylistWatchCheckRunCountAsync(cancellationToken, source, sourceId, status, from, to, playlist);
@@ -158,10 +164,22 @@ public partial class WatchlistApiController
             : Ok(delivery);
     }
 
-    private static DateTimeOffset? ParseHistoryDate(string? value)
-        => DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-            out var parsed)
-            ? parsed
-            : null;
+    private static bool TryParseHistoryDate(string? value, out DateTimeOffset? parsed)
+    {
+        parsed = null;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return true;
+        }
+
+        if (!DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out var result))
+        {
+            return false;
+        }
+
+        parsed = result;
+        return true;
+    }
 }

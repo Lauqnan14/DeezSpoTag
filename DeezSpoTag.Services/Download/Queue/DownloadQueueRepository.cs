@@ -483,6 +483,47 @@ WHERE lower(queue_uuid) IN (SELECT lower(value) FROM json_each(@uuidsJson));", c
         return results;
     }
 
+    /// <summary>
+    /// Full queue rows for the requested uuids only. Callers that own a small uuid set
+    /// (for example the Watchlist batch gate, which owns its claims) must not materialize
+    /// the whole download history just to resolve those rows.
+    /// </summary>
+    public async Task<IReadOnlyList<DownloadQueueItem>> GetTasksByUuidsAsync(
+        IReadOnlyCollection<string> queueUuids,
+        CancellationToken cancellationToken = default)
+    {
+        var requested = queueUuids
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Select(static uuid => uuid.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (requested.Count == 0)
+        {
+            return Array.Empty<DownloadQueueItem>();
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id,
+       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
+       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
+       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
+FROM download_task
+WHERE lower(queue_uuid) IN (SELECT lower(value) FROM json_each(@uuidsJson));";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("uuidsJson", System.Text.Json.JsonSerializer.Serialize(requested));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var items = new List<DownloadQueueItem>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            items.Add(ReadItem(reader));
+        }
+
+        return items;
+    }
+
     public async Task<DownloadQueueItem?> GetByUuidAsync(string queueUuid, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(queueUuid))
@@ -685,6 +726,46 @@ FROM download_task
 WHERE lower(status) IN ('completed', 'complete', 'finished')
 ORDER BY updated_at ASC, id ASC;";
         await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var items = new List<DownloadQueueItem>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            items.Add(ReadItem(reader));
+        }
+
+        return items;
+    }
+
+    /// <summary>
+    /// Completed queue rows that can carry Watchlist finalization evidence: rows referenced
+    /// by a watchlist claim uuid, or rows whose payload has watchlist context (every context
+    /// property name contains "watchlist", so the SQL prefilter has no false negatives).
+    /// Terminal non-candidates are never materialized.
+    /// </summary>
+    public async Task<IReadOnlyList<DownloadQueueItem>> GetCompletedWatchlistCandidatesAsync(
+        IReadOnlyCollection<string> claimedQueueUuids,
+        CancellationToken cancellationToken = default)
+    {
+        var requested = claimedQueueUuids
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Select(static uuid => uuid.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id,
+       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
+       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
+       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
+FROM download_task
+WHERE lower(status) IN ('completed', 'complete')
+  AND (lower(queue_uuid) IN (SELECT lower(value) FROM json_each(@uuidsJson))
+       OR lower(COALESCE(payload, '')) LIKE '%watchlist%')
+ORDER BY updated_at ASC, id ASC;";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("uuidsJson", System.Text.Json.JsonSerializer.Serialize(requested));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var items = new List<DownloadQueueItem>();
         while (await reader.ReadAsync(cancellationToken))

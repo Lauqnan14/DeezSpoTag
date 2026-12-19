@@ -1116,8 +1116,11 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("loadPlaylistWatchlist()", saveFunction, StringComparison.Ordinal);
         var refreshFunction = ExtractMethodBody(watchlistScript, "async function refreshPlaylistSettingsViewsAfterSave");
         Assert.Contains("watchlist-blocked-content", refreshFunction, StringComparison.Ordinal);
-        Assert.Contains("await loadPlaylistBlockedRules();", refreshFunction, StringComparison.Ordinal);
-        Assert.DoesNotContain("loadPlaylistWatchlist()", refreshFunction, StringComparison.Ordinal);
+        Assert.Contains("refreshAfterSuccessfulAction(() => loadPlaylistWatchlist()", refreshFunction, StringComparison.Ordinal);
+        Assert.Contains("refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules()", refreshFunction, StringComparison.Ordinal);
+        // A direct await would put the refresh back inside the mutation's failure path.
+        Assert.DoesNotContain("await loadPlaylistBlockedRules();", refreshFunction, StringComparison.Ordinal);
+        Assert.DoesNotContain("await loadPlaylistWatchlist();", refreshFunction, StringComparison.Ordinal);
         Assert.Contains(".app-modal-dialog.playlist-settings-modal.is-resizable", siteCss, StringComparison.Ordinal);
         Assert.Contains(".app-modal-resize-handle", siteCss, StringComparison.Ordinal);
         Assert.DoesNotContain(".app-modal-action {\n        flex: 1 1 0;", siteCss, StringComparison.Ordinal);

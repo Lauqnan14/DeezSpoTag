@@ -2,9 +2,65 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace DeezSpoTag.Web.Controllers.Api;
+
+/// <summary>
+/// A request field that distinguishes "the caller did not send this" from "the caller sent
+/// this value, including an explicit null". A preference save can then patch only what was
+/// supplied instead of overwriting every stored column with nulls.
+/// </summary>
+/// <remarks>
+/// A direct C# <c>null</c> assignment means "not supplied" (the common test/consumer shape),
+/// while JSON <c>null</c> means "clear the stored value": the implicit conversion below maps
+/// null to unspecified, and the JSON converter marks every present token - null included - as
+/// specified.
+/// </remarks>
+[JsonConverter(typeof(PatchValueJsonConverterFactory))]
+public readonly struct PatchValue<T>
+{
+    public PatchValue(bool isSpecified, T value)
+    {
+        IsSpecified = isSpecified;
+        Value = value;
+    }
+
+    public bool IsSpecified { get; }
+
+    public T Value { get; }
+
+    public static implicit operator PatchValue<T>(T value)
+        => value is null ? default : new PatchValue<T>(true, value);
+}
+
+public sealed class PatchValueJsonConverterFactory : JsonConverterFactory
+{
+    public override bool CanConvert(Type typeToConvert)
+        => typeToConvert.IsGenericType
+           && typeToConvert.GetGenericTypeDefinition() == typeof(PatchValue<>);
+
+    public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options)
+    {
+        var valueType = typeToConvert.GetGenericArguments()[0];
+        return (JsonConverter)Activator.CreateInstance(
+            typeof(PatchValueJsonConverter<>).MakeGenericType(valueType))!;
+    }
+}
+
+internal sealed class PatchValueJsonConverter<T> : JsonConverter<PatchValue<T>>
+{
+    public override PatchValue<T> Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+        => new(true, JsonSerializer.Deserialize<T>(ref reader, options)!);
+
+    public override void Write(Utf8JsonWriter writer, PatchValue<T> value, JsonSerializerOptions options)
+        => JsonSerializer.Serialize(writer, value.IsSpecified ? value.Value : default, options);
+}
 
 public partial class WatchlistApiController
 {
@@ -138,20 +194,20 @@ public partial class WatchlistApiController
     public sealed record DeezerWatchlistRequest(string DeezerId, string ArtistName, string? SpotifyId);
     public sealed record ProviderWatchlistRequest(string ArtistId, string ArtistName, string? SpotifyId, string? DeezerId);
     public sealed record ArtistWatchlistPreferenceRequest(
-        long? DestinationFolderId,
-        bool? DestinationFolderOverride,
-        IReadOnlyList<string>? WatchedArtistAlbumGroup,
-        bool? WatchArtistTopSongsEnabled,
-        bool? WatchArtistLatestReleasesOnly,
-        string? PreferredEngine,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<long?> DestinationFolderId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<bool?> DestinationFolderOverride,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<IReadOnlyList<string>?> WatchedArtistAlbumGroup,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<bool?> WatchArtistTopSongsEnabled,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<bool?> WatchArtistLatestReleasesOnly,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> PreferredEngine,
         DeezSpoTag.Core.Models.Settings.DownloadEngineOrderSettings? DownloadEngineOrder,
-        IReadOnlyList<PlaylistTrackRoutingRule>? RoutingRules,
-        long? AtmosDestinationFolderId,
-        bool? AtmosDestinationFolderOverride,
-        string? DownloadVariantMode,
-        string? TopSongsSyncMode,
-        bool? DownloadDiscographyEnabled,
-        IReadOnlyList<PlaylistTrackBlockRule>? BlockRules);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<IReadOnlyList<PlaylistTrackRoutingRule>?> RoutingRules,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<long?> AtmosDestinationFolderId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<bool?> AtmosDestinationFolderOverride,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> DownloadVariantMode,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> TopSongsSyncMode,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<bool?> DownloadDiscographyEnabled,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<IReadOnlyList<PlaylistTrackBlockRule>?> BlockRules);
 
     [HttpPost("~/api/library/watchlist")]
     public async Task<IActionResult> Add([FromBody] WatchlistRequest request, CancellationToken cancellationToken)
@@ -167,6 +223,11 @@ public partial class WatchlistApiController
         }
 
         var artistId = request.ArtistId.Value;
+        if (!await _repository.ArtistExistsAsync(artistId, cancellationToken))
+        {
+            return BadRequest("Artist was not found.");
+        }
+
         var spotifyId = await _repository.GetArtistSourceIdAsync(artistId, SpotifySource, cancellationToken);
         var deezerId = await _repository.GetArtistSourceIdAsync(artistId, DeezerSource, cancellationToken);
         var added = await _repository.AddWatchlistAsync(
@@ -222,16 +283,22 @@ public partial class WatchlistApiController
         }
 
         var artistId = await ResolveArtistIdForAppleAsync(normalizedAppleId, normalizedDeezerId, normalizedSpotifyId, cancellationToken);
-        await _repository.UpsertArtistSourceIdAsync(artistId, AppleSource, normalizedAppleId, cancellationToken);
-
-        if (!string.IsNullOrWhiteSpace(normalizedSpotifyId))
+        // A synthetic (negative) id names a watchlist entry, not a library artist row:
+        // writing provider ids for it would create artist_source rows that point nowhere.
+        var artistVerified = await _repository.ArtistExistsAsync(artistId, cancellationToken);
+        if (artistVerified)
         {
-            await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, normalizedSpotifyId, cancellationToken);
-        }
+            await _repository.UpsertArtistSourceIdAsync(artistId, AppleSource, normalizedAppleId, cancellationToken);
 
-        if (!string.IsNullOrWhiteSpace(normalizedDeezerId))
-        {
-            await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, normalizedDeezerId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(normalizedSpotifyId))
+            {
+                await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, normalizedSpotifyId, cancellationToken);
+            }
+
+            if (!string.IsNullOrWhiteSpace(normalizedDeezerId))
+            {
+                await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, normalizedDeezerId, cancellationToken);
+            }
         }
 
         var spotifyId = !string.IsNullOrWhiteSpace(normalizedSpotifyId)
@@ -267,11 +334,14 @@ public partial class WatchlistApiController
         }
 
         var artistId = await ResolveArtistIdForDeezerAsync(normalizedDeezerId, normalizedSpotifyId, cancellationToken);
-        await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, normalizedDeezerId, cancellationToken);
-
-        if (!string.IsNullOrWhiteSpace(normalizedSpotifyId))
+        if (await _repository.ArtistExistsAsync(artistId, cancellationToken))
         {
-            await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, normalizedSpotifyId, cancellationToken);
+            await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, normalizedDeezerId, cancellationToken);
+
+            if (!string.IsNullOrWhiteSpace(normalizedSpotifyId))
+            {
+                await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, normalizedSpotifyId, cancellationToken);
+            }
         }
 
         var spotifyId = !string.IsNullOrWhiteSpace(normalizedSpotifyId)
@@ -338,76 +408,175 @@ public partial class WatchlistApiController
             return NotFound("Artist watchlist entry not found.");
         }
         artistId = canonicalId.Value;
+        var storedArtistWatch = (await _repository.GetWatchlistAsync(cancellationToken))
+            .FirstOrDefault(item => item.ArtistId == artistId);
 
         var validFolderIds = await GetArtistValidFolderIdsAsync(cancellationToken);
 
-        if (request.DestinationFolderId is long folderId && !validFolderIds.Contains(folderId))
+        if (request.DestinationFolderId.IsSpecified
+            && request.DestinationFolderId.Value is long folderId
+            && !validFolderIds.Contains(folderId))
         {
             return BadRequest("Destination folder was not found or is disabled.");
         }
 
-        if (request.AtmosDestinationFolderId is long atmosFolderId && !validFolderIds.Contains(atmosFolderId))
+        if (request.AtmosDestinationFolderId.IsSpecified
+            && request.AtmosDestinationFolderId.Value is long atmosFolderId
+            && !validFolderIds.Contains(atmosFolderId))
         {
             return BadRequest("Atmos destination folder was not found or is disabled.");
         }
 
         IReadOnlyList<string>? normalizedAlbumGroups = null;
-        if (request.WatchedArtistAlbumGroup != null)
+        if (request.WatchedArtistAlbumGroup.IsSpecified
+            && request.WatchedArtistAlbumGroup.Value is { } albumGroups)
         {
-            normalizedAlbumGroups = ArtistWatchService.NormalizeAlbumGroups(request.WatchedArtistAlbumGroup);
-            if (normalizedAlbumGroups.Count == 0 && request.WatchArtistTopSongsEnabled != true)
+            normalizedAlbumGroups = ArtistWatchService.NormalizeAlbumGroups(albumGroups);
+            // Validate against the value the save will actually leave in the row: an
+            // omitted TopSongs field keeps the stored one, so a partial save for an artist
+            // that already watches top songs must not be rejected as "no options".
+            var effectiveTopSongsEnabled = request.WatchArtistTopSongsEnabled.IsSpecified
+                ? request.WatchArtistTopSongsEnabled.Value == true
+                : storedArtistWatch?.TopSongsEnabled == true;
+            if (normalizedAlbumGroups.Count == 0 && !effectiveTopSongsEnabled)
             {
                 return BadRequest("Select at least one artist watch option.");
             }
         }
 
-        var preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(request.PreferredEngine);
-        DeezSpoTag.Core.Models.Settings.DownloadEngineOrderSettings? downloadEngineOrder = null;
-        if (string.Equals(preferredEngine, DeezSpoTag.Services.Download.DownloadSourceCatalog.Custom, StringComparison.Ordinal))
+        string? preferredEngine = null;
+        if (request.PreferredEngine.IsSpecified)
         {
-            var validation = DeezSpoTag.Services.Download.DownloadSourceOrder.ValidateDownloadEngineOrderSettings(request.DownloadEngineOrder);
+            var requestedEngine = request.PreferredEngine.Value;
+            if (!string.IsNullOrWhiteSpace(requestedEngine)
+                && !DeezSpoTag.Services.Download.DownloadSourceCatalog.IsSourcePolicy(requestedEngine))
+            {
+                return BadRequest($"'{requestedEngine.Trim()}' is not a download engine this app offers.");
+            }
+
+            preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(requestedEngine);
+        }
+
+        // The request is a patch: when it omits the engine, the row's stored engine is what
+        // the save will leave in place, so an order-only save for an already-Custom artist
+        // must validate against that stored value rather than against the request's null.
+        var engineForOrderValidation = request.PreferredEngine.IsSpecified
+            ? preferredEngine
+            : storedArtistWatch?.PreferredEngine;
+        var preferredEngineIsCustom = string.Equals(
+            engineForOrderValidation,
+            DeezSpoTag.Services.Download.DownloadSourceCatalog.Custom,
+            StringComparison.Ordinal);
+        if (request.DownloadEngineOrder is not null && !preferredEngineIsCustom)
+        {
+            // An order only has meaning with the Custom engine. Accepting it silently would
+            // either drop it or leave an order no engine selection can display.
+            return BadRequest("A custom download source order requires the Custom engine.");
+        }
+
+        var downloadEngineOrderSpecified = request.DownloadEngineOrder is not null
+            // Leaving Custom clears the stored custom order instead of leaving it behind.
+            || (request.PreferredEngine.IsSpecified && !preferredEngineIsCustom);
+        DeezSpoTag.Core.Models.Settings.DownloadEngineOrderSettings? downloadEngineOrder = null;
+        if (preferredEngineIsCustom && request.DownloadEngineOrder is { } requestedOrder)
+        {
+            // A custom order only has meaning enabled, so the request's flag is forced on
+            // *before* validation/normalization. Validating the raw flag would let a disabled
+            // order pass trivially and then persist disabled, leaving Custom with no order.
+            var enabledOrder = new DeezSpoTag.Core.Models.Settings.DownloadEngineOrderSettings
+            {
+                Enabled = true,
+                Engines = requestedOrder.Engines
+            };
+            var validation = DeezSpoTag.Services.Download.DownloadSourceOrder.ValidateDownloadEngineOrderSettings(enabledOrder);
             if (!validation.IsValid)
             {
                 return BadRequest(validation.Error);
             }
-            downloadEngineOrder = DeezSpoTag.Services.Download.DownloadSourceOrder.NormalizeDownloadEngineOrderSettings(request.DownloadEngineOrder);
+            downloadEngineOrder = DeezSpoTag.Services.Download.DownloadSourceOrder.NormalizeDownloadEngineOrderSettings(enabledOrder);
         }
-        var downloadVariantMode = WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode);
-        var topSongsSyncMode = WatchlistPreferenceNormalizer.TopSongsSyncMode(request.TopSongsSyncMode);
-        var routingRules = WatchlistPreferenceNormalizer.RoutingRules(request.RoutingRules);
+        // A non-null unknown value is a typo, not a request to clear: the normalizer maps
+        // unknown text to null, which would silently erase the stored choice.
+        if (request.DownloadVariantMode.IsSpecified
+            && !string.IsNullOrWhiteSpace(request.DownloadVariantMode.Value)
+            && WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode.Value) is null)
+        {
+            return BadRequest($"'{request.DownloadVariantMode.Value.Trim()}' is not a download variant mode this app offers.");
+        }
+
+        var downloadVariantMode = request.DownloadVariantMode.IsSpecified
+            ? WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode.Value)
+            : null;
+        // TopSongsSyncMode: an explicit null clears the stored value; readers already treat
+        // null as the mirror default. The normalizer maps null to "mirror", so null is kept
+        // here instead of being passed through it.
+        var topSongsSyncMode = request.TopSongsSyncMode.IsSpecified
+            ? (string.IsNullOrWhiteSpace(request.TopSongsSyncMode.Value)
+                ? null
+                : WatchlistPreferenceNormalizer.TopSongsSyncMode(request.TopSongsSyncMode.Value))
+            : null;
+        var routingRules = request.RoutingRules.IsSpecified
+            ? WatchlistPreferenceNormalizer.RoutingRules(request.RoutingRules.Value)
+            : null;
         if (routingRules?.Any(rule => !validFolderIds.Contains(rule.DestinationFolderId)) == true)
         {
             return BadRequest("Routing destination folder was not found or is disabled.");
         }
-        var blockRules = WatchlistPreferenceNormalizer.BlockRules(request.BlockRules);
+        var blockRules = request.BlockRules.IsSpecified
+            ? WatchlistPreferenceNormalizer.BlockRules(request.BlockRules.Value)
+            : null;
 
         var updated = await _repository.UpdateWatchlistPreferencesAsync(
             new LibraryRepository.ArtistWatchPreferenceUpdateInput(
                 artistId,
-                request.DestinationFolderId,
-                request.DestinationFolderOverride,
+                request.DestinationFolderId.Value,
+                request.DestinationFolderOverride.Value,
                 normalizedAlbumGroups,
-                request.WatchArtistTopSongsEnabled,
-                request.WatchArtistLatestReleasesOnly,
+                request.WatchArtistTopSongsEnabled.Value,
+                request.WatchArtistLatestReleasesOnly.Value,
                 preferredEngine,
                 downloadEngineOrder,
                 routingRules,
-                request.AtmosDestinationFolderId,
-                request.AtmosDestinationFolderOverride,
+                request.AtmosDestinationFolderId.Value,
+                request.AtmosDestinationFolderOverride.Value,
                 downloadVariantMode,
                 topSongsSyncMode,
-                request.DownloadDiscographyEnabled,
-                blockRules),
+                request.DownloadDiscographyEnabled.Value,
+                blockRules,
+                DestinationFolderIdSpecified: request.DestinationFolderId.IsSpecified,
+                AtmosDestinationFolderIdSpecified: request.AtmosDestinationFolderId.IsSpecified,
+                PreferredEngineSpecified: request.PreferredEngine.IsSpecified,
+                DownloadEngineOrderSpecified: downloadEngineOrderSpecified,
+                DownloadVariantModeSpecified: request.DownloadVariantMode.IsSpecified,
+                TopSongsSyncModeSpecified: request.TopSongsSyncMode.IsSpecified,
+                DestinationFolderOverrideSpecified: request.DestinationFolderOverride.IsSpecified,
+                AlbumGroupsSpecified: request.WatchedArtistAlbumGroup.IsSpecified,
+                TopSongsEnabledSpecified: request.WatchArtistTopSongsEnabled.IsSpecified,
+                LatestReleasesOnlySpecified: request.WatchArtistLatestReleasesOnly.IsSpecified,
+                RoutingRulesSpecified: request.RoutingRules.IsSpecified,
+                AtmosDestinationFolderOverrideSpecified: request.AtmosDestinationFolderOverride.IsSpecified,
+                DownloadDiscographyEnabledSpecified: request.DownloadDiscographyEnabled.IsSpecified,
+                IgnoreRulesSpecified: request.BlockRules.IsSpecified),
             cancellationToken);
         if (!updated)
         {
             return NotFound("Artist watchlist entry not found.");
         }
 
+        // Answer with what is stored, not with the request: a partial save keeps every
+        // omitted column at its previous value, and echoing the request's nulls would
+        // claim those columns were cleared.
+        var stored = (await _repository.GetWatchlistAsync(cancellationToken))
+            .FirstOrDefault(item => item.ArtistId == artistId);
+        if (stored is null)
+        {
+            return NotFound("Artist watchlist entry not found.");
+        }
+
         var globalSettings = _settingsService?.LoadSettings();
-        var effectivePreferredEngine = preferredEngine
+        var effectivePreferredEngine = stored.PreferredEngine
             ?? (globalSettings is null ? null : DeezSpoTag.Services.Download.ManualDownloadPreferenceResolver.ResolvePreferredEngine(globalSettings));
-        var effectiveDownloadVariantMode = downloadVariantMode
+        var effectiveDownloadVariantMode = stored.DownloadVariantMode
             ?? (globalSettings?.MultiQuality?.Enabled == true && globalSettings.MultiQuality.SecondaryEnabled
                 ? "dual_quality"
                 : "standard");
@@ -415,29 +584,29 @@ public partial class WatchlistApiController
         return Ok(new
         {
             artistId,
-            destinationFolderId = request.DestinationFolderId,
-            destinationFolderOverride = request.DestinationFolderOverride,
-            watchedArtistAlbumGroup = normalizedAlbumGroups,
-            watchArtistTopSongsEnabled = request.WatchArtistTopSongsEnabled,
-            watchArtistLatestReleasesOnly = request.WatchArtistLatestReleasesOnly,
-            preferredEngine,
-            downloadEngineOrder,
-            routingRules,
-            atmosDestinationFolderId = request.AtmosDestinationFolderId,
-            atmosDestinationFolderOverride = request.AtmosDestinationFolderOverride,
-            downloadVariantMode,
-            topSongsSyncMode,
-            downloadDiscographyEnabled = request.DownloadDiscographyEnabled,
-            blockRules,
-            effectiveDestinationFolderId = request.DestinationFolderOverride == true
-                ? request.DestinationFolderId
+            destinationFolderId = stored.DestinationFolderId,
+            destinationFolderOverride = stored.DestinationFolderOverride,
+            watchedArtistAlbumGroup = stored.WatchedAlbumGroups,
+            watchArtistTopSongsEnabled = stored.TopSongsEnabled,
+            watchArtistLatestReleasesOnly = stored.LatestReleasesOnly,
+            preferredEngine = stored.PreferredEngine,
+            downloadEngineOrder = stored.DownloadEngineOrder,
+            routingRules = stored.RoutingRules,
+            atmosDestinationFolderId = stored.AtmosDestinationFolderId,
+            atmosDestinationFolderOverride = stored.AtmosDestinationFolderOverride,
+            downloadVariantMode = stored.DownloadVariantMode,
+            topSongsSyncMode = stored.TopSongsSyncMode,
+            downloadDiscographyEnabled = stored.DownloadDiscographyEnabled,
+            blockRules = stored.IgnoreRules,
+            effectiveDestinationFolderId = stored.DestinationFolderOverride == true
+                ? stored.DestinationFolderId
                 : globalSettings?.MultiQuality?.PrimaryDestinationFolderId,
-            effectiveAtmosDestinationFolderId = request.AtmosDestinationFolderOverride == true
-                ? request.AtmosDestinationFolderId
+            effectiveAtmosDestinationFolderId = stored.AtmosDestinationFolderOverride == true
+                ? stored.AtmosDestinationFolderId
                 : globalSettings?.MultiQuality?.SecondaryDestinationFolderId,
             effectivePreferredEngine,
             effectiveDownloadEngineOrder = string.Equals(effectivePreferredEngine, DeezSpoTag.Services.Download.DownloadSourceCatalog.Custom, StringComparison.Ordinal)
-                ? downloadEngineOrder ?? globalSettings?.DownloadEngineOrder
+                ? stored.DownloadEngineOrder ?? globalSettings?.DownloadEngineOrder
                 : null,
             effectiveDownloadVariantMode
         });
@@ -586,14 +755,17 @@ public partial class WatchlistApiController
         }
 
         var artistId = await ResolveArtistIdForProviderAsync(source, sourceId, spotifyId, deezerId, cancellationToken);
-        await _repository.UpsertArtistSourceIdAsync(artistId, source, sourceId, cancellationToken);
-        if (!string.IsNullOrWhiteSpace(spotifyId))
+        if (await _repository.ArtistExistsAsync(artistId, cancellationToken))
         {
-            await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, spotifyId, cancellationToken);
-        }
-        if (!string.IsNullOrWhiteSpace(deezerId))
-        {
-            await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, deezerId, cancellationToken);
+            await _repository.UpsertArtistSourceIdAsync(artistId, source, sourceId, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(spotifyId))
+            {
+                await _repository.UpsertArtistSourceIdAsync(artistId, SpotifySource, spotifyId, cancellationToken);
+            }
+            if (!string.IsNullOrWhiteSpace(deezerId))
+            {
+                await _repository.UpsertArtistSourceIdAsync(artistId, DeezerSource, deezerId, cancellationToken);
+            }
         }
         var added = await _repository.AddWatchlistAsync(artistId, artistName, spotifyId, deezerId, cancellationToken);
         return CreateAddedResponse(artistName, added);
@@ -678,15 +850,17 @@ public partial class WatchlistApiController
 
         if (!string.IsNullOrWhiteSpace(deezerId))
         {
+            // A Deezer id is an id, not a local artist primary key. Only a verified
+            // watchlist/artist_source mapping may be reused.
+            var watchedDeezer = await _repository.GetWatchlistedArtistIdByProviderIdAsync(DeezerSource, deezerId, cancellationToken);
+            if (watchedDeezer.HasValue)
+            {
+                return watchedDeezer.Value;
+            }
             var byDeezer = await _repository.GetArtistIdBySourceIdAsync(DeezerSource, deezerId, cancellationToken);
             if (byDeezer.HasValue)
             {
                 return byDeezer.Value;
-            }
-
-            if (long.TryParse(deezerId, out var parsed))
-            {
-                return parsed;
             }
         }
 
@@ -703,6 +877,11 @@ public partial class WatchlistApiController
 
         if (!string.IsNullOrWhiteSpace(spotifyId))
         {
+            var watchedSpotify = await _repository.GetWatchlistedArtistIdByProviderIdAsync(SpotifySource, spotifyId, cancellationToken);
+            if (watchedSpotify.HasValue)
+            {
+                return watchedSpotify.Value;
+            }
             var bySpotify = await _repository.GetArtistIdBySourceIdAsync(SpotifySource, spotifyId, cancellationToken);
             if (bySpotify.HasValue)
             {
@@ -712,15 +891,15 @@ public partial class WatchlistApiController
 
         if (!string.IsNullOrWhiteSpace(deezerId))
         {
+            var watchedDeezer = await _repository.GetWatchlistedArtistIdByProviderIdAsync(DeezerSource, deezerId, cancellationToken);
+            if (watchedDeezer.HasValue)
+            {
+                return watchedDeezer.Value;
+            }
             var byDeezer = await _repository.GetArtistIdBySourceIdAsync(DeezerSource, deezerId, cancellationToken);
             if (byDeezer.HasValue)
             {
                 return byDeezer.Value;
-            }
-
-            if (long.TryParse(deezerId, out var parsed))
-            {
-                return parsed;
             }
         }
 
@@ -740,13 +919,13 @@ public partial class WatchlistApiController
             return existing.Value;
         }
 
-        if (long.TryParse(deezerId, out var parsed))
-        {
-            return parsed;
-        }
-
         if (!string.IsNullOrWhiteSpace(spotifyId))
         {
+            var watchedSpotify = await _repository.GetWatchlistedArtistIdByProviderIdAsync(SpotifySource, spotifyId, cancellationToken);
+            if (watchedSpotify.HasValue)
+            {
+                return watchedSpotify.Value;
+            }
             var bySpotify = await _repository.GetArtistIdBySourceIdAsync(SpotifySource, spotifyId, cancellationToken);
             if (bySpotify.HasValue)
             {

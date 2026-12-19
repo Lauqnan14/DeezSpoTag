@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using DeezSpoTag.Web.Controllers;
@@ -26,6 +27,75 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.DoesNotContain("RunActiveCycleTargetWorkAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ProcessTargetSyncWorkAsync", hostedSource, StringComparison.Ordinal);
     }
+    [Fact]
+    public void Finalization_BuildsOnePlaylistLookupPerPassInsteadOfReloadingPerStage()
+    {
+        var source = ReadSource("DeezSpoTag.Web/Services/WatchlistFinalizationService.cs");
+        var notifyStart = source.IndexOf(
+            "public async Task<WatchlistFinalizationOutcome> NotifyQueueItemFinalizedAsync(",
+            StringComparison.Ordinal);
+        var verifyStart = source.IndexOf(
+            "private async Task<List<WatchlistFinalizedNotification>> VerifyNotificationsAsync(",
+            notifyStart,
+            StringComparison.Ordinal);
+        Assert.True(notifyStart >= 0 && verifyStart > notifyStart);
+        var notifyBody = source[notifyStart..verifyStart];
+        Assert.Contains("new FinalizationLookupContext(this)", notifyBody, StringComparison.Ordinal);
+        Assert.Contains("await lookup.LoadPlaylistsAsync(cancellationToken)", notifyBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetPlaylistWatchlistAsync", notifyBody, StringComparison.Ordinal);
+        // Exactly one playlist read remains in the whole service: the shared lookup's.
+        Assert.Equal(1, source.Split("GetPlaylistWatchlistAsync").Length - 1);
+        var verifyEnd = source.IndexOf(
+            "private static string? ResolveRoutableFinalPath(",
+            verifyStart,
+            StringComparison.Ordinal);
+        Assert.True(verifyEnd > verifyStart);
+        // Verification reuses the lookup: it neither reloads playlists nor builds its own caches.
+        var verifyBody = source[verifyStart..verifyEnd];
+        Assert.DoesNotContain("GetPlaylistWatchlistAsync", verifyBody, StringComparison.Ordinal);
+        Assert.Contains("lookup.FindCandidateAsync(", verifyBody, StringComparison.Ordinal);
+        Assert.Contains("lookup.FindMissingTrackAsync(", verifyBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PlaylistMarker_IsClearedOnEveryPerItemExitIncludingTheContinuePaths()
+    {
+        // The per-item marker tells the reset endpoint the coordinator owns a playlist. A
+        // continue (systemic failure, circuit open, 429) leaves the rest of the loop body,
+        // so the clear must sit in a finally that wraps every exit after the marker write.
+        var hosted = ReadSource("DeezSpoTag.Web/Services/WatchlistRunCoordinator.cs");
+        var markerStart = hosted.IndexOf(
+            "await SaveSchedulerStateAsync(\n                        repository,\n                        activeItem.Source,\n                        activeItem.Playlist!.SourceId,",
+            StringComparison.Ordinal);
+        Assert.True(markerStart >= 0);
+        var loopEnd = hosted.IndexOf(
+            "var elapsedMs = runTimer.Elapsed.TotalMilliseconds;",
+            markerStart,
+            StringComparison.Ordinal);
+        Assert.True(loopEnd > markerStart);
+        var body = hosted[markerStart..loopEnd];
+        var finallyIndex = body.IndexOf(
+            "finally\n                    {\n                        // Any exit from this item",
+            StringComparison.Ordinal);
+        Assert.True(finallyIndex > 0);
+        Assert.Contains(
+            "await ClearSchedulerActiveItemAsync(repository);",
+            body[finallyIndex..],
+            StringComparison.Ordinal);
+
+        var continueIndexes = new List<int>();
+        for (var index = body.IndexOf("continue;", StringComparison.Ordinal);
+             index >= 0;
+             index = body.IndexOf("continue;", index + 1, StringComparison.Ordinal))
+        {
+            continueIndexes.Add(index);
+        }
+
+        // LockBusy, systemic failure, hosted-service failure and 429 all leave through continue.
+        Assert.Equal(4, continueIndexes.Count);
+        Assert.All(continueIndexes, index => Assert.True(index < finallyIndex));
+    }
+
     private static readonly string RepoRoot = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
 

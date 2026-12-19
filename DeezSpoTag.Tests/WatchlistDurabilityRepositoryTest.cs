@@ -3662,6 +3662,294 @@ VALUES
         Assert.Equal(new[] { "album", "single" }, stored.WatchedAlbumGroups);
     }
 
+    [Fact]
+    public async Task UpsertPlaylistWatchPreference_UnspecifiedFields_KeepStoredValues()
+    {
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "patch-playlist", 11, "plex", ["plex"], "qobuz", null, "dual_quality",
+                "mirror", true, false, AtmosDestinationFolderId: 12));
+
+        var updated = await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "patch-playlist", null, "plex", ["plex"], null, null, null,
+                "append", true, false,
+                DestinationFolderIdSpecified: false,
+                AtmosDestinationFolderIdSpecified: false,
+                PreferredEngineSpecified: false,
+                DownloadEngineOrderSpecified: false,
+                DownloadVariantModeSpecified: false,
+                SyncModeSpecified: true,
+                RoutingRulesSpecified: false,
+                IgnoreRulesSpecified: false));
+
+        Assert.NotNull(updated);
+        Assert.Equal(11, updated!.DestinationFolderId);
+        Assert.Equal(12, updated.AtmosDestinationFolderId);
+        Assert.Equal("qobuz", updated.PreferredEngine);
+        Assert.Equal("dual_quality", updated.DownloadVariantMode);
+        Assert.Equal("append", updated.SyncMode);
+    }
+
+    [Fact]
+    public async Task UpdateWatchlistPreferences_UnspecifiedFields_KeepStoredValues()
+    {
+        await _repository.AddWatchlistAsync(4246, "Patch Artist", "artist-patch-repo", null);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4246, 7, true, ["album"], true, false, "qobuz", null,
+                [new PlaylistTrackRoutingRule("artist", "equals", "Radiohead", 7, 0)],
+                8, true, "dual_quality", "append", true,
+                [new PlaylistTrackBlockRule("title", "contains", "Intro", 0)]));
+
+        var updated = await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4246, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                DestinationFolderIdSpecified: false,
+                AtmosDestinationFolderIdSpecified: false,
+                PreferredEngineSpecified: false,
+                DownloadEngineOrderSpecified: false,
+                DownloadVariantModeSpecified: false,
+                TopSongsSyncModeSpecified: false,
+                DestinationFolderOverrideSpecified: false,
+                AlbumGroupsSpecified: false,
+                TopSongsEnabledSpecified: false,
+                LatestReleasesOnlySpecified: false,
+                RoutingRulesSpecified: false,
+                AtmosDestinationFolderOverrideSpecified: false,
+                DownloadDiscographyEnabledSpecified: false,
+                IgnoreRulesSpecified: false));
+
+        Assert.True(updated);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4246);
+        Assert.Equal(7, stored.DestinationFolderId);
+        Assert.True(stored.DestinationFolderOverride);
+        Assert.Equal(["album"], stored.WatchedAlbumGroups);
+        Assert.True(stored.TopSongsEnabled);
+        Assert.False(stored.LatestReleasesOnly);
+        Assert.Equal("qobuz", stored.PreferredEngine);
+        Assert.Equal("dual_quality", stored.DownloadVariantMode);
+        Assert.Equal("append", stored.TopSongsSyncMode);
+        Assert.Equal(8, stored.AtmosDestinationFolderId);
+        Assert.True(stored.AtmosDestinationFolderOverride);
+        Assert.True(stored.DownloadDiscographyEnabled);
+        var routing = Assert.Single(stored.RoutingRules!);
+        Assert.Equal(("artist", "equals", "Radiohead", 7L), (routing.ConditionField, routing.ConditionOperator, routing.ConditionValue, routing.DestinationFolderId));
+        var blocked = Assert.Single(stored.IgnoreRules!);
+        Assert.Equal(("title", "contains", "Intro"), (blocked.ConditionField, blocked.ConditionOperator, blocked.ConditionValue));
+    }
+
+    [Fact]
+    public async Task UpdateWatchlistPreferences_ExplicitNulls_ClearStoredValues()
+    {
+        await _repository.AddWatchlistAsync(4247, "Clear Artist", "artist-clear-repo", null);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4247, 7, true, ["album"], true, true, "qobuz", null,
+                [new PlaylistTrackRoutingRule("artist", "equals", "Radiohead", 7, 0)],
+                8, true, "dual_quality", "append", true,
+                [new PlaylistTrackBlockRule("title", "contains", "Intro", 0)]));
+
+        // Explicit nulls (flags left at their default true) clear every column.
+        var updated = await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4247, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
+
+        Assert.True(updated);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4247);
+        Assert.Null(stored.DestinationFolderId);
+        Assert.Null(stored.DestinationFolderOverride);
+        Assert.Null(stored.WatchedAlbumGroups);
+        Assert.Null(stored.TopSongsEnabled);
+        Assert.Null(stored.LatestReleasesOnly);
+        Assert.Null(stored.PreferredEngine);
+        Assert.Null(stored.RoutingRules);
+        Assert.Null(stored.AtmosDestinationFolderId);
+        Assert.Null(stored.AtmosDestinationFolderOverride);
+        Assert.Null(stored.DownloadVariantMode);
+        Assert.Null(stored.TopSongsSyncMode);
+        Assert.Null(stored.DownloadDiscographyEnabled);
+        Assert.Null(stored.IgnoreRules);
+    }
+
+    [Fact]
+    public async Task UpsertPlaylistWatchPreferences_BatchFailure_RollsBackEveryRow()
+    {
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "batch-existing", 5, "plex", ["plex"], null, null, null, null, true, false));
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var trigger = new SqliteCommand("""
+                CREATE TRIGGER fail_batch_second
+                BEFORE INSERT ON playlist_watch_preferences
+                WHEN NEW.source_id = 'batch-failing'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced mid-batch failure');
+                END;
+                """, connection);
+            await trigger.ExecuteNonQueryAsync();
+        }
+
+        await Assert.ThrowsAsync<SqliteException>(() => _repository.UpsertPlaylistWatchPreferencesAsync(
+        [
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "batch-first", 6, "plex", ["plex"], null, null, null, null, true, false),
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "batch-failing", 7, "plex", ["plex"], null, null, null, null, true, false)
+        ]));
+
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-first"));
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-failing"));
+        // The pre-existing row is untouched by the rolled-back batch.
+        Assert.Equal(5, (await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-existing"))?.DestinationFolderId);
+    }
+
+    [Fact]
+    public async Task UpsertPlaylistWatchPreferences_InvalidKey_RejectsWholeBatchWithoutWriting()
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => _repository.UpsertPlaylistWatchPreferencesAsync(
+        [
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "batch-valid-before-invalid", 6, "plex", ["plex"], null, null, null, null, true, false),
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                " ", "missing-source", 7, "plex", ["plex"], null, null, null, null, true, false)
+        ]));
+
+        // The valid first item must not have been written by the rejected batch.
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-valid-before-invalid"));
+    }
+
+    [Fact]
+    public async Task UpsertPlaylistWatchPreference_InvalidKey_ReturnsNullWithoutWriting()
+    {
+        // The single-row overload keeps its null contract for an unusable key; only the
+        // batch overload refuses it loudly.
+        Assert.Null(await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                " ", "missing-source", 7, "plex", ["plex"], null, null, null, null, true, false)));
+        Assert.Null(await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "  ", 7, "plex", ["plex"], null, null, null, null, true, false)));
+
+        Assert.Equal(0L, Convert.ToInt64(await QueryScalarAsync("SELECT COUNT(*) FROM playlist_watch_preferences;")));
+    }
+
+    [Fact]
+    public async Task UpsertPlaylistWatchPreferences_ReadBackFailure_RollsBackInsteadOfReportingPostCommitFailure()
+    {
+        await ExecuteSqlAsync("""
+            CREATE TRIGGER corrupt_routing_rules_after_insert
+            AFTER INSERT ON playlist_watch_preferences
+            WHEN NEW.source_id = 'batch-corrupt-read'
+            BEGIN
+                UPDATE playlist_watch_preferences
+                SET routing_rules_json = 'not-json'
+                WHERE source_id = 'batch-corrupt-read';
+            END;
+            """);
+
+        // Reading the saved row back fails (invalid stored JSON). Because the read happens
+        // inside the transaction, the batch rolls back: a caller that got an exception can
+        // rely on nothing having been committed.
+        await Assert.ThrowsAsync<JsonException>(() => _repository.UpsertPlaylistWatchPreferencesAsync(
+        [
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "batch-corrupt-read", 6, "plex", ["plex"], null, null, null, null, true, false)
+        ]));
+
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-corrupt-read"));
+    }
+
+    [Fact]
+    public async Task GetPlaylistWatchlistEntry_CaseInsensitiveLookup_MatchesLegacySourceSpelling_AndPrefersExactRow()
+    {
+        // Legacy rows can carry a source spelling that was never normalized to lower case.
+        await ExecuteSqlAsync("INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('Spotify', 'legacy-case', 'Legacy');");
+
+        Assert.Null(await _repository.GetPlaylistWatchlistEntryAsync("spotify", "legacy-case"));
+        var legacy = await _repository.GetPlaylistWatchlistEntryAsync("spotify", "legacy-case", ignoreSourceIdCase: true);
+        Assert.Equal("Legacy", legacy?.Name);
+
+        await ExecuteSqlAsync("INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', 'legacy-case', 'Exact');");
+        var exact = await _repository.GetPlaylistWatchlistEntryAsync("spotify", "legacy-case", ignoreSourceIdCase: true);
+        Assert.Equal("Exact", exact?.Name);
+        var exactIdDifferentCase = await _repository.GetPlaylistWatchlistEntryAsync("spotify", "LEGACY-CASE", ignoreSourceIdCase: true);
+        Assert.Equal("Exact", exactIdDifferentCase?.Name);
+
+        // Two rows with the same source and ids differing only by case isolate the
+        // source_id ordering branch: the exact id must win in both directions,
+        // independent of row insertion order.
+        await ExecuteSqlAsync("INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', 'case-id', 'Lower id');");
+        await ExecuteSqlAsync("INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', 'CASE-ID', 'Upper id');");
+        Assert.Equal("Upper id",
+            (await _repository.GetPlaylistWatchlistEntryAsync("spotify", "CASE-ID", ignoreSourceIdCase: true))?.Name);
+        Assert.Equal("Lower id",
+            (await _repository.GetPlaylistWatchlistEntryAsync("spotify", "case-id", ignoreSourceIdCase: true))?.Name);
+    }
+
+    [Fact]
+    public async Task WatchlistSchedulerState_HalfActiveMarker_ReadsAndWritesAsNoActiveItem()
+    {
+        await ExecuteSqlAsync("""
+            INSERT INTO watchlist_scheduler_state (watch_type, active_source, active_source_id, active_started_utc)
+            VALUES ('playlist', 'spotify', NULL, '2026-01-02T03:04:05+00:00');
+            """);
+
+        var state = await _repository.GetWatchlistSchedulerStateAsync("playlist");
+        Assert.Null(state?.ActiveSource);
+        Assert.Null(state?.ActiveSourceId);
+        // A start time without an active item describes nothing and is dropped with it.
+        Assert.Null(state?.ActiveStartedUtc);
+
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist", "Spotify", null, DateTimeOffset.UtcNow, null));
+        var updated = await _repository.GetWatchlistSchedulerStateAsync("playlist");
+        Assert.Null(updated?.ActiveSource);
+        Assert.Null(updated?.ActiveSourceId);
+        Assert.Null(updated?.ActiveStartedUtc);
+        // The column itself is cleared, not merely hidden by the reader.
+        Assert.Equal(DBNull.Value, await QueryScalarAsync(
+            "SELECT active_started_utc FROM watchlist_scheduler_state WHERE watch_type='playlist';"));
+    }
+
+    [Fact]
+    public async Task WatchlistSchedulerState_CompleteActivePair_RoundTripsStartedTime()
+    {
+        var started = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var progress = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist", "Spotify", " pl-active ", started, progress));
+
+        var state = await _repository.GetWatchlistSchedulerStateAsync("playlist");
+        Assert.Equal("spotify", state?.ActiveSource);
+        Assert.Equal("pl-active", state?.ActiveSourceId);
+        Assert.Equal(started, state?.ActiveStartedUtc);
+        Assert.Equal(progress, state?.LastProgressUtc);
+    }
+
+    [Fact]
+    public async Task GetPlaylistWatchArtworkStates_ReturnsOnlyRequestedKeys()
+    {
+        foreach (var (source, sourceId) in new[] { ("spotify", "art-one"), ("spotify", "art-two"), ("deezer", "art-three") })
+        {
+            await _repository.UpsertPlaylistWatchArtworkStateAsync(
+                new PlaylistWatchArtworkStateDto(
+                    source, sourceId, null, null, null, null, null, "ready", null, null, $"rev-{sourceId}"));
+        }
+
+        var states = await _repository.GetPlaylistWatchArtworkStatesAsync(
+            [(" SPOTIFY ", " art-one "), ("spotify", "art-two")]);
+
+        Assert.Equal(2, states.Count);
+        Assert.Equal("rev-art-one", states["spotify:art-one"].Revision);
+        Assert.Equal("rev-art-two", states["spotify:art-two"].Revision);
+        Assert.False(states.ContainsKey("deezer:art-three"));
+    }
+
     private static LibraryRepository.ArtistWatchPreferenceUpdateInput PreferenceInput(
         long artistId,
         IReadOnlyCollection<string>? albumGroups,

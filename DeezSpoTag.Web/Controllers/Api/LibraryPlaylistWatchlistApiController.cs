@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using DeezSpoTag.Integrations;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
@@ -8,7 +9,6 @@ using System.Linq;
 using Microsoft.AspNetCore.Mvc;
 using System;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.Net.Http.Headers;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Queue;
@@ -66,7 +66,7 @@ public sealed class LibraryPlaylistWatchlistDependencies
     public required LibraryConfigStore ConfigStore { get; init; }
     public required PlaylistWatchReconciler PlaylistWatchReconciler { get; init; }
     public required PlaylistSyncService PlaylistSyncService { get; init; }
-      public PlaylistSyncTargetRegistry? PlaylistSyncTargetRegistry { get; init; }
+    public PlaylistSyncTargetRegistry? PlaylistSyncTargetRegistry { get; init; }
 
     /// <summary>Per-playlist sync schedules. Optional so a deployment without the store still serves.</summary>
     public PlaylistSyncScheduleStore? PlaylistSyncScheduleStore { get; init; }
@@ -161,9 +161,21 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var hydrated = new List<PlaylistWatchlistDto>(items.Count);
-        foreach (var item in items)
+        if (items.Count > 0)
         {
-            hydrated.Add(await HydratePlaylistVisualAsync(item, cancellationToken));
+            // One artwork-state query for the whole page instead of one per playlist.
+            var artworkStates = await _repository.GetPlaylistWatchArtworkStatesAsync(
+                items.Select(static item => (item.Source, item.SourceId)).ToList(),
+                cancellationToken);
+            foreach (var item in items)
+            {
+                // Artwork rows are written with the playlist's stored source spelling and a
+                // trimmed id; the alias-normalized form could name a different row
+                // ("itunes" vs "apple"), and an untrimmed id would miss a padded legacy row.
+                hydrated.Add(HydratePlaylistVisual(
+                    item,
+                    artworkStates.GetValueOrDefault($"{item.Source}:{item.SourceId.Trim()}")));
+            }
         }
         return Ok(hydrated);
     }
@@ -240,7 +252,12 @@ public partial class WatchlistApiController : ControllerBase
     {
         if (!queueStatusAvailable)
         {
-            return playlists.Select(static item => item with { DownloadingTrackCount = 0 }).ToList();
+            // Without a readable queue there is no evidence of either state; reporting a
+            // stale persisted count for one column and zero for the other would disagree
+            // with the queueStatusAvailable flag the client uses to explain the zeros.
+            return playlists
+                .Select(static item => item with { QueuedTrackCount = 0, DownloadingTrackCount = 0 })
+                .ToList();
         }
 
         var claimsByPlaylist = claims.GroupBy(
@@ -304,9 +321,16 @@ public partial class WatchlistApiController : ControllerBase
                 || !DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(queueState, DateTimeOffset.UtcNow))
             : (int?)null;
         var hydratedPlaylists = new List<PlaylistWatchlistDto>(playlists.Count);
+        var artworkStates = await _repository.GetPlaylistWatchArtworkStatesAsync(
+            playlists.Select(static playlist => (playlist.Source, playlist.SourceId)).ToList(),
+            cancellationToken);
         foreach (var playlist in ApplyQueuePresentationCounts(playlists, pendingClaims, queueByUuid, queueStatusAvailable))
         {
-            hydratedPlaylists.Add(await HydratePlaylistVisualAsync(playlist, cancellationToken));
+            // Artwork rows are written with the playlist's stored source spelling and a
+            // trimmed id; the alias-normalized form could name a different row
+            // ("itunes" vs "apple"), and an untrimmed id would miss a padded legacy row.
+            var key = $"{playlist.Source}:{playlist.SourceId.Trim()}";
+            hydratedPlaylists.Add(HydratePlaylistVisual(playlist, artworkStates.GetValueOrDefault(key)));
         }
         playlists = hydratedPlaylists;
         var syncJobs = await _repository.GetWatchlistSyncJobStatusCountsAsync(cancellationToken);
@@ -361,7 +385,6 @@ public partial class WatchlistApiController : ControllerBase
             });
         }
 
-        await _repository.CloseExpiredWatchlistTargetCircuitsAsync(cancellationToken);
         var drift = await _repository.DetectWatchlistStateDriftAsync(
             WatchlistPostDownloadSyncService.MaxSyncAttempts,
             cancellationToken);
@@ -402,8 +425,11 @@ public partial class WatchlistApiController : ControllerBase
                 : new
                 {
                     watchType = scheduler.WatchType,
-                    activeSource = scheduler.ActiveSource,
-                    activeSourceId = scheduler.ActiveSourceId,
+                    // The active item is only meaningful as a pair. Mapping a half-written
+                    // row honestly means reporting neither field rather than a source the
+                    // UI could match with a missing id (or an id with no source).
+                    activeSource = string.IsNullOrWhiteSpace(scheduler.ActiveSourceId) ? null : scheduler.ActiveSource,
+                    activeSourceId = string.IsNullOrWhiteSpace(scheduler.ActiveSource) ? null : scheduler.ActiveSourceId,
                     activeStartedUtc = scheduler.ActiveStartedUtc,
                     lastProgressUtc = scheduler.LastProgressUtc,
                     cycleStatus = scheduler.CycleStatus,
@@ -482,9 +508,9 @@ public partial class WatchlistApiController : ControllerBase
         });
     }
 
-    private async Task<PlaylistWatchlistDto> HydratePlaylistVisualAsync(
+    private PlaylistWatchlistDto HydratePlaylistVisual(
         PlaylistWatchlistDto item,
-        CancellationToken cancellationToken)
+        PlaylistWatchArtworkStateDto? artworkState)
     {
         var visual = _playlistVisualService.GetStoredVisual(item.Source, item.SourceId);
         if (visual is null || string.IsNullOrWhiteSpace(visual.Url))
@@ -497,10 +523,6 @@ public partial class WatchlistApiController : ControllerBase
         // "Artwork changed" is a persisted inspection event (a new visual replaced a
         // previously stored one), not the cover file's write time: a just-added
         // playlist's first download is recent but is not a change.
-        var artworkState = await _repository.GetPlaylistWatchArtworkStateAsync(
-            item.Source,
-            item.SourceId,
-            cancellationToken);
         return item with
         {
             ImageUrl = visual.Url,
@@ -529,13 +551,10 @@ public partial class WatchlistApiController : ControllerBase
 
         var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
         var normalizedSourceId = (sourceId ?? string.Empty).Trim();
-        var playlist = await _repository.GetPlaylistWatchlistEntryAsync(
-            normalizedSource,
-            normalizedSourceId,
-            cancellationToken);
+        var playlist = await FindWatchlistItemAsync(normalizedSource, normalizedSourceId, cancellationToken);
         var activeVisual = playlist is null
             ? null
-            : _playlistVisualService.GetStoredVisual(normalizedSource, normalizedSourceId);
+            : _playlistVisualService.GetStoredVisual(playlist.Source, playlist.SourceId);
         return Ok(new
         {
             watching = playlist != null,
@@ -962,10 +981,20 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var watchlist = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
-        var existingKeys = watchlist
-            .Select(item => $"{WatchlistPreferenceNormalizer.PlaylistSource(item.Source)}:{item.SourceId}")
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (request.Count != existingKeys.Count)
+        // Case-insensitive keys can collide when two monitored rows differ only by case;
+        // ToDictionary would throw and turn a bad request into a 500.
+        var existingByKey = new Dictionary<string, PlaylistWatchlistDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in watchlist)
+        {
+            // Legacy rows can keep surrounding whitespace in the stored id; the request
+            // side is trimmed, so the key must be too or that row could never reorder.
+            var key = $"{WatchlistPreferenceNormalizer.PlaylistSource(item.Source)}:{item.SourceId.Trim()}";
+            if (!existingByKey.TryAdd(key, item))
+            {
+                return BadRequest("Monitored playlists contain source ids that differ only by case; remove one before reordering.");
+            }
+        }
+        if (request.Count != existingByKey.Count)
         {
             return BadRequest("Playlist priority order must include every monitored playlist.");
         }
@@ -982,22 +1011,34 @@ public partial class WatchlistApiController : ControllerBase
                 return BadRequest("Playlist source and id are required.");
             }
 
-            var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(item.Source);
-            var key = $"{normalizedSource}:{item.SourceId}";
-            if (!existingKeys.Contains(key))
+            // Match on the normalized key but persist the stored spelling, so a
+            // request with surrounding whitespace or different casing updates the
+            // real row instead of silently doing nothing.
+            var key = $"{WatchlistPreferenceNormalizer.PlaylistSource(item.Source)}:{item.SourceId.Trim()}";
+            if (!existingByKey.TryGetValue(key, out var existing))
             {
                 return BadRequest("Playlist priority order contains a playlist that is not monitored.");
             }
 
-            if (!seen.Add(key))
+            if (!seen.Add($"{existing.Source}:{existing.SourceId.Trim()}"))
             {
                 return BadRequest("Playlist priority order contains duplicate playlists.");
             }
 
-            priorities.Add((normalizedSource, item.SourceId, index + 1));
+            priorities.Add((
+                existing.Source,
+                existing.SourceId,
+                index + 1));
         }
 
-        await _repository.UpdatePlaylistWatchlistPrioritiesAsync(priorities, cancellationToken);
+        var updatedRows = await _repository.UpdatePlaylistWatchlistPrioritiesAsync(priorities, cancellationToken);
+        if (updatedRows != priorities.Count)
+        {
+            // A row that vanished (or a case-colliding legacy duplicate) means the order was
+            // not fully applied; reporting Ok would claim a reorder that did not happen.
+            return Conflict("Playlist priority order could not be applied; the monitored playlist list changed.");
+        }
+
         var updated = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
         _watchlistCoordinator?.ResetPlaylistRuntimeStateForAll(updated);
         // No run request: priority changes apply from the next authorized cycle and must
@@ -1011,14 +1052,14 @@ public partial class WatchlistApiController : ControllerBase
     public sealed record PlaylistWatchPreferenceRequest(
         string Source,
         string SourceId,
-        long? FolderId,
-        long? AtmosFolderId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<long?> FolderId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<long?> AtmosFolderId,
         string? Service,
         List<string>? SyncTargets,
-        string? PreferredEngine,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> PreferredEngine,
         DownloadEngineOrderSettings? DownloadEngineOrder,
-        string? DownloadVariantMode,
-        string? SyncMode,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> DownloadVariantMode,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] PatchValue<string?> SyncMode,
         bool? UpdateArtwork,
         bool? ReuseSavedArtwork,
         List<PlaylistTrackRoutingRule>? RoutingRules = null,
@@ -1033,7 +1074,19 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var items = await _repository.GetPlaylistWatchPreferencesAsync(cancellationToken);
-        return Ok(items);
+        var monitored = (await _repository.GetPlaylistWatchlistAsync(cancellationToken))
+            // Preferences store a trimmed id, so a padded legacy watchlist row must be
+            // trimmed here too or its own preference is hidden as orphaned.
+            .Select(item => $"{WatchlistPreferenceNormalizer.PlaylistSource(item.Source)}:{item.SourceId.Trim()}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // The global routing template is an internal storage row, and a preference left
+        // behind by a removed playlist is not a monitored playlist's settings: neither
+        // belongs in the UI's preference list.
+        var visible = items.Where(item =>
+            !string.Equals(item.Source, GlobalRoutingTemplateSource, StringComparison.OrdinalIgnoreCase)
+            && monitored.Contains($"{WatchlistPreferenceNormalizer.PlaylistSource(item.Source)}:{item.SourceId.Trim()}"))
+            .ToList();
+        return Ok(visible);
     }
 
     [HttpGet("preferences/{source}/{sourceId}")]
@@ -1063,7 +1116,8 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var validFolderIds = await GetValidFolderIdsAsync(cancellationToken);
-        var results = new List<object>(requests.Count);
+        // Validate the whole batch before writing anything: a partially applied batch that
+        // still answers 400 leaves the caller unable to tell which items were saved.
         foreach (var request in requests)
         {
             var validationError = ValidatePlaylistPreferenceRequest(request, validFolderIds);
@@ -1071,21 +1125,97 @@ public partial class WatchlistApiController : ControllerBase
             {
                 return BadRequest(validationError);
             }
-
-            var saved = await SaveSinglePreferenceAsync(request, cancellationToken);
-            if (saved is null)
-            {
-                continue;
-            }
-
-            results.Add(saved);
         }
 
-        return Ok(results);
+        // A preference for a playlist that is not monitored would only be hidden again by
+        // the preference listing, so the batch is refused instead of storing invisible rows.
+        var monitoredItems = new List<PlaylistWatchlistDto>(requests.Count);
+        foreach (var request in requests)
+        {
+            var monitoredItem = await FindWatchlistItemAsync(request.Source, request.SourceId, cancellationToken);
+            if (monitoredItem is null)
+            {
+                return BadRequest(
+                    $"Playlist {WatchlistPreferenceNormalizer.PlaylistSource(request.Source)}:{request.SourceId.Trim()} is not monitored.");
+            }
+
+            monitoredItems.Add(monitoredItem);
+        }
+
+        var connectedTargets = await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken);
+        var plans = new List<PreparedPreferenceSave>(requests.Count);
+        for (var index = 0; index < requests.Count; index++)
+        {
+            var plan = await PreparePreferenceSaveAsync(
+                requests[index], monitoredItems[index], connectedTargets, cancellationToken);
+            if (plan is null)
+            {
+                // Unreachable today (the request key was validated above); a null plan can
+                // only mean a malformed key, which is a client error, not a server fault.
+                return BadRequest("Playlist source and id are required.");
+            }
+
+            plans.Add(plan);
+        }
+
+        // One transaction for the whole batch: if any row fails, no row is saved, so a caller
+        // never has to infer which half of the list landed.
+        var saved = await _repository.UpsertPlaylistWatchPreferencesAsync(
+            plans.Select(static plan => plan.Input).ToList(),
+            cancellationToken);
+        if (saved.Count != plans.Count || saved.Any(static item => item is null))
+        {
+            return StatusCode(500, "Failed to save playlist preference.");
+        }
+
+        for (var index = 0; index < plans.Count; index++)
+        {
+            if (saved[index] is { } preference)
+            {
+                await SaveSinglePreferenceAsync(plans[index], preference, cancellationToken);
+            }
+        }
+
+        // No run request: saving preferences (including a first destination) takes
+        // effect from the next authorized cycle or a manual check.
+        return Ok(saved);
     }
 
-    private async Task<object?> SaveSinglePreferenceAsync(
+    /// <summary>
+    /// Finishes one saved preference by provisioning its target playlist containers.
+    /// </summary>
+    private async Task SaveSinglePreferenceAsync(
+        PreparedPreferenceSave plan,
+        PlaylistWatchPreferenceDto preference,
+        CancellationToken cancellationToken)
+    {
+        // Create the destination playlist container (name/description/artwork) on every
+        // newly-configured target immediately, instead of waiting for the first batch of
+        // tracks to download and the periodic reconciliation pass to happen to run. A
+        // playlist without a destination folder is disabled by the coordinator, so it has
+        // nothing to sync and no container to create.
+        if (plan.Item is { } item && preference.DestinationFolderId is > 0)
+        {
+            try
+            {
+                await _playlistSyncService.EnsureTargetPlaylistContainersAsync(item, preference, cancellationToken);
+            }
+            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+            {
+                // Best-effort -- the normal reconciliation/target-sync pipeline will retry
+                // container creation on its own schedule if this attempt fails.
+            }
+        }
+    }
+
+    private sealed record PreparedPreferenceSave(
+        LibraryRepository.PlaylistWatchPreferenceUpsertInput Input,
+        PlaylistWatchlistDto? Item);
+
+    private async Task<PreparedPreferenceSave?> PreparePreferenceSaveAsync(
         PlaylistWatchPreferenceRequest request,
+        PlaylistWatchlistDto monitoredItem,
+        IReadOnlyList<string> connectedTargets,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Source) || string.IsNullOrWhiteSpace(request.SourceId))
@@ -1093,71 +1223,67 @@ public partial class WatchlistApiController : ControllerBase
             return null;
         }
 
-        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(request.Source);
-        var existing = await _repository.GetPlaylistWatchPreferenceAsync(normalizedSource, request.SourceId, cancellationToken);
+        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(monitoredItem.Source);
+        // The monitored row owns the stored spelling. Saving under the request's spelling
+        // would create a second preference row that the coordinator - which keys by the
+        // stored playlist - never sees.
+        var sourceId = monitoredItem.SourceId;
+        var existing = await _repository.GetPlaylistWatchPreferenceAsync(normalizedSource, sourceId, cancellationToken);
         var normalizedArtwork = NormalizeArtworkPreference(
             request.ReuseSavedArtwork ?? existing?.ReuseSavedArtwork ?? false);
-        var routingRules = request.RoutingRules == null
-            ? existing?.RoutingRules
-            : WatchlistPreferenceNormalizer.RoutingRules(request.RoutingRules);
-        var blockRules = request.BlockRules == null
-            ? existing?.IgnoreRules
-            : WatchlistPreferenceNormalizer.BlockRules(request.BlockRules);
-        var preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(request.PreferredEngine);
-        var downloadEngineOrder = string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal)
-            ? NormalizePlaylistDownloadEngineOrder(request.DownloadEngineOrder ?? existing?.DownloadEngineOrder)
+        var preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(request.PreferredEngine.Value);
+        var preferredEngineIsCustom = string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal);
+        // The order column is written only when an order is actually persisted, or when
+        // leaving Custom deliberately clears a stored one.
+        var downloadEngineOrderSpecified = request.DownloadEngineOrder != null
+            || (request.PreferredEngine.IsSpecified && !preferredEngineIsCustom);
+        var downloadEngineOrder = preferredEngineIsCustom && request.DownloadEngineOrder is { } requestedOrder
+            ? NormalizePlaylistDownloadEngineOrder(requestedOrder)
             : null;
-        var connectedTargets = await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken);
         var syncTargets = NormalizePlaylistSyncTargets(request.SyncTargets, request.Service, existing)
             .Where(target => connectedTargets.Contains(target, StringComparer.OrdinalIgnoreCase)).ToList();
         var legacyService = syncTargets.Count > 0
             ? syncTargets[0]
             : "none";
 
-        var saved = await _repository.UpsertPlaylistWatchPreferenceAsync(
+        // Explicit JSON null is a clear for the PatchValue fields: PatchValue marks every
+        // present token as specified, so a null variant/sync field is written as null while
+        // an absent property keeps the stored value. Routing/block rule lists are plain
+        // nullable lists - null there is indistinguishable from omission and keeps the
+        // stored rules.
+        return new PreparedPreferenceSave(
             new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
                 normalizedSource,
-                request.SourceId,
-                request.FolderId,
+                sourceId,
+                request.FolderId.Value,
                 legacyService,
                 syncTargets,
                 preferredEngine,
                 downloadEngineOrder,
-                string.IsNullOrWhiteSpace(request.DownloadVariantMode)
-                    ? existing?.DownloadVariantMode
-                    : WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode),
-                string.IsNullOrWhiteSpace(request.SyncMode)
-                    ? existing?.SyncMode
-                    : WatchlistPreferenceNormalizer.SyncMode(request.SyncMode),
+                request.DownloadVariantMode.IsSpecified
+                    ? WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode.Value)
+                    : null,
+                request.SyncMode.IsSpecified
+                    ? WatchlistPreferenceNormalizer.SyncMode(request.SyncMode.Value)
+                    : null,
                 normalizedArtwork.UpdateArtwork,
                 normalizedArtwork.ReuseSavedArtwork,
-                routingRules,
-                blockRules,
-                request.AtmosFolderId),
-            cancellationToken);
-        if (saved != null)
-        {
-            // Create the destination playlist container (name/description/artwork) on every
-            // newly-configured target immediately, instead of waiting for the first batch of
-            // tracks to download and the periodic reconciliation pass to happen to run.
-            var item = await FindWatchlistItemAsync(normalizedSource, request.SourceId, cancellationToken);
-            if (item != null)
-            {
-                try
-                {
-                    await _playlistSyncService.EnsureTargetPlaylistContainersAsync(item, saved, cancellationToken);
-                }
-                catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-                {
-                    // Best-effort -- the normal reconciliation/target-sync pipeline will retry
-                    // container creation on its own schedule if this attempt fails.
-                }
-            }
-
-            // No run request: saving preferences (including a first destination) takes
-            // effect from the next authorized cycle or a manual check.
-        }
-        return saved;
+                request.RoutingRules == null
+                    ? null
+                    : WatchlistPreferenceNormalizer.RoutingRules(request.RoutingRules),
+                request.BlockRules == null
+                    ? null
+                    : WatchlistPreferenceNormalizer.BlockRules(request.BlockRules),
+                request.AtmosFolderId.Value,
+                DestinationFolderIdSpecified: request.FolderId.IsSpecified,
+                AtmosDestinationFolderIdSpecified: request.AtmosFolderId.IsSpecified,
+                PreferredEngineSpecified: request.PreferredEngine.IsSpecified,
+                DownloadEngineOrderSpecified: downloadEngineOrderSpecified,
+                DownloadVariantModeSpecified: request.DownloadVariantMode.IsSpecified,
+                SyncModeSpecified: request.SyncMode.IsSpecified,
+                RoutingRulesSpecified: request.RoutingRules != null,
+                IgnoreRulesSpecified: request.BlockRules != null),
+            monitoredItem);
     }
 
     [HttpDelete("{source}/{sourceId}")]
@@ -1262,6 +1388,13 @@ public partial class WatchlistApiController : ControllerBase
             return NotFound(PlaylistWatchlistEntryNotFoundMessage);
         }
 
+        if (await IsPlaylistRunActiveAsync(item.Source, item.SourceId, cancellationToken))
+        {
+            // The coordinator owns this playlist right now; writing its durable state
+            // underneath the active run would let the run overwrite the reset.
+            return Conflict(new { message = "A watchlist run is processing this playlist. Retry when it finishes." });
+        }
+
         await ResetPlaylistPersistentStateAsync(item.Source, item.SourceId, cancellationToken);
         var repairedFinalizations = _watchlistFinalizationService == null
             ? 0
@@ -1305,6 +1438,11 @@ public partial class WatchlistApiController : ControllerBase
         if (watchlist.Count == 0)
         {
             return Ok(new { reset = true, skipped = false, reason = "No monitored playlists." });
+        }
+
+        if (await IsPlaylistRunActiveAsync(item.Source, item.SourceId, cancellationToken))
+        {
+            return Conflict(new { message = "A watchlist run is processing this playlist. Retry when it finishes." });
         }
 
         await ResetPlaylistPersistentStateAsync(item.Source, item.SourceId, cancellationToken);
@@ -1372,7 +1510,7 @@ public partial class WatchlistApiController : ControllerBase
                 cancellationToken);
         var reconciliation = await _playlistWatchReconciler.ReconcilePlaylistAsync(
             item,
-            CancellationToken.None,
+            cancellationToken,
             forceMediaServerSync: true);
         var preference = await _repository.GetPlaylistWatchPreferenceAsync(item.Source, item.SourceId, cancellationToken);
         var candidates = await _playlistWatchReconciler.GetCachedPlaylistTrackCandidatesAsync(
@@ -1507,6 +1645,23 @@ public partial class WatchlistApiController : ControllerBase
                 new { message = "Playlist schedules are not available in this deployment." });
         }
 
+        if (!_repository.IsConfigured)
+        {
+            return DatabaseNotConfigured();
+        }
+
+        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(request.Source);
+        var normalizedSourceId = request.SourcePlaylistId.Trim();
+
+        // A schedule for a playlist that is not monitored would fire forever with
+        // nothing to read, so it is refused rather than stored. The monitored row keeps
+        // its stored spelling, so a caller that differs only by case must still match.
+        var monitored = await FindWatchlistItemAsync(normalizedSource, normalizedSourceId, cancellationToken);
+        if (monitored is null)
+        {
+            return NotFound(PlaylistWatchlistEntryNotFoundMessage);
+        }
+
         if (!Enum.TryParse<PlaylistSyncCadence>(request.Cadence, ignoreCase: true, out var cadence)
             || !Enum.IsDefined(cadence))
         {
@@ -1543,9 +1698,12 @@ public partial class WatchlistApiController : ControllerBase
         PlaylistSyncScheduleEntry entry;
         try
         {
+            // Key the schedule by the monitored row's spelling: the scheduler's watched
+            // check reads the stored watchlist key, so saving the request's casing would
+            // make the entry unrecognizable to it.
             entry = await _playlistSyncScheduleStore.SaveAsync(
-                request.Source,
-                request.SourcePlaylistId,
+                monitored.Source,
+                monitored.SourceId,
                 cadence,
                 request.Targets,
                 request.ExcludedTrackIds,
@@ -1764,11 +1922,9 @@ public partial class WatchlistApiController : ControllerBase
             return NotFound();
         }
 
-        Response.GetTypedHeaders().CacheControl = new CacheControlHeaderValue
-        {
-            Public = true,
-            MaxAge = TimeSpan.FromHours(1)
-        };
+        // This endpoint is [Authorize]d: a shared/public cache must never store one
+        // user's playlist artwork and serve it to another.
+        Response.Headers.CacheControl = "private, max-age=3600";
         return PhysicalFile(visual.FilePath, visual.ContentType);
     }
 
@@ -1797,9 +1953,23 @@ public partial class WatchlistApiController : ControllerBase
             return BadRequest("FileName is required.");
         }
 
+        // A stored visual is a bare file name in the playlist's visual folder. A value with
+        // a separator is a path traversal attempt, not a stored visual.
+        var fileName = request.FileName.Trim();
+        if (!string.Equals(fileName, Path.GetFileName(fileName), StringComparison.Ordinal)
+            || fileName.IndexOf('\\') >= 0)
+        {
+            return BadRequest("FileName must be a single stored visual file name.");
+        }
+
+        if (!_repository.IsConfigured)
+        {
+            return DatabaseNotConfigured();
+        }
+
         var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
         var previousRevision = _playlistVisualService.GetActiveArtworkRevision(normalizedSource, sourceId);
-        var updated = _playlistVisualService.SetActiveVisual(normalizedSource, sourceId, request.FileName);
+        var updated = _playlistVisualService.SetActiveVisual(normalizedSource, sourceId, fileName);
         if (!updated)
         {
             return NotFound("Playlist visual not found.");
@@ -1849,6 +2019,13 @@ public partial class WatchlistApiController : ControllerBase
         if (!_repository.IsConfigured)
         {
             return DatabaseNotConfigured();
+        }
+
+        // The preference write refuses an empty key with an ArgumentException; validate here
+        // so a malformed route is a client error instead of a 500.
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(sourceId))
+        {
+            return BadRequest("Playlist source and id are required.");
         }
 
         var normalizedRules = WatchlistPreferenceNormalizer.RoutingRules(rules);
@@ -2018,6 +2195,13 @@ public partial class WatchlistApiController : ControllerBase
             return DatabaseNotConfigured();
         }
 
+        // The preference write refuses an empty key with an ArgumentException; validate here
+        // so a malformed route is a client error instead of a 500.
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(sourceId))
+        {
+            return BadRequest("Playlist source and id are required.");
+        }
+
         var normalizedRules = WatchlistPreferenceNormalizer.BlockRules(rules);
         await UpsertWatchPreferenceRulesAsync(source, sourceId, routingRules: null, normalizedRules, cancellationToken);
 
@@ -2039,20 +2223,21 @@ public partial class WatchlistApiController : ControllerBase
 
         var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
         var normalizedSourceId = sourceId.Trim();
+        var playlist = await FindWatchlistItemAsync(normalizedSource, normalizedSourceId, cancellationToken);
+        // The monitored row owns the stored spelling; the candidate cache and ledger rows
+        // were written under it, so reading them with the request's casing would miss.
+        var lookupSource = playlist?.Source ?? normalizedSource;
+        var lookupSourceId = playlist?.SourceId ?? normalizedSourceId;
         var candidates = await _playlistWatchReconciler.GetCachedPlaylistTrackCandidatesAsync(
-            normalizedSource,
-            normalizedSourceId,
+            lookupSource,
+            lookupSourceId,
             cancellationToken);
-        var playlist = (await _repository.GetPlaylistWatchlistAsync(cancellationToken))
-            .FirstOrDefault(item =>
-                string.Equals(item.Source, normalizedSource, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(item.SourceId, normalizedSourceId, StringComparison.Ordinal));
         if (playlist == null)
         {
             return Ok(candidates);
         }
 
-        var persistedStatuses = await _repository.GetPlaylistWatchTrackStatusesAsync(normalizedSource, normalizedSourceId, cancellationToken);
+        var persistedStatuses = await _repository.GetPlaylistWatchTrackStatusesAsync(lookupSource, lookupSourceId, cancellationToken);
         var connectedTargets = await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken);
         persistedStatuses = persistedStatuses.Select(status => ApplyConnectedTargetStatus(status, connectedTargets)).ToList();
         var statusByTrackId = persistedStatuses
@@ -2062,14 +2247,22 @@ public partial class WatchlistApiController : ControllerBase
                 static group => group.Key,
                 static group => group.OrderByDescending(item => item.UpdatedAt).First(),
                 StringComparer.OrdinalIgnoreCase);
-        var ignoredTrackIds = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(normalizedSource, normalizedSourceId, cancellationToken);
-        var claims = await _repository.GetPlaylistWatchDownloadClaimsForPlaylistAsync(normalizedSource, normalizedSourceId, status: null, cancellationToken);
+        var ignoredTrackIds = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(lookupSource, lookupSourceId, cancellationToken);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsForPlaylistAsync(lookupSource, lookupSourceId, status: null, cancellationToken);
         var claimsByTrackId = claims
             .Where(static item => !string.IsNullOrWhiteSpace(item.TrackSourceId))
             .GroupBy(static item => item.TrackSourceId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static group => group.Key, static group => group.ToList(), StringComparer.OrdinalIgnoreCase);
-        var queueTasks = await WatchlistPerformanceMeasurement.TimeAsync("queue_lookup", () => _queueRepository.GetTasksAsync(cancellationToken: cancellationToken));
-        var queueTasksByUuid = queueTasks.ToDictionary(static item => item.QueueUuid, StringComparer.OrdinalIgnoreCase);
+        // Only the claimed queue rows are needed to resolve each track's live state;
+        // loading the whole queue here scales with every download ever made.
+        var claimedQueueUuids = claims
+            .Select(static claim => claim.QueueUuid)
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var queueStatesByUuid = await WatchlistPerformanceMeasurement.TimeAsync(
+            "queue_lookup",
+            () => _queueRepository.GetWatchlistQueueStatesAsync(claimedQueueUuids, cancellationToken));
 
         return Ok(candidates.Select(candidate =>
         {
@@ -2078,7 +2271,7 @@ public partial class WatchlistApiController : ControllerBase
             claimsByTrackId.TryGetValue(trackSourceId, out var trackClaims);
             var queueTask = ResolveCurrentQueueTask(
                 trackClaims,
-                queueTasksByUuid);
+                queueStatesByUuid);
             var locationStatus = ResolvePlaylistTrackLocationStatus(
                 ignoredTrackIds.Contains(trackSourceId),
                 persistedStatus,
@@ -2171,14 +2364,14 @@ public partial class WatchlistApiController : ControllerBase
     private static string NormalizeStatusText(string? status)
         => string.IsNullOrWhiteSpace(status) ? string.Empty : status.Trim().ToLowerInvariant();
 
-    private static DownloadQueueItem? ResolveCurrentQueueTask(
+    private static WatchlistQueueState? ResolveCurrentQueueTask(
         IReadOnlyList<PlaylistWatchDownloadClaimDto>? claims,
-        IReadOnlyDictionary<string, DownloadQueueItem> queueTasksByUuid)
+        IReadOnlyDictionary<string, WatchlistQueueState> queueStatesByUuid)
     {
         var claimedTasks = claims?
-            .Select(claim => queueTasksByUuid.GetValueOrDefault(claim.QueueUuid))
+            .Select(claim => queueStatesByUuid.GetValueOrDefault(claim.QueueUuid))
             .Where(static task => task != null)
-            .Cast<DownloadQueueItem>()
+            .Cast<WatchlistQueueState>()
             .ToList();
         return (claimedTasks ?? [])
             .Where(static task => ResolveQueueLocationStatus(NormalizeStatusText(task.Status)) != null)
@@ -2320,73 +2513,6 @@ public partial class WatchlistApiController : ControllerBase
         return new PlaylistTrackLocationStatus("missing", "Missing", "Not downloaded and not currently queued.");
     }
 
-    private static object MapCachedPlaylistTrack(
-        string source,
-        PlaylistTrackCandidate candidate,
-        int index,
-        IReadOnlyDictionary<string, PlaylistWatchTrackStatusDto> statusByTrackId)
-    {
-        var trackSourceId = candidate.TrackSourceId ?? string.Empty;
-        statusByTrackId.TryGetValue(trackSourceId, out var watchStatus);
-        var locationStatus = ResolveCachedTrackLocationStatus(watchStatus);
-        var sourceUrl = !string.IsNullOrWhiteSpace(candidate.SourceUrl)
-            ? candidate.SourceUrl
-            : BuildSourceTrackUrl(source, trackSourceId);
-        return new
-        {
-            id = trackSourceId,
-            sourceTrackId = trackSourceId,
-            title = candidate.Title,
-            artist = candidate.Artist,
-            artists = candidate.Artist,
-            album = new
-            {
-                title = candidate.Album,
-                cover_medium = candidate.CoverUrl ?? string.Empty
-            },
-            isrc = candidate.Isrc ?? string.Empty,
-            durationMs = candidate.DurationMs ?? 0,
-            explicit_lyrics = candidate.Explicit == true,
-            genres = candidate.Genres,
-            track_position = index + 1,
-            link = sourceUrl,
-            sourceUrl,
-            spotifyId = string.Equals(source, SpotifySource, StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            appleId = string.Equals(source, AppleSource, StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            tidalId = string.Equals(source, TidalSource, StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            qobuzId = string.Equals(source, QobuzSource, StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            amazonId = string.Equals(source, AmazonSource, StringComparison.OrdinalIgnoreCase) || string.Equals(source, "amazonmusic", StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            deezerId = string.Equals(source, DeezerSource, StringComparison.OrdinalIgnoreCase) ? trackSourceId : string.Empty,
-            locationStatus = new
-            {
-                status = locationStatus.Status,
-                label = locationStatus.Label,
-                detail = locationStatus.Detail
-            },
-            watchStatus = watchStatus?.Status ?? string.Empty
-        };
-    }
-
-    private static string BuildSourceTrackUrl(string source, string trackSourceId)
-    {
-        if (string.IsNullOrWhiteSpace(trackSourceId))
-        {
-            return string.Empty;
-        }
-
-        var escaped = Uri.EscapeDataString(trackSourceId);
-        return source.Trim().ToLowerInvariant() switch
-        {
-            DeezerSource => $"https://www.deezer.com/track/{escaped}",
-            SpotifySource => $"https://open.spotify.com/track/{escaped}",
-            TidalSource => $"https://tidal.com/track/{escaped}",
-            QobuzSource => $"https://www.qobuz.com/track/{escaped}",
-            AppleSource => $"https://music.apple.com/song/{escaped}",
-            "boomplay" => $"https://www.boomplay.com/songs/{escaped}",
-            _ => string.Empty
-        };
-    }
-
     public sealed record PlaylistWatchIgnoreRequest(string TrackSourceId, string? Isrc);
 
     [HttpGet("{source}/{sourceId}/ignore")]
@@ -2497,11 +2623,17 @@ public partial class WatchlistApiController : ControllerBase
 
     private async Task<PlaylistWatchlistDto?> FindWatchlistItemAsync(string source, string sourceId, CancellationToken cancellationToken)
     {
-        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
-        var items = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
-        return items.FirstOrDefault(entry =>
-            string.Equals(entry.Source, normalizedSource, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(entry.SourceId, sourceId, StringComparison.OrdinalIgnoreCase));
+        // One indexed row instead of materializing the whole watchlist for every lookup.
+        var item = await _repository.GetPlaylistWatchlistEntryAsync(source, sourceId, cancellationToken);
+        if (item != null || string.IsNullOrWhiteSpace(sourceId))
+        {
+            return item;
+        }
+
+        // Stored ids keep the spelling they were added with; a caller that differs only by
+        // case still addresses the same playlist instead of getting a spurious 404.
+        return await _repository.GetPlaylistWatchlistEntryAsync(
+            source, sourceId, cancellationToken, ignoreSourceIdCase: true);
     }
 
     private async Task<PlaylistSyncResult?> SyncArtworkForWatchlistItemAsync(
@@ -2556,6 +2688,38 @@ public partial class WatchlistApiController : ControllerBase
         return normalized;
     }
 
+    /// <summary>
+    /// True while the coordinator is actively processing this playlist. The scheduler row is
+    /// the durable projection of the coordinator's current item, so it is the only gate a
+    /// controller can read without owning the coordinator's in-process lock.
+    /// </summary>
+    /// <remarks>
+    /// Residual TOCTOU: the read and the reset that follows are not atomic, so a run that
+    /// starts between them can still write state after the reset. The run's own snapshot
+    /// reconciliation is idempotent and a later reset repairs the result, so the check is a
+    /// race-narrowing guard rather than a mutual exclusion primitive.
+    /// </remarks>
+    private async Task<bool> IsPlaylistRunActiveAsync(
+        string source,
+        string sourceId,
+        CancellationToken cancellationToken)
+    {
+        var scheduler = await _repository.GetWatchlistSchedulerStateAsync(PlaylistWatchType, cancellationToken);
+        if (scheduler is null || string.IsNullOrWhiteSpace(scheduler.ActiveSourceId))
+        {
+            return false;
+        }
+
+        return string.Equals(
+                   WatchlistPreferenceNormalizer.PlaylistSource(scheduler.ActiveSource),
+                   WatchlistPreferenceNormalizer.PlaylistSource(source),
+                   StringComparison.OrdinalIgnoreCase)
+               && string.Equals(
+                   scheduler.ActiveSourceId.Trim(),
+                   sourceId.Trim(),
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task ResetPlaylistPersistentStateAsync(
         string source,
         string sourceId,
@@ -2599,12 +2763,21 @@ public partial class WatchlistApiController : ControllerBase
             return "Playlist preference request is required.";
         }
 
-        if (request.FolderId is long folderId && !validFolderIds.Contains(folderId))
+        if (string.IsNullOrWhiteSpace(request.Source) || string.IsNullOrWhiteSpace(request.SourceId))
+        {
+            return "Playlist source and id are required.";
+        }
+
+        if (request.FolderId.IsSpecified
+            && request.FolderId.Value is long folderId
+            && !validFolderIds.Contains(folderId))
         {
             return "Destination folder was not found or is disabled.";
         }
 
-        if (request.AtmosFolderId is long atmosFolderId && !validFolderIds.Contains(atmosFolderId))
+        if (request.AtmosFolderId.IsSpecified
+            && request.AtmosFolderId.Value is long atmosFolderId
+            && !validFolderIds.Contains(atmosFolderId))
         {
             return "Atmos destination folder was not found or is disabled.";
         }
@@ -2615,12 +2788,53 @@ public partial class WatchlistApiController : ControllerBase
             return "Routing destination folder was not found or is disabled.";
         }
 
-        var preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(request.PreferredEngine);
-        if (string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal)
-            && request.DownloadEngineOrder != null)
+        // A non-null unknown value is a typo, not a request to clear: the normalizers map
+        // unknown text to null, which would silently erase the stored choice. Explicit
+        // JSON null stays a clear and is not rejected here.
+        if (request.DownloadVariantMode.IsSpecified
+            && !string.IsNullOrWhiteSpace(request.DownloadVariantMode.Value)
+            && WatchlistPreferenceNormalizer.DownloadVariantMode(request.DownloadVariantMode.Value) is null)
         {
-            request.DownloadEngineOrder.Enabled = true;
-            var orderValidation = DownloadSourceOrder.ValidateDownloadEngineOrderSettings(request.DownloadEngineOrder);
+            return $"'{request.DownloadVariantMode.Value.Trim()}' is not a download variant mode this app offers.";
+        }
+
+        if (request.SyncMode.IsSpecified
+            && !string.IsNullOrWhiteSpace(request.SyncMode.Value)
+            && WatchlistPreferenceNormalizer.SyncMode(request.SyncMode.Value) is null)
+        {
+            return $"'{request.SyncMode.Value.Trim()}' is not a sync mode this app offers.";
+        }
+
+        var requestedEngine = request.PreferredEngine.Value;
+        if (request.PreferredEngine.IsSpecified
+            && !string.IsNullOrWhiteSpace(requestedEngine)
+            && !DownloadSourceCatalog.IsSourcePolicy(requestedEngine))
+        {
+            return $"'{requestedEngine.Trim()}' is not a download engine this app offers.";
+        }
+
+        var preferredEngine = WatchlistPreferenceNormalizer.PreferredEngine(requestedEngine);
+        if (request.DownloadEngineOrder != null
+            && !string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal))
+        {
+            // An order only has meaning with the Custom engine; accepting it silently would
+            // either drop it or leave an order no engine selection can display. Playlist
+            // saves stay strict: the engine must accompany the order in the same request
+            // (the artist patch endpoint instead falls back to its stored row).
+            return "A custom download source order requires the Custom engine.";
+        }
+
+        if (string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal)
+            && request.DownloadEngineOrder is { } order)
+        {
+            // Validate a copy with the order enabled: the stored order is always enabled,
+            // and flipping the flag on the request object would mutate the caller's input.
+            var validationOrder = new DownloadEngineOrderSettings
+            {
+                Enabled = true,
+                Engines = order.Engines
+            };
+            var orderValidation = DownloadSourceOrder.ValidateDownloadEngineOrderSettings(validationOrder);
             if (!orderValidation.IsValid)
             {
                 return orderValidation.Error ?? "Custom download source order is invalid.";

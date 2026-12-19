@@ -18,6 +18,81 @@ namespace DeezSpoTag.Tests;
 public sealed class WatchlistQueueAdmissionServiceTest
 {
     [Fact]
+    public async Task Transition_ReadsStateInsideThePerPlaylistGate()
+    {
+        var tempRoot = Path.Join(Path.GetTempPath(), "deezspotag-state-gate-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Library"] = $"Data Source={Path.Join(tempRoot, "library.db")}"
+                })
+                .Build();
+            await new LibraryDbService(config, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+            var repository = new LibraryRepository(config, NullLogger<LibraryRepository>.Instance);
+            var state = new WatchlistStateService(repository);
+            await repository.UpsertPlaylistWatchStateAsync(new LibraryRepository.PlaylistWatchStateUpsertInput(
+                Source: "spotify",
+                SourceId: "pl-state-gate",
+                SnapshotId: "snapshot-before-reset",
+                TrackCount: 2,
+                BatchNextOffset: null,
+                BatchProcessingSnapshotId: null,
+                LastCheckedUtc: DateTimeOffset.UtcNow));
+
+            var gate = await PlaylistWatchStateGate.AcquireAsync("spotify", "pl-state-gate", CancellationToken.None);
+            Task? transition = null;
+            try
+            {
+                transition = state.TransitionPlaylistAsync(
+                    new WatchlistPlaylistStateTransition(
+                        "spotify", "pl-state-gate", WatchlistPlaylistState.Backoff, "retry", null, null, null, 1),
+                    CancellationToken.None);
+                // Bounded observation window: the gate exposes no ordering signal to await,
+                // and a global hook on the process-wide gate would itself race parallel
+                // tests. The final assertion is the deterministic proof; this wait only
+                // makes the pre-fix (read-before-gate) failure reproduce reliably.
+                await Task.Delay(100);
+                Assert.False(transition.IsCompleted);
+                // A reset lands while the writer is waiting for the gate. If the writer had read
+                // the row before waiting, it would now write the pre-reset snapshot back.
+                await repository.UpsertPlaylistWatchStateAsync(new LibraryRepository.PlaylistWatchStateUpsertInput(
+                    Source: "spotify",
+                    SourceId: "pl-state-gate",
+                    SnapshotId: "snapshot-after-reset",
+                    TrackCount: null,
+                    BatchNextOffset: null,
+                    BatchProcessingSnapshotId: null,
+                    LastCheckedUtc: DateTimeOffset.UtcNow));
+            }
+            finally
+            {
+                gate.Dispose();
+                if (transition is not null)
+                {
+                    await transition;
+                }
+            }
+
+            var final = await repository.GetPlaylistWatchStateAsync("spotify", "pl-state-gate");
+            Assert.Equal("snapshot-after-reset", final?.SnapshotId);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+    }
+
+    [Fact]
     public void DownloadAdmission_IgnoresPlaylistWithoutPrimaryDestinationEvenWhenRoutingRulesExist()
     {
         var preference = new PlaylistWatchPreferenceDto(
@@ -1041,7 +1116,7 @@ public sealed class WatchlistQueueAdmissionServiceTest
             Assert.True(await queueRepository.HasActiveDownloadPipelineAsync(CancellationToken.None));
 
             var service = new WatchlistQueueAdmissionService();
-            var decision = await service.EvaluateQueueGateAsync(queueRepository, CancellationToken.None);
+            var decision = await service.EvaluateQueueGateAsync(CancellationToken.None);
 
             Assert.True(decision.Allowed);
             Assert.Equal(WatchQueueStopReason.None, decision.Reason);
@@ -1066,17 +1141,20 @@ public sealed class WatchlistQueueAdmissionServiceTest
             AppContext.BaseDirectory, "..", "..", "..", "..",
             "DeezSpoTag.Web", "Services", "WatchlistQueueAdmissionService.cs"));
         var threeArgStart = admission.IndexOf(
-            "public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(\n        DownloadQueueRepository queueRepository,\n        DownloadOrchestrationService orchestrationService,",
+            "public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(\n        DownloadOrchestrationService orchestrationService,",
             StringComparison.Ordinal);
         Assert.True(threeArgStart >= 0);
         var threeArgEnd = admission.IndexOf(
-            "public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(\n        DownloadQueueRepository queueRepository,\n        CancellationToken cancellationToken)",
+            "public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(\n        CancellationToken cancellationToken)",
             threeArgStart + 1,
             StringComparison.Ordinal);
         var threeArgBody = admission[threeArgStart..threeArgEnd];
         Assert.Contains("EvaluateDownloadGateAsync(orchestrationService, cancellationToken)", threeArgBody, StringComparison.Ordinal);
         Assert.Contains("WatchQueueStopReason.DownloadGate", admission, StringComparison.Ordinal);
         Assert.DoesNotContain("HasActiveDownloadPipelineAsync", admission, StringComparison.Ordinal);
+        // The admission service no longer depends on the download queue at all.
+        Assert.DoesNotContain("DownloadQueueRepository", admission, StringComparison.Ordinal);
+        Assert.DoesNotContain("DeezSpoTag.Services.Download.Queue", admission, StringComparison.Ordinal);
     }
 
     [Theory]

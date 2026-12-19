@@ -50,6 +50,23 @@ public sealed class WatchlistPostDownloadSyncService
     private readonly ILogger<WatchlistPostDownloadSyncService> _logger;
     private readonly string _leaseOwner = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
     private DateTimeOffset _lastOutboxRepairUtc = DateTimeOffset.MinValue;
+    private int _finalizationLeaseRenewalCount;
+    private static readonly TimeSpan OutboxRepairInterval = TimeSpan.FromMinutes(5);
+
+    /// <summary>How often a claimed finalization row's lease is extended while work runs.</summary>
+    internal TimeSpan FinalizationLeaseRenewalInterval { get; set; } = TimeSpan.FromTicks(ProcessingLease.Ticks / 3);
+
+    /// <summary>Lease written by renewal; overridable so tests can observe it without a long wait.</summary>
+    internal TimeSpan FinalizationLeaseDuration { get; set; } = ProcessingLease;
+
+    /// <summary>Throttle stamp of the last successful outbox repair sweep (diagnostics/tests).</summary>
+    internal DateTimeOffset LastOutboxRepairUtc => _lastOutboxRepairUtc;
+
+    /// <summary>The lease owner this instance writes on claimed jobs (diagnostics/tests).</summary>
+    internal string LeaseOwner => _leaseOwner;
+
+    /// <summary>Successful lease renewals by this instance (diagnostics/tests).</summary>
+    internal int FinalizationLeaseRenewalCount => Volatile.Read(ref _finalizationLeaseRenewalCount);
 
     public WatchlistPostDownloadSyncService(
         IServiceProvider serviceProvider,
@@ -220,12 +237,34 @@ public sealed class WatchlistPostDownloadSyncService
                 var item = await queueRepository.GetByUuidAsync(work.QueueUuid, cancellationToken)
                     ?? BuildOutboxQueueItem(work.QueueUuid, work.PayloadJson);
 
-                var outcome = await scope.ServiceProvider.GetRequiredService<WatchlistFinalizationService>()
-                    .NotifyQueueItemFinalizedAsync(
-                        item,
-                        work.PayloadJson ?? item.PayloadJson,
-                        work.FinalFilePaths,
-                        cancellationToken);
+                // Verification can run for minutes (audio scans, identity resolution,
+                // provider calls). Keep extending the claimed row's lease meanwhile, so a
+                // second worker cannot reclaim it at the original expiry and duplicate the
+                // notification work.
+                using var leaseRenewalCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var leaseRenewal = RenewFinalizationLeaseAsync(repository, work, leaseRenewalCancellation.Token);
+                WatchlistFinalizationOutcome outcome;
+                try
+                {
+                    outcome = await scope.ServiceProvider.GetRequiredService<WatchlistFinalizationService>()
+                        .NotifyQueueItemFinalizedAsync(
+                            item,
+                            work.PayloadJson ?? item.PayloadJson,
+                            work.FinalFilePaths,
+                            cancellationToken);
+                }
+                finally
+                {
+                    leaseRenewalCancellation.Cancel();
+                    try
+                    {
+                        await leaseRenewal;
+                    }
+                    catch (OperationCanceledException) when (leaseRenewalCancellation.IsCancellationRequested)
+                    {
+                        // Expected: the renewal loop was cancelled once the attempt finished.
+                    }
+                }
                 await ApplyFinalizationOutcomeAsync(
                     repository,
                     work,
@@ -444,23 +483,86 @@ public sealed class WatchlistPostDownloadSyncService
             UpdatedAt: DateTimeOffset.UtcNow);
     }
 
+    /// <summary>
+    /// Extends the claimed finalization row's lease on an interval until cancelled. A refused
+    /// renewal means the row is no longer ours (completed elsewhere or reclaimed): stop renewing
+    /// and let the attempt's own lease-checked outcome write decide.
+    /// </summary>
+    internal async Task RenewFinalizationLeaseAsync(
+        LibraryRepository repository,
+        WatchlistFinalizationOutboxDto work,
+        CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(FinalizationLeaseRenewalInterval, cancellationToken);
+                if (!await repository.RenewWatchlistFinalizationOutboxLeaseAsync(
+                        work.Id, _leaseOwner, FinalizationLeaseDuration, cancellationToken))
+                {
+                    _logger.LogWarning(
+                        "Watchlist finalization lease renewal for queue {QueueUuid} was refused; the row may have been completed or reclaimed.",
+                        work.QueueUuid);
+                    return;
+                }
+
+                Interlocked.Increment(ref _finalizationLeaseRenewalCount);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Watchlist finalization lease renewal for queue {QueueUuid} failed; retrying on the next interval.",
+                    work.QueueUuid);
+            }
+        }
+    }
+
     private async Task RepairMissingFinalizationOutboxAsync(CancellationToken cancellationToken)
     {
-        if (DateTimeOffset.UtcNow - _lastOutboxRepairUtc < TimeSpan.FromMinutes(5))
+        if (DateTimeOffset.UtcNow - _lastOutboxRepairUtc < OutboxRepairInterval)
         {
             return;
         }
-        _lastOutboxRepairUtc = DateTimeOffset.UtcNow;
 
+        try
+        {
+            await RepairMissingFinalizationOutboxCoreAsync(cancellationToken);
+            // Stamp only after the sweep succeeded: a failed sweep must retry on the next
+            // pass instead of being suppressed for the whole interval.
+            _lastOutboxRepairUtc = DateTimeOffset.UtcNow;
+        }
+        catch
+        {
+            _lastOutboxRepairUtc = DateTimeOffset.MinValue;
+            throw;
+        }
+    }
+
+    private async Task RepairMissingFinalizationOutboxCoreAsync(CancellationToken cancellationToken)
+    {
         using var scope = _serviceProvider.CreateScope();
         var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
         var queueRepository = scope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>();
-        var completedItems = (await queueRepository.GetTasksAsync(cancellationToken: cancellationToken))
-            .Where(item => string.Equals(item.Status, "completed", StringComparison.OrdinalIgnoreCase)
-                           || string.Equals(item.Status, "complete", StringComparison.OrdinalIgnoreCase));
+        // Only completed rows tied to a watchlist claim or carrying watchlist payload context
+        // can produce finalization evidence. Loading the whole download history every sweep
+        // scales with every download ever made, so the candidate set is scoped in SQL.
+        var claimsByQueueUuid = (await repository.GetAllPlaylistWatchDownloadClaimsAsync(status: null, cancellationToken))
+            .GroupBy(static claim => claim.QueueUuid, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static group => group.Key, static group => (IReadOnlyList<PlaylistWatchDownloadClaimDto>)group.ToList(), StringComparer.OrdinalIgnoreCase);
+        var completedItems = await queueRepository.GetCompletedWatchlistCandidatesAsync(
+            claimsByQueueUuid.Keys.ToList(),
+            cancellationToken);
         foreach (var item in completedItems)
         {
-            var claims = await repository.GetPlaylistWatchDownloadClaimsAsync(item.QueueUuid, status: null, cancellationToken);
+            var claims = claimsByQueueUuid.TryGetValue(item.QueueUuid, out var itemClaims)
+                ? itemClaims
+                : Array.Empty<PlaylistWatchDownloadClaimDto>();
             if (claims.Count == 0 && !WatchlistFinalizationService.PayloadHasWatchlistContext(item.PayloadJson))
             {
                 continue;
@@ -793,7 +895,7 @@ public sealed class WatchlistPostDownloadSyncService
         TimeSpan deadline,
         CancellationToken cancellationToken)
     {
-        using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         attemptCancellation.CancelAfter(deadline);
         // Run the attempt on a thread-pool thread: an attempt that blocks its
         // caller synchronously (sync-over-async, thread-pool starvation) must not
@@ -803,6 +905,24 @@ public sealed class WatchlistPostDownloadSyncService
         if (await Task.WhenAny(attemptTask, deadlineTask).ConfigureAwait(false) == deadlineTask
             && !attemptTask.IsCompleted)
         {
+            // Cancel explicitly and only dispose once the abandoned attempt has observed
+            // the cancellation and unwound. Disposing here would also dispose the
+            // CancelAfter timer, leaving the attempt running forever with a token that
+            // never fires.
+            try
+            {
+                attemptCancellation.Cancel();
+            }
+            catch (AggregateException)
+            {
+                // A cancellation callback faulted. The attempt's own fault is observed by
+                // the continuation below, and the deadline outcome is still a timeout.
+            }
+            _ = attemptTask.ContinueWith(
+                _ => attemptCancellation.Dispose(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             _ = attemptTask.ContinueWith(
                 static completed => { _ = completed.Exception; },
                 CancellationToken.None,
@@ -811,7 +931,14 @@ public sealed class WatchlistPostDownloadSyncService
             throw new TimeoutException("Sync attempt exceeded its deadline.");
         }
 
-        return await attemptTask.ConfigureAwait(false);
+        try
+        {
+            return await attemptTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            attemptCancellation.Dispose();
+        }
     }
 
     private async Task<SyncAttemptOutcome> TrySyncOnceAsync(

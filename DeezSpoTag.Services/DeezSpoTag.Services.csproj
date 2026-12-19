@@ -28,6 +28,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DeezSpoTag.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\DeezSpoTag.Core\DeezSpoTag.Core.csproj" />
     <ProjectReference Include="..\DeezSpoTag.Integrations\DeezSpoTag.Integrations.csproj" />
     <ProjectReference Include="..\DeezSpoTag.Data\DeezSpoTag.Data.csproj" />

@@ -48,6 +48,40 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task BoundedAttempt_TimeoutKeepsTheTokenSourceAliveUntilTheAttemptCompletes()
+    {
+        var captured = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Assert.ThrowsAnyAsync<TimeoutException>(() => WatchlistPostDownloadSyncService.RunBoundedAttemptAsync(
+            async token =>
+            {
+                captured.TrySetResult(token);
+                // Ignores the token on purpose: it only finishes when the test releases it,
+                // so the abandoned attempt is still running when the deadline throws.
+                await release.Task;
+                return 0;
+            },
+            TimeSpan.FromMilliseconds(200),
+            CancellationToken.None));
+
+        var abandoned = await captured.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            // Discriminator: disposing the token source at the deadline (the old behavior)
+            // also disposes the token's WaitHandle and the CancelAfter timer. Touching the
+            // handle throws ObjectDisposedException there; here the source must still be
+            // alive because the attempt has not completed, and the attempt must have been
+            // explicitly cancelled.
+            using var handle = abandoned.WaitHandle;
+            Assert.True(abandoned.IsCancellationRequested);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async System.Threading.Tasks.Task BoundedAttempt_ReturnsCompletedAttemptResult()
     {
         var result = await WatchlistPostDownloadSyncService.RunBoundedAttemptAsync(
@@ -385,6 +419,134 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         // ever attempted twice inside one processing pass.
         Assert.Empty(await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
             10, lease, "pass-owner", remaining.Concat(firstBatch).Select(work => work.Id).ToList()));
+    }
+
+    [Fact]
+    public async Task FinalizationLeaseRenewal_KeepsTheRowUnclaimableByASecondWorkerPastTheOriginalLease()
+    {
+        await SeedFinalizationRowAsync("q-lease", null, ["/music/lease.flac"], "pending", 0, null);
+        var claimed = Assert.Single(await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+            1,
+            TimeSpan.FromSeconds(1),
+            _syncService.LeaseOwner));
+        _syncService.FinalizationLeaseRenewalInterval = TimeSpan.FromMilliseconds(100);
+        _syncService.FinalizationLeaseDuration = TimeSpan.FromSeconds(30);
+        using var renewalCancellation = new CancellationTokenSource();
+        var renewal = _syncService.RenewFinalizationLeaseAsync(
+            _repository,
+            claimed,
+            renewalCancellation.Token);
+        try
+        {
+            // Wait for an actual renewal instead of sleeping past the original lease: the
+            // row's persisted lease is the observable, so the test cannot flake on timing.
+            await WaitUntilAsync(
+                async () => (await ReadFinalizationRowAsync("q-lease"))!.LeaseUntilUtc > claimed.LeaseUntilUtc,
+                "The lease renewal never extended the claimed row's lease.");
+            var duplicate = await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+                1,
+                TimeSpan.FromSeconds(30),
+                "worker-b");
+            Assert.Empty(duplicate);
+        }
+        finally
+        {
+            renewalCancellation.Cancel();
+            await renewal;
+        }
+
+        var row = (await ReadFinalizationRowAsync("q-lease"))!;
+        Assert.Equal(_syncService.LeaseOwner, row.LeaseOwner);
+    }
+
+    [Fact]
+    public async Task FinalizationPass_RenewsTheOutboxLeaseWhileVerificationRuns()
+    {
+        await SeedFinalizationRowAsync("q-wired", null, ["/missing/wired.flac"], "pending", 0, null);
+        // A patient interval keeps the renewal from hammering the SQLite write lock while
+        // the verification thread is blocked; four renewals fit in the one-second wait.
+        _syncService.FinalizationLeaseRenewalInterval = TimeSpan.FromMilliseconds(250);
+        _syncService.FinalizationLeaseDuration = TimeSpan.FromMinutes(10);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim(false);
+        _finalizationLogger.OnLog = _ =>
+        {
+            if (entered.TrySetResult())
+            {
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        };
+        var pass = _syncService.ProcessFinalizationWorkAsync(CancellationToken.None);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            // Bounded poll on the renewal counter instead of a fixed sleep: the verification
+            // thread is still blocked inside Notify, so any renewal can only come from
+            // ProcessFinalizationOutboxAsync's own renewal loop.
+            await WaitUntilAsync(
+                () => Task.FromResult(_syncService.FinalizationLeaseRenewalCount > 0),
+                "ProcessFinalizationOutboxAsync did not renew the lease of the row it was working on.",
+                seconds: 10);
+        }
+        finally
+        {
+            release.Set();
+            await pass;
+            _finalizationLogger.OnLog = null;
+        }
+    }
+
+    [Fact]
+    public async Task FailedOutboxRepairDoesNotStartTheFiveMinuteThrottle()
+    {
+        // A repository that cannot open its database makes the repair sweep fail. The
+        // throttle stamp must be set only after the sweep succeeds, otherwise a transient
+        // failure suppresses all repair attempts for five minutes.
+        var brokenConfiguration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={Path.Join(_tempRoot, "missing-parent", "nested", "library.db")}"
+            })
+            .Build();
+        var services = new ServiceCollection();
+        services.AddSingleton(new LibraryRepository(brokenConfiguration, NullLogger<LibraryRepository>.Instance));
+        await using var brokenProvider = services.BuildServiceProvider();
+        var brokenSync = new WatchlistPostDownloadSyncService(
+            brokenProvider,
+            _settingsService,
+            new WatchlistRunSignal(),
+            _syncLogger);
+
+        await brokenSync.ProcessFinalizationWorkAsync(CancellationToken.None);
+        Assert.Equal(DateTimeOffset.MinValue, brokenSync.LastOutboxRepairUtc);
+        await brokenSync.ProcessFinalizationWorkAsync(CancellationToken.None);
+        Assert.Equal(DateTimeOffset.MinValue, brokenSync.LastOutboxRepairUtc);
+    }
+
+    [Fact]
+    public async Task ScopedQueueReads_ReturnOnlyWatchlistCandidatesAndRequestedUuids()
+    {
+        var payload = FinalizationPayload(
+            title: "Scoped Song", artist: "Artist One", isrc: "ISRC-SCOPED-0001", durationMs: 180000,
+            deezerTrackId: "dz-scoped", watchlistSource: "deezer",
+            watchlistPlaylistId: "scoped-list", watchlistTrackId: "dz-scoped");
+        await _queueRepository.EnqueueAsync(CompletedQueueItem("q-payload", payload, deezerTrackId: "dz-scoped"), skipDuplicateCheck: true);
+        await _queueRepository.EnqueueAsync(CompletedQueueItem("q-claim", "{}", deezerTrackId: "dz-claim"), skipDuplicateCheck: true);
+        await _queueRepository.EnqueueAsync(CompletedQueueItem("q-unrelated", "{}", deezerTrackId: "dz-unrelated"), skipDuplicateCheck: true);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "scoped-list", "dz-claim", ["q-claim"], _destinationFolderId);
+
+        // Only rows with a watchlist claim or watchlist payload context are candidates.
+        var candidates = await _queueRepository.GetCompletedWatchlistCandidatesAsync(["q-claim"]);
+        Assert.Equal(
+            ["q-claim", "q-payload"],
+            candidates.Select(static item => item.QueueUuid).OrderBy(static uuid => uuid, StringComparer.Ordinal));
+
+        // Batch-gate reads resolve exactly the claimed uuids instead of the whole queue.
+        var byUuids = await _queueRepository.GetTasksByUuidsAsync(["q-unrelated", "q-payload", "q-absent"]);
+        Assert.Equal(
+            ["q-payload", "q-unrelated"],
+            byUuids.Select(static item => item.QueueUuid).OrderBy(static uuid => uuid, StringComparer.Ordinal));
     }
 
     [Fact]
@@ -789,6 +951,176 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ArtistWatchOwnershipWithoutPlaylistRowIsNotObsolete()
+    {
+        var seeded = await SeedLibraryAsync(("Artist Ledger Song", "dz-artist-1", "sp-artist-1", "am-artist-1"));
+        // Artist discovery writes to the shared ledger under "artist:{id}" and never creates
+        // a playlist_watchlist row for that container, but the artist itself is watched.
+        await _repository.AddWatchlistAsync(999, "Artist One", "sp-artist-999", null);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify",
+            "artist:999",
+            [
+                new PlaylistWatchMissingTrackUpsert(
+                    TrackSourceId: "sp-artist-1",
+                    Isrc: seeded.IsrcByTitle["Artist Ledger Song"],
+                    SourcePosition: 1,
+                    Title: "Artist Ledger Song",
+                    Artist: "Artist One",
+                    Album: "Album One",
+                    DurationMs: 180000,
+                    CoverUrl: null,
+                    DeezerId: "dz-artist-1",
+                    MappingStatus: null,
+                    SnapshotId: null,
+                    CandidateRevision: null,
+                    ProviderReadinessRevision: null)
+            ]);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "artist:999", "sp-artist-1", ["q-artist-owned"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Artist Ledger Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Artist Ledger Song"],
+            durationMs: 180000, deezerTrackId: "dz-artist-1",
+            watchlistSource: "spotify", watchlistPlaylistId: "artist:999", watchlistTrackId: "sp-artist-1");
+        await _queueRepository.EnqueueAsync(CompletedQueueItem(
+            "q-artist-owned", payload, deezerTrackId: "dz-artist-1", isrc: seeded.IsrcByTitle["Artist Ledger Song"]));
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "q-artist-owned", payload, [seeded.TrackPathsByTitle["Artist Ledger Song"]]);
+
+        await RunFinalizationPassAsync();
+
+        var row = await ReadFinalizationRowAsync("q-artist-owned");
+        Assert.NotNull(row);
+        Assert.Equal("completed", row!.Status);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-artist-owned");
+        Assert.All(claims, claim => Assert.Equal("completed", claim.Status));
+    }
+
+    [Fact]
+    public async Task UnresolvedClaimKeepsOutboxIncompleteEvenWhenAnotherNotificationVerifies()
+    {
+        var seeded = await SeedLibraryAsync(("Shared Verify Song", "dz-shared-verify", "sp-shared-verify", "am-shared-verify"));
+        await AddWatchlistAsync("deezer", "owner-verifies");
+        await AddWatchlistAsync("deezer", "owner-mismatches");
+        await ConfigureDestinationAsync("deezer", "owner-verifies");
+        await ConfigureDestinationAsync("deezer", "owner-mismatches");
+        await UpsertCandidateCacheAsync("deezer", "owner-verifies", new[]
+        {
+            new PlaylistTrackCandidate("dz-shared-verify", seeded.IsrcByTitle["Shared Verify Song"], "Shared Verify Song", "Artist One", "Album One", null, 180000, null, Array.Empty<string>())
+        });
+        // Same title/artist but a different recording and a ten-second duration gap: the
+        // identity check routes it to review and leaves its claim pending.
+        await UpsertCandidateCacheAsync("deezer", "owner-mismatches", new[]
+        {
+            new PlaylistTrackCandidate("dz-other", null, "Shared Verify Song", "Artist One", "Album One", null, 190000, null, Array.Empty<string>())
+        });
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "owner-verifies", "dz-shared-verify", ["q-mixed"], _destinationFolderId);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "owner-mismatches", "dz-other", ["q-mixed"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Shared Verify Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Shared Verify Song"],
+            durationMs: 180000, deezerTrackId: "dz-shared-verify",
+            watchlistSource: "deezer", watchlistPlaylistId: "owner-verifies", watchlistTrackId: "dz-shared-verify");
+        await _queueRepository.EnqueueAsync(CompletedQueueItem(
+            "q-mixed", payload, deezerTrackId: "dz-shared-verify", isrc: seeded.IsrcByTitle["Shared Verify Song"])
+            with { TrackTitle = "Shared Verify Song" });
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "q-mixed", payload, [seeded.TrackPathsByTitle["Shared Verify Song"]]);
+
+        await RunFinalizationPassAsync();
+
+        // One notification verified, but the mismatched owner's claim is still pending:
+        // completing the outbox would strand that claim forever.
+        var row = await ReadFinalizationRowAsync("q-mixed");
+        Assert.NotNull(row);
+        Assert.Equal("blocked", row!.Status);
+        Assert.Contains("remain unresolved", row.LastError, StringComparison.Ordinal);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-mixed");
+        Assert.Contains(claims, claim => claim.SourceId == "owner-mismatches" && claim.Status == "pending");
+    }
+
+    [Fact]
+    public async Task CrossPlaylistResolutionKeepsExactAndFuzzyOwnersAndIgnoresNonMatches()
+    {
+        var seeded = await SeedLibraryAsync(("Cross Owner Song", "dz-cross", "sp-cross", "am-cross"));
+        await AddWatchlistAsync("deezer", "exact-owner");
+        await AddWatchlistAsync("deezer", "fuzzy-owner");
+        await AddWatchlistAsync("deezer", "non-match-owner");
+        await ConfigureDestinationAsync("deezer", "exact-owner");
+        await ConfigureDestinationAsync("deezer", "fuzzy-owner");
+        await ConfigureDestinationAsync("deezer", "non-match-owner");
+        await UpsertCandidateCacheAsync("deezer", "exact-owner", new[]
+        {
+            new PlaylistTrackCandidate("dz-cross", null, "Different Title", "Different Artist", "Album One", null, 180000, null, Array.Empty<string>())
+        });
+        // Matches only through title/artist/duration: the fuzzy path must stay intact.
+        await UpsertCandidateCacheAsync("deezer", "fuzzy-owner", new[]
+        {
+            new PlaylistTrackCandidate("999999", null, "Cross Owner Song", "Artist One", "Album One", null, 180500, null, Array.Empty<string>())
+        });
+        await UpsertCandidateCacheAsync("deezer", "non-match-owner", new[]
+        {
+            new PlaylistTrackCandidate("dz-unrelated", null, "Cross Owner Song", "Artist One", "Album One", null, 240000, null, Array.Empty<string>())
+        });
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "exact-owner", "dz-cross", ["q-cross"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Cross Owner Song", artist: "Artist One", isrc: null,
+            durationMs: 180000, deezerTrackId: "dz-cross",
+            watchlistSource: "deezer", watchlistPlaylistId: "exact-owner", watchlistTrackId: "dz-cross");
+
+        var outcome = await _finalizationService.NotifyQueueItemFinalizedAsync(
+            CompletedQueueItem("q-cross", payload, deezerTrackId: "dz-cross") with { TrackTitle = "Cross Owner Song" },
+            payload,
+            [seeded.TrackPathsByTitle["Cross Owner Song"]],
+            CancellationToken.None);
+
+        Assert.Equal(WatchlistFinalizationDisposition.Completed, outcome.Disposition);
+        // Exact provider-id owner and fuzzy identity owner both remain owners.
+        Assert.Single(await _repository.GetPlaylistWatchTrackStatusesAsync("deezer", "exact-owner"));
+        Assert.Single(await _repository.GetPlaylistWatchTrackStatusesAsync("deezer", "fuzzy-owner"));
+        Assert.Empty(await _repository.GetPlaylistWatchTrackStatusesAsync("deezer", "non-match-owner"));
+        Assert.Equal(2, outcome.NotificationCount);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-cross");
+        Assert.All(claims, claim => Assert.Equal("completed", claim.Status));
+    }
+
+    [Fact]
+    public async Task SuccessfulClaimUpdateRefreshesTheSnapshotSoTheOutboxCompletes()
+    {
+        var seeded = await SeedLibraryAsync(("Refresh Song", "dz-refresh", "sp-refresh", "am-refresh"));
+        await AddWatchlistAsync("deezer", "refresh-list");
+        await ConfigureDestinationAsync("deezer", "refresh-list");
+        await UpsertCandidateCacheAsync("deezer", "refresh-list", new[]
+        {
+            new PlaylistTrackCandidate("dz-refresh", seeded.IsrcByTitle["Refresh Song"], "Refresh Song", "Artist One", "Album One", null, 180000, null, Array.Empty<string>())
+        });
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "refresh-list", "dz-refresh", ["q-refresh"], _destinationFolderId);
+        // A lease holder elsewhere left the claim mid-flight. The single claim read taken
+        // before the update sees "processing", so only refreshing the entry after the
+        // successful update lets the outbox complete instead of staying unresolved.
+        await ExecuteSqlAsync("UPDATE playlist_watch_download_claim SET status='processing' WHERE queue_uuid='q-refresh';");
+        var payload = FinalizationPayload(
+            title: "Refresh Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Refresh Song"],
+            durationMs: 180000, deezerTrackId: "dz-refresh",
+            watchlistSource: "deezer", watchlistPlaylistId: "refresh-list", watchlistTrackId: "dz-refresh");
+        await _queueRepository.EnqueueAsync(
+            CompletedQueueItem("q-refresh", payload, deezerTrackId: "dz-refresh", isrc: seeded.IsrcByTitle["Refresh Song"])
+                with { TrackTitle = "Refresh Song" },
+            skipDuplicateCheck: true);
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "q-refresh", payload, [seeded.TrackPathsByTitle["Refresh Song"]]);
+
+        await RunFinalizationPassAsync();
+
+        Assert.Equal("completed", (await ReadFinalizationRowAsync("q-refresh"))!.Status);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-refresh");
+        Assert.All(claims, claim => Assert.Equal("completed", claim.Status));
+    }
+
+    [Fact]
     public async Task MissingAudioIsAWarmTemporaryFailureNotObsolescence()
     {
         await AddWatchlistAsync("deezer", "mount-list");
@@ -935,6 +1267,20 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         await using var command = connection.CreateCommand();
         command.CommandText = sql;
         return Convert.ToInt32(await command.ExecuteScalarAsync());
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, string because, int seconds = 20)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
+        while (!await condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                Assert.Fail(because);
+            }
+
+            await Task.Delay(25);
+        }
     }
 
     private async Task RunFinalizationPassAsync()

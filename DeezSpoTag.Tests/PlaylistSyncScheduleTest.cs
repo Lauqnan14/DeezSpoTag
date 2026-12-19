@@ -203,13 +203,18 @@ public sealed class PlaylistSyncScheduleTest : IDisposable
 
         await SeedPlaylistAsync("watched-1", 11, watched: true);
         await SeedPlaylistAsync("plain-1", 12, watched: false);
+        // A legacy Watchlist row keeps its unaliased source and original casing, while the
+        // schedule holds the normalized spelling. It is still the same watched playlist.
+        await repository.AddPlaylistWatchlistAsync(
+            "itunes", "Mixed-Case-Watched", new PlaylistWatchlistMetadataInput("Legacy", null, null, 1));
 
         var store = NewStore();
         await store.SaveAsync("plex", "watched-1", PlaylistSyncCadence.Hourly, new[] { "spotify" }, null, null, null, "append");
         await store.SaveAsync("plex", "plain-1", PlaylistSyncCadence.Hourly, new[] { "spotify" }, null, null, null, "append");
-        foreach (var id in new[] { "watched-1", "plain-1" })
+        await store.SaveAsync("apple", "mixed-case-watched", PlaylistSyncCadence.Hourly, new[] { "spotify" }, null, null, null, "append");
+        foreach (var (source, id) in new[] { ("plex", "watched-1"), ("plex", "plain-1"), ("apple", "mixed-case-watched") })
         {
-            (await store.GetAsync("plex", id))!.NextRunAtUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
+            (await store.GetAsync(source, id))!.NextRunAtUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
         }
 
         var resolvedSources = new List<string>();
@@ -234,6 +239,9 @@ public sealed class PlaylistSyncScheduleTest : IDisposable
         var watchedEntry = (await store.GetAsync("plex", "watched-1"))!;
         Assert.False(watchedEntry.LastRunSucceeded);
         Assert.Contains("Watched playlists sync automatically", watchedEntry.LastRunMessage);
+        var legacyAliasEntry = (await store.GetAsync("apple", "mixed-case-watched"))!;
+        Assert.False(legacyAliasEntry.LastRunSucceeded);
+        Assert.Contains("Watched playlists sync automatically", legacyAliasEntry.LastRunMessage);
         var plainEntry = (await store.GetAsync("plex", "plain-1"))!;
         Assert.True(plainEntry.LastRunSucceeded, plainEntry.LastRunMessage);
         Assert.Single(target.Items);

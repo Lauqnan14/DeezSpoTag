@@ -164,7 +164,16 @@ public sealed class LibraryRepository
         bool ReuseSavedArtwork,
         IReadOnlyList<PlaylistTrackRoutingRule>? RoutingRules = null,
         IReadOnlyList<PlaylistTrackBlockRule>? IgnoreRules = null,
-        long? AtmosDestinationFolderId = null);
+        long? AtmosDestinationFolderId = null,
+        // Patch flags: false keeps the stored column instead of writing the (null) input.
+        bool DestinationFolderIdSpecified = true,
+        bool AtmosDestinationFolderIdSpecified = true,
+        bool PreferredEngineSpecified = true,
+        bool DownloadEngineOrderSpecified = true,
+        bool DownloadVariantModeSpecified = true,
+        bool SyncModeSpecified = true,
+        bool RoutingRulesSpecified = true,
+        bool IgnoreRulesSpecified = true);
 
     public sealed record PlaylistWatchStateUpsertInput(
         string Source,
@@ -222,7 +231,23 @@ public sealed class LibraryRepository
         string? DownloadVariantMode,
         string? TopSongsSyncMode,
         bool? DownloadDiscographyEnabled,
-        IReadOnlyList<PlaylistTrackBlockRule>? IgnoreRules);
+        IReadOnlyList<PlaylistTrackBlockRule>? IgnoreRules,
+        // Patch flags: false keeps the stored column instead of writing the (null) input.
+        // Every writable column has one so a partial save can never null an omitted field.
+        bool DestinationFolderIdSpecified = true,
+        bool AtmosDestinationFolderIdSpecified = true,
+        bool PreferredEngineSpecified = true,
+        bool DownloadEngineOrderSpecified = true,
+        bool DownloadVariantModeSpecified = true,
+        bool TopSongsSyncModeSpecified = true,
+        bool DestinationFolderOverrideSpecified = true,
+        bool AlbumGroupsSpecified = true,
+        bool TopSongsEnabledSpecified = true,
+        bool LatestReleasesOnlySpecified = true,
+        bool RoutingRulesSpecified = true,
+        bool AtmosDestinationFolderOverrideSpecified = true,
+        bool DownloadDiscographyEnabledSpecified = true,
+        bool IgnoreRulesSpecified = true);
 
     private const DateTimeStyles ParseDateStyles = DateTimeStyles.RoundtripKind | DateTimeStyles.AllowWhiteSpaces;
     private const string ArtistType = "artist";
@@ -312,8 +337,23 @@ public sealed class LibraryRepository
     private readonly string? _connectionString;
 
     public LibraryRepository(IConfiguration configuration, ILogger<LibraryRepository> logger)
+        : this(configuration, logger, connectionString: null)
+    {
+    }
+
+    /// <summary>
+    /// Seam for callers that already resolved the connection string, or that need to
+    /// exercise the unconfigured state. Production code uses the public constructor.
+    /// </summary>
+    internal LibraryRepository(IConfiguration configuration, ILogger<LibraryRepository> logger, string? connectionString)
     {
         _ = logger;
+        if (connectionString is not null)
+        {
+            _connectionString = connectionString;
+            return;
+        }
+
         var rawConnection = Environment.GetEnvironmentVariable("LIBRARY_DB")
             ?? configuration.GetConnectionString("Library");
         _connectionString = SqliteConnectionStringResolver.Resolve(rawConnection, "deezspotag.db");
@@ -2010,8 +2050,8 @@ LIMIT 20;";
                 continue;
             }
 
-            await UpsertPlaylistWatchPreferenceAsync(
-                new PlaylistWatchPreferenceUpsertInput(
+            await UpsertPlaylistWatchPreferencesAsync(
+                [new PlaylistWatchPreferenceUpsertInput(
                     Source: preference.Source,
                     SourceId: preference.SourceId,
                     DestinationFolderId: destinationFolderId,
@@ -2025,7 +2065,7 @@ LIMIT 20;";
                     ReuseSavedArtwork: preference.ReuseSavedArtwork,
                     RoutingRules: routingRules,
                     IgnoreRules: preference.IgnoreRules,
-                    AtmosDestinationFolderId: atmosDestinationFolderId),
+                    AtmosDestinationFolderId: atmosDestinationFolderId)],
                 resetWatchState: false,
                 cancellationToken);
             playlistUpdated++;
@@ -9313,37 +9353,51 @@ LIMIT 1;";
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
 UPDATE artist_watchlist
-SET destination_folder_id = @destinationFolderId,
-    destination_folder_override = @destinationFolderOverride,
-    album_groups_json = @albumGroupsJson,
-    top_songs_enabled = @topSongsEnabled,
-    latest_releases_only = @latestReleasesOnly,
-    preferred_engine = @preferredEngine,
-    download_engine_order_json = @downloadEngineOrderJson,
-    routing_rules_json = @routingRulesJson,
-    atmos_destination_folder_id = @atmosDestinationFolderId,
-    atmos_destination_folder_override = @atmosDestinationFolderOverride,
-    download_variant_mode = @downloadVariantMode,
-    top_songs_sync_mode = @topSongsSyncMode,
-    download_discography_enabled = @downloadDiscographyEnabled,
-    ignore_rules_json = @ignoreRulesJson
+SET destination_folder_id = CASE WHEN @destinationFolderIdSpecified = 1 THEN @destinationFolderId ELSE destination_folder_id END,
+    destination_folder_override = CASE WHEN @destinationFolderOverrideSpecified = 1 THEN @destinationFolderOverride ELSE destination_folder_override END,
+    album_groups_json = CASE WHEN @albumGroupsSpecified = 1 THEN @albumGroupsJson ELSE album_groups_json END,
+    top_songs_enabled = CASE WHEN @topSongsEnabledSpecified = 1 THEN @topSongsEnabled ELSE top_songs_enabled END,
+    latest_releases_only = CASE WHEN @latestReleasesOnlySpecified = 1 THEN @latestReleasesOnly ELSE latest_releases_only END,
+    preferred_engine = CASE WHEN @preferredEngineSpecified = 1 THEN @preferredEngine ELSE preferred_engine END,
+    download_engine_order_json = CASE WHEN @downloadEngineOrderSpecified = 1 THEN @downloadEngineOrderJson ELSE download_engine_order_json END,
+    routing_rules_json = CASE WHEN @routingRulesSpecified = 1 THEN @routingRulesJson ELSE routing_rules_json END,
+    atmos_destination_folder_id = CASE WHEN @atmosDestinationFolderIdSpecified = 1 THEN @atmosDestinationFolderId ELSE atmos_destination_folder_id END,
+    atmos_destination_folder_override = CASE WHEN @atmosDestinationFolderOverrideSpecified = 1 THEN @atmosDestinationFolderOverride ELSE atmos_destination_folder_override END,
+    download_variant_mode = CASE WHEN @downloadVariantModeSpecified = 1 THEN @downloadVariantMode ELSE download_variant_mode END,
+    top_songs_sync_mode = CASE WHEN @topSongsSyncModeSpecified = 1 THEN @topSongsSyncMode ELSE top_songs_sync_mode END,
+    download_discography_enabled = CASE WHEN @downloadDiscographyEnabledSpecified = 1 THEN @downloadDiscographyEnabled ELSE download_discography_enabled END,
+    ignore_rules_json = CASE WHEN @ignoreRulesSpecified = 1 THEN @ignoreRulesJson ELSE ignore_rules_json END
 WHERE artist_id = @artistId;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("artistId", input.ArtistId);
         command.Parameters.AddWithValue("destinationFolderId", (object?)input.DestinationFolderId ?? DBNull.Value);
+        command.Parameters.AddWithValue("destinationFolderIdSpecified", input.DestinationFolderIdSpecified ? 1 : 0);
         command.Parameters.AddWithValue("destinationFolderOverride", ToDbBoolean(input.DestinationFolderOverride));
+        command.Parameters.AddWithValue("destinationFolderOverrideSpecified", input.DestinationFolderOverrideSpecified ? 1 : 0);
         command.Parameters.AddWithValue("albumGroupsJson", ToAlbumGroupsDbValue(input.AlbumGroups));
+        command.Parameters.AddWithValue("albumGroupsSpecified", input.AlbumGroupsSpecified ? 1 : 0);
         command.Parameters.AddWithValue("topSongsEnabled", ToDbBoolean(input.TopSongsEnabled));
+        command.Parameters.AddWithValue("topSongsEnabledSpecified", input.TopSongsEnabledSpecified ? 1 : 0);
         command.Parameters.AddWithValue("latestReleasesOnly", ToDbBoolean(input.LatestReleasesOnly));
+        command.Parameters.AddWithValue("latestReleasesOnlySpecified", input.LatestReleasesOnlySpecified ? 1 : 0);
         command.Parameters.AddWithValue("preferredEngine", ToLowerTextDbValue(input.PreferredEngine));
+        command.Parameters.AddWithValue("preferredEngineSpecified", input.PreferredEngineSpecified ? 1 : 0);
         command.Parameters.AddWithValue("downloadEngineOrderJson", input.DownloadEngineOrder is null ? DBNull.Value : JsonSerializer.Serialize(input.DownloadEngineOrder));
+        command.Parameters.AddWithValue("downloadEngineOrderSpecified", input.DownloadEngineOrderSpecified ? 1 : 0);
         command.Parameters.AddWithValue("routingRulesJson", ToJsonDbValue(input.RoutingRules));
+        command.Parameters.AddWithValue("routingRulesSpecified", input.RoutingRulesSpecified ? 1 : 0);
         command.Parameters.AddWithValue("atmosDestinationFolderId", (object?)input.AtmosDestinationFolderId ?? DBNull.Value);
+        command.Parameters.AddWithValue("atmosDestinationFolderIdSpecified", input.AtmosDestinationFolderIdSpecified ? 1 : 0);
         command.Parameters.AddWithValue("atmosDestinationFolderOverride", ToDbBoolean(input.AtmosDestinationFolderOverride));
+        command.Parameters.AddWithValue("atmosDestinationFolderOverrideSpecified", input.AtmosDestinationFolderOverrideSpecified ? 1 : 0);
         command.Parameters.AddWithValue("downloadVariantMode", ToLowerTextDbValue(input.DownloadVariantMode));
+        command.Parameters.AddWithValue("downloadVariantModeSpecified", input.DownloadVariantModeSpecified ? 1 : 0);
         command.Parameters.AddWithValue("topSongsSyncMode", ToLowerTextDbValue(input.TopSongsSyncMode));
+        command.Parameters.AddWithValue("topSongsSyncModeSpecified", input.TopSongsSyncModeSpecified ? 1 : 0);
         command.Parameters.AddWithValue("downloadDiscographyEnabled", ToDbBoolean(input.DownloadDiscographyEnabled));
+        command.Parameters.AddWithValue("downloadDiscographyEnabledSpecified", input.DownloadDiscographyEnabledSpecified ? 1 : 0);
         command.Parameters.AddWithValue("ignoreRulesJson", ToJsonDbValue(input.IgnoreRules));
+        command.Parameters.AddWithValue("ignoreRulesSpecified", input.IgnoreRulesSpecified ? 1 : 0);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
@@ -10238,7 +10292,8 @@ LIMIT 1;";
     public async Task<PlaylistWatchlistDto?> GetPlaylistWatchlistEntryAsync(
         string source,
         string sourceId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool ignoreSourceIdCase = false)
     {
         if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
         {
@@ -10246,7 +10301,33 @@ LIMIT 1;";
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
+        // Stored ids keep the spelling they were added with. The opt-in NOCASE comparison
+        // lets a caller that differs only by case address the same playlist, while an exact
+        // match still wins when two rows differ only by case.
+        var sql = ignoreSourceIdCase
+            ? @"
+SELECT id,
+       source,
+       source_id,
+       name,
+       image_url,
+       description,
+       track_count,
+       created_at,
+       sync_priority,
+       owner_name,
+       source_url,
+       source_storefront
+FROM playlist_watchlist
+WHERE source = @source COLLATE NOCASE AND trim(source_id) = @sourceId COLLATE NOCASE
+ORDER BY CASE
+             WHEN source = @source AND trim(source_id) = @sourceId THEN 0
+             WHEN trim(source_id) = @sourceId THEN 1
+             WHEN source = @source THEN 2
+             ELSE 3
+         END, id
+LIMIT 1;"
+            : @"
 SELECT id,
        source,
        source_id,
@@ -10318,39 +10399,58 @@ WHERE id IN (SELECT id FROM ordered);";
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task UpdatePlaylistWatchlistPrioritiesAsync(
+    /// <summary>
+    /// Applies the requested priority order and returns how many rows were updated, so a
+    /// caller can refuse to report success when a request matched nothing.
+    /// </summary>
+    public async Task<int> UpdatePlaylistWatchlistPrioritiesAsync(
         IReadOnlyList<(string Source, string SourceId, int SyncPriority)> priorities,
         CancellationToken cancellationToken = default)
     {
         if (priorities.Count == 0)
         {
-            return;
+            return 0;
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        // Legacy rows keep the spelling they were created with ("Spotify", and possibly
+        // padded ids), so the match is case-insensitive and trims the stored id.
         const string sql = @"
 UPDATE playlist_watchlist
 SET sync_priority = @syncPriority
-WHERE source = @source AND source_id = @sourceId;";
+WHERE source = @source COLLATE NOCASE AND trim(source_id) = @sourceId COLLATE NOCASE;";
         await using var command = new SqliteCommand(sql, connection, transaction);
         var sourceParameter = command.Parameters.Add(SourceField, SqliteType.Text);
         var sourceIdParameter = command.Parameters.Add(SourceIdField, SqliteType.Text);
         var priorityParameter = command.Parameters.Add("syncPriority", SqliteType.Integer);
+        var expected = priorities.Count(priority =>
+            !string.IsNullOrWhiteSpace(priority.Source) && !string.IsNullOrWhiteSpace(priority.SourceId));
+        var updated = 0;
         foreach (var priority in priorities)
         {
-            if (!TryNormalizePlaylistWatchKey(priority.Source, priority.SourceId, out var normalizedSource, out var normalizedSourceId))
+            if (string.IsNullOrWhiteSpace(priority.Source) || string.IsNullOrWhiteSpace(priority.SourceId))
             {
                 continue;
             }
 
-            sourceParameter.Value = normalizedSource;
-            sourceIdParameter.Value = normalizedSourceId;
+            sourceParameter.Value = priority.Source.Trim();
+            sourceIdParameter.Value = priority.SourceId.Trim();
             priorityParameter.Value = Math.Max(1, priority.SyncPriority);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            updated += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (updated != expected)
+        {
+            // A key matched no row (or several case-variant rows). Committing would leave a
+            // partial reorder that the caller reports as failed, so the transaction is
+            // rolled back and nothing is applied.
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
         }
 
         await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     public async Task UpdatePlaylistWatchlistMetadataAsync(
@@ -10445,7 +10545,57 @@ WHERE source=@source AND source_id=@sourceId;", connection);
             return null;
         }
 
-        return new PlaylistWatchArtworkStateDto(
+        return ReadPlaylistWatchArtworkState(reader);
+    }
+
+    /// <summary>
+    /// Batch form of <see cref="GetPlaylistWatchArtworkStateAsync"/> for list endpoints, so a
+    /// page of playlists costs one query instead of one query per playlist.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, PlaylistWatchArtworkStateDto>> GetPlaylistWatchArtworkStatesAsync(
+        IReadOnlyCollection<(string Source, string SourceId)> keys,
+        CancellationToken cancellationToken = default)
+    {
+        var results = new Dictionary<string, PlaylistWatchArtworkStateDto>(StringComparer.OrdinalIgnoreCase);
+        var normalized = keys
+            .Select(static key => (
+                Source: NormalizePlaylistWatchSource(key.Source),
+                SourceId: NormalizePlaylistWatchSourceId(key.SourceId)))
+            .Where(static key => key.Source.Length > 0 && key.SourceId.Length > 0)
+            .Distinct()
+            .ToList();
+        if (normalized.Count == 0)
+        {
+            return results;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        // Drive the join from the requested keys and probe the (source, source_id) primary
+        // key per key. A correlated EXISTS over json_each in WHERE would make SQLite scan
+        // every artwork row and re-evaluate the JSON for each one. CROSS JOIN fixes the
+        // order so the requested keys stay the outer side.
+        await using var command = new SqliteCommand(@"
+SELECT artwork.source,artwork.source_id,artwork.remote_identity,artwork.still_content_hash,artwork.still_local_path,
+       artwork.animated_content_hash,artwork.animated_local_path,artwork.status,artwork.last_error,artwork.last_checked_utc,artwork.revision,artwork.artwork_changed_utc
+FROM json_each(@keysJson) requested
+CROSS JOIN playlist_watch_artwork_state artwork
+WHERE artwork.source = json_extract(requested.value, '$[0]')
+  AND artwork.source_id = json_extract(requested.value, '$[1]');", connection);
+        command.Parameters.AddWithValue(
+            "keysJson",
+            JsonSerializer.Serialize(normalized.Select(static key => new[] { key.Source, key.SourceId })));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var state = ReadPlaylistWatchArtworkState(reader);
+            results[$"{state.Source}:{state.SourceId}"] = state;
+        }
+
+        return results;
+    }
+
+    private static PlaylistWatchArtworkStateDto ReadPlaylistWatchArtworkState(SqliteDataReader reader)
+        => new(
             reader.GetString(0),
             reader.GetString(1),
             reader.IsDBNull(2) ? null : reader.GetString(2),
@@ -10458,7 +10608,6 @@ WHERE source=@source AND source_id=@sourceId;", connection);
             reader.IsDBNull(9) ? null : ParseDateTimeOffsetInvariant(reader.GetString(9)),
             reader.IsDBNull(10) ? null : reader.GetString(10),
             reader.IsDBNull(11) ? null : ParseDateTimeOffsetInvariant(reader.GetString(11)));
-    }
 
     public async Task<IReadOnlyList<PlaylistWatchArtworkTargetStateDto>> GetPlaylistWatchArtworkTargetStatesAsync(
         string source,
@@ -10741,6 +10890,27 @@ ORDER BY updated_at DESC;";
         string sourceId,
         CancellationToken cancellationToken = default)
     {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return null;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        return await ReadPlaylistWatchPreferenceCoreAsync(
+            connection,
+            transaction: null,
+            normalizedSource,
+            normalizedSourceId,
+            cancellationToken);
+    }
+
+    private async Task<PlaylistWatchPreferenceDto?> ReadPlaylistWatchPreferenceCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string source,
+        string sourceId,
+        CancellationToken cancellationToken)
+    {
         const string sql = @"
 	SELECT source,
 	       source_id,
@@ -10764,31 +10934,109 @@ ORDER BY updated_at DESC;";
 FROM playlist_watch_preferences
 WHERE source = @source AND source_id = @sourceId
 LIMIT 1;";
-        return await QuerySingleByPlaylistWatchKeyAsync(
-            source,
-            sourceId,
-            sql,
-            ReadPlaylistWatchPreferenceAsync,
-            cancellationToken);
+        await using var command = new SqliteCommand(sql, connection);
+        if (transaction is not null)
+        {
+            command.Transaction = transaction;
+        }
+        command.Parameters.AddWithValue(SourceField, source);
+        command.Parameters.AddWithValue(SourceIdField, sourceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? await ReadPlaylistWatchPreferenceAsync(reader, cancellationToken)
+            : null;
     }
 
+    /// <summary>
+    /// Single-row save. An unusable key answers null (the historical contract) instead of
+    /// throwing; the batch overload is the strict one and refuses the whole batch.
+    /// </summary>
     public async Task<PlaylistWatchPreferenceDto?> UpsertPlaylistWatchPreferenceAsync(
         PlaylistWatchPreferenceUpsertInput input,
         CancellationToken cancellationToken = default)
-        => await UpsertPlaylistWatchPreferenceAsync(input, resetWatchState: true, cancellationToken);
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        return TryNormalizePlaylistWatchKey(input.Source, input.SourceId, out _, out _)
+            ? (await UpsertPlaylistWatchPreferencesAsync([input], resetWatchState: true, cancellationToken))
+                .FirstOrDefault()
+            : null;
+    }
 
-    private async Task<PlaylistWatchPreferenceDto?> UpsertPlaylistWatchPreferenceAsync(
-        PlaylistWatchPreferenceUpsertInput input,
+    /// <summary>
+    /// Saves a batch of playlist preferences in one transaction: either every row is written
+    /// or none is, so a mid-batch failure never leaves a half-applied list.
+    /// </summary>
+    public async Task<IReadOnlyList<PlaylistWatchPreferenceDto?>> UpsertPlaylistWatchPreferencesAsync(
+        IReadOnlyList<PlaylistWatchPreferenceUpsertInput> inputs,
+        CancellationToken cancellationToken = default)
+        => await UpsertPlaylistWatchPreferencesAsync(inputs, resetWatchState: true, cancellationToken);
+
+    private async Task<IReadOnlyList<PlaylistWatchPreferenceDto?>> UpsertPlaylistWatchPreferencesAsync(
+        IReadOnlyList<PlaylistWatchPreferenceUpsertInput> inputs,
         bool resetWatchState,
         CancellationToken cancellationToken)
     {
-        if (!TryNormalizePlaylistWatchKey(input.Source, input.SourceId, out var normalizedSource, out var normalizedSourceId))
+        ArgumentNullException.ThrowIfNull(inputs);
+        var keys = new (string Source, string SourceId)[inputs.Count];
+        var results = new PlaylistWatchPreferenceDto?[inputs.Count];
+        await using (var connection = await OpenConnectionAsync(cancellationToken))
+        await using (var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken))
         {
-            return null;
+            for (var index = 0; index < inputs.Count; index++)
+            {
+                var input = inputs[index];
+                if (!TryNormalizePlaylistWatchKey(input.Source, input.SourceId, out var normalizedSource, out var normalizedSourceId))
+                {
+                    // A silently skipped item would return a null slot the caller cannot
+                    // distinguish from "row not found after a successful write". Refuse the
+                    // whole batch instead; the transaction has not been committed.
+                    throw new ArgumentException(
+                        "Every playlist watch preference requires a source and source id.",
+                        nameof(inputs));
+                }
+
+                keys[index] = (normalizedSource, normalizedSourceId);
+                await UpsertPlaylistWatchPreferenceCoreAsync(
+                    connection,
+                    transaction,
+                    input,
+                    normalizedSource,
+                    normalizedSourceId,
+                    resetWatchState,
+                    cancellationToken);
+            }
+
+            // Read the saved rows back inside the same transaction. A read failure here
+            // rolls the batch back and is reported as a failed save; reading after the
+            // commit would report a committed save as failed.
+            for (var index = 0; index < keys.Length; index++)
+            {
+                // Every slot was assigned above: an unusable key rejected the whole batch
+                // before reaching this read-back.
+                var key = keys[index];
+                results[index] = await ReadPlaylistWatchPreferenceCoreAsync(
+                    connection,
+                    transaction,
+                    key.Source,
+                    key.SourceId,
+                    cancellationToken);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
         }
 
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        return results;
+    }
+
+    private async Task UpsertPlaylistWatchPreferenceCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        PlaylistWatchPreferenceUpsertInput input,
+        string normalizedSource,
+        string normalizedSourceId,
+        bool resetWatchState,
+        CancellationToken cancellationToken)
+    {
         long? previousDestinationFolderId = null;
         await using (var previousDestinationCommand = new SqliteCommand(@"
 SELECT destination_folder_id
@@ -10824,38 +11072,46 @@ WHERE preference.source=@source AND preference.source_id=@sourceId
 	INSERT INTO playlist_watch_preferences (source, source_id, destination_folder_id, atmos_destination_folder_id, service, sync_targets_json, preferred_engine, download_engine_order_json, download_variant_mode, sync_mode, update_artwork, reuse_saved_artwork, routing_rules_json, ignore_rules_json)
 	        VALUES (@source, @sourceId, @destinationFolderId, @atmosDestinationFolderId, @service, @syncTargetsJson, @preferredEngine, @downloadEngineOrderJson, @downloadVariantMode, @syncMode, @updateArtwork, @reuseSavedArtwork, @routingRulesJson, @ignoreRulesJson)
 	ON CONFLICT(source, source_id) DO UPDATE SET
-	    destination_folder_id = excluded.destination_folder_id,
-        atmos_destination_folder_id = excluded.atmos_destination_folder_id,
+	    destination_folder_id = CASE WHEN @destinationFolderIdSpecified = 1 THEN excluded.destination_folder_id ELSE playlist_watch_preferences.destination_folder_id END,
+        atmos_destination_folder_id = CASE WHEN @atmosDestinationFolderIdSpecified = 1 THEN excluded.atmos_destination_folder_id ELSE playlist_watch_preferences.atmos_destination_folder_id END,
 	    service = excluded.service,
 	    sync_targets_json = excluded.sync_targets_json,
-	    preferred_engine = excluded.preferred_engine,
-	    download_engine_order_json = excluded.download_engine_order_json,
-	    download_variant_mode = excluded.download_variant_mode,
-	    sync_mode = excluded.sync_mode,
+	    preferred_engine = CASE WHEN @preferredEngineSpecified = 1 THEN excluded.preferred_engine ELSE playlist_watch_preferences.preferred_engine END,
+	    download_engine_order_json = CASE WHEN @downloadEngineOrderSpecified = 1 THEN excluded.download_engine_order_json ELSE playlist_watch_preferences.download_engine_order_json END,
+	    download_variant_mode = CASE WHEN @downloadVariantModeSpecified = 1 THEN excluded.download_variant_mode ELSE playlist_watch_preferences.download_variant_mode END,
+	    sync_mode = CASE WHEN @syncModeSpecified = 1 THEN excluded.sync_mode ELSE playlist_watch_preferences.sync_mode END,
 	    update_artwork = excluded.update_artwork,
 	    reuse_saved_artwork = excluded.reuse_saved_artwork,
-	    routing_rules_json = excluded.routing_rules_json,
-	    ignore_rules_json = excluded.ignore_rules_json,
+	    routing_rules_json = CASE WHEN @routingRulesSpecified = 1 THEN excluded.routing_rules_json ELSE playlist_watch_preferences.routing_rules_json END,
+	    ignore_rules_json = CASE WHEN @ignoreRulesSpecified = 1 THEN excluded.ignore_rules_json ELSE playlist_watch_preferences.ignore_rules_json END,
     updated_at = CURRENT_TIMESTAMP;";
         await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue(SourceField, normalizedSource);
         command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
         command.Parameters.AddWithValue("destinationFolderId", (object?)input.DestinationFolderId ?? DBNull.Value);
+        command.Parameters.AddWithValue("destinationFolderIdSpecified", input.DestinationFolderIdSpecified ? 1 : 0);
         command.Parameters.AddWithValue("atmosDestinationFolderId", (object?)input.AtmosDestinationFolderId ?? DBNull.Value);
+        command.Parameters.AddWithValue("atmosDestinationFolderIdSpecified", input.AtmosDestinationFolderIdSpecified ? 1 : 0);
         command.Parameters.AddWithValue("service", (object?)input.Service ?? DBNull.Value);
         var syncTargetsJson = input.SyncTargets is { Count: > 0 } ? JsonSerializer.Serialize(input.SyncTargets) : null;
         command.Parameters.AddWithValue("syncTargetsJson", (object?)syncTargetsJson ?? DBNull.Value);
         command.Parameters.AddWithValue("preferredEngine", (object?)input.PreferredEngine ?? DBNull.Value);
+        command.Parameters.AddWithValue("preferredEngineSpecified", input.PreferredEngineSpecified ? 1 : 0);
         var downloadEngineOrderJson = input.DownloadEngineOrder is null ? null : JsonSerializer.Serialize(input.DownloadEngineOrder);
         command.Parameters.AddWithValue("downloadEngineOrderJson", (object?)downloadEngineOrderJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("downloadEngineOrderSpecified", input.DownloadEngineOrderSpecified ? 1 : 0);
         command.Parameters.AddWithValue("downloadVariantMode", (object?)input.DownloadVariantMode ?? DBNull.Value);
+        command.Parameters.AddWithValue("downloadVariantModeSpecified", input.DownloadVariantModeSpecified ? 1 : 0);
         command.Parameters.AddWithValue("syncMode", (object?)input.SyncMode ?? DBNull.Value);
+        command.Parameters.AddWithValue("syncModeSpecified", input.SyncModeSpecified ? 1 : 0);
         command.Parameters.AddWithValue("updateArtwork", input.UpdateArtwork ? 1 : 0);
         command.Parameters.AddWithValue("reuseSavedArtwork", input.ReuseSavedArtwork ? 1 : 0);
         var rulesJson = input.RoutingRules is { Count: > 0 } ? JsonSerializer.Serialize(input.RoutingRules) : null;
         command.Parameters.AddWithValue("routingRulesJson", (object?)rulesJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("routingRulesSpecified", input.RoutingRulesSpecified ? 1 : 0);
         var ignoreRulesJson = input.IgnoreRules is { Count: > 0 } ? JsonSerializer.Serialize(input.IgnoreRules) : null;
         command.Parameters.AddWithValue("ignoreRulesJson", (object?)ignoreRulesJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("ignoreRulesSpecified", input.IgnoreRulesSpecified ? 1 : 0);
         await command.ExecuteNonQueryAsync(cancellationToken);
 
         // Enabling a disabled playlist (no destination -> destination set) follows
@@ -10865,7 +11121,10 @@ WHERE preference.source=@source AND preference.source_id=@sourceId
         // rows (step 4). Leftover missing rows from the disabled period are
         // cleared here so no batch can ever come from them. Scoped to this
         // playlist; the same track on an enabled playlist wins.
-        if (previousDestinationFolderId is not > 0 && input.DestinationFolderId is > 0)
+        var effectiveDestinationFolderId = input.DestinationFolderIdSpecified
+            ? input.DestinationFolderId
+            : previousDestinationFolderId;
+        if (previousDestinationFolderId is not > 0 && effectiveDestinationFolderId is > 0)
         {
             await RemoveMissingMembershipsForPlaylistAsync(
                 connection, transaction, normalizedSource, normalizedSourceId, null, cancellationToken);
@@ -10939,10 +11198,6 @@ WHERE source=@source AND playlist_id=@sourceId
             resumeConfiguredJobs.Parameters.AddWithValue("targetsJson", JsonSerializer.Serialize(currentTargets));
             await resumeConfiguredJobs.ExecuteNonQueryAsync(cancellationToken);
         }
-
-        await transaction.CommitAsync(cancellationToken);
-
-        return await GetPlaylistWatchPreferenceAsync(normalizedSource, normalizedSourceId, cancellationToken);
     }
 
     public async Task UpdatePlaylistWatchTargetPlaylistIdAsync(
@@ -11672,11 +11927,20 @@ LIMIT 1;";
             return null;
         }
 
+        var activeSource = await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1);
+        var activeSourceId = await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2);
+        var activeStartedUtc = await reader.IsDBNullAsync(3, cancellationToken)
+            ? (DateTimeOffset?)null
+            : ParseDateTimeOffsetInvariant(reader.GetString(3));
+        // A half-written row (one half of the pair missing) identifies no playlist: report
+        // no active item instead of exposing a source or id the UI could mis-match. A start
+        // time without that pair describes nothing either, so it is dropped with it.
+        var hasActiveItem = !string.IsNullOrWhiteSpace(activeSource) && !string.IsNullOrWhiteSpace(activeSourceId);
         return new WatchlistSchedulerStateDto(
             reader.GetString(0),
-            await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1),
-            await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2),
-            await reader.IsDBNullAsync(3, cancellationToken) ? (DateTimeOffset?)null : ParseDateTimeOffsetInvariant(reader.GetString(3)),
+            hasActiveItem ? activeSource : null,
+            hasActiveItem ? activeSourceId : null,
+            hasActiveItem ? activeStartedUtc : null,
             await reader.IsDBNullAsync(4, cancellationToken) ? (DateTimeOffset?)null : ParseDateTimeOffsetInvariant(reader.GetString(4)),
             await reader.IsDBNullAsync(5, cancellationToken) ? "idle" : reader.GetString(5),
             await reader.IsDBNullAsync(6, cancellationToken) ? (DateTimeOffset?)null : ParseDateTimeOffsetInvariant(reader.GetString(6)),
@@ -11704,6 +11968,17 @@ LIMIT 1;";
         var activeSourceId = string.IsNullOrWhiteSpace(input.ActiveSourceId)
             ? null
             : input.ActiveSourceId.Trim();
+        // The active item is a pair: a source without an id (or the reverse) cannot identify
+        // a playlist, so a half marker is stored as no marker rather than as a value the
+        // reset guard would have to interpret. The start time belongs to that pair, so it
+        // is cleared with it instead of outliving the item it describes.
+        var activeStartedUtc = input.ActiveStartedUtc;
+        if (activeSource is null || activeSourceId is null)
+        {
+            activeSource = null;
+            activeSourceId = null;
+            activeStartedUtc = null;
+        }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
@@ -11731,8 +12006,35 @@ ON CONFLICT(watch_type) DO UPDATE SET
         command.Parameters.AddWithValue("watchType", normalizedWatchType);
         command.Parameters.AddWithValue("activeSource", (object?)activeSource ?? DBNull.Value);
         command.Parameters.AddWithValue("activeSourceId", (object?)activeSourceId ?? DBNull.Value);
-        command.Parameters.AddWithValue("activeStartedUtc", input.ActiveStartedUtc?.ToString("O") ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("activeStartedUtc", activeStartedUtc?.ToString("O") ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("lastProgressUtc", input.LastProgressUtc?.ToString("O") ?? (object)DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Clears the scheduler's current-item projection without touching cycle or progress
+    /// columns. The run writes this row while it processes a playlist and clears it when it
+    /// finishes, fails, or is cancelled, so the per-playlist reset guard can trust it.
+    /// </summary>
+    public async Task ClearWatchlistSchedulerActiveItemAsync(
+        string watchType,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(watchType))
+        {
+            return;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE watchlist_scheduler_state
+SET active_source = NULL,
+    active_source_id = NULL,
+    active_started_utc = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE watch_type = @watchType;";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("watchType", watchType.Trim().ToLowerInvariant());
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -18056,6 +18358,29 @@ LIMIT 1;", connection);
             reader.IsDBNull(9) ? null : reader.GetString(9),
             ParseDateTimeOffsetInvariant(reader.GetString(10)));
 
+    /// <summary>
+    /// Extends the lease of a finalization row this worker still owns. Renewal keeps a long
+    /// verification pass from being reclaimed (and its notifications duplicated) by a second
+    /// worker at the original lease expiry.
+    /// </summary>
+    public async Task<bool> RenewWatchlistFinalizationOutboxLeaseAsync(
+        long id,
+        string leaseOwner,
+        TimeSpan lease,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(leaseOwner);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+UPDATE watchlist_finalization_outbox
+SET lease_until_utc=@leaseUntilUtc, updated_at=CURRENT_TIMESTAMP
+WHERE id=@id AND lower(status)='processing' AND lease_owner=@leaseOwner;", connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("leaseOwner", leaseOwner.Trim());
+        command.Parameters.AddWithValue("leaseUntilUtc", (DateTimeOffset.UtcNow + lease).ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
     public async Task<bool> CompleteWatchlistFinalizationOutboxAsync(
         long id,
         string leaseOwner,
@@ -21086,6 +21411,27 @@ WHERE source = @source
   AND source_id = @sourceId
 LIMIT 1;";
         return await QueryNullableLongBySourceIdAsync(source, sourceId, sql, cancellationToken);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="artistId"/> names a real library artist row. Watchlist entries
+    /// may legitimately use synthetic negative ids before an artist is matched, so callers that
+    /// write artist-scoped rows must verify this first.
+    /// </summary>
+    public async Task<bool> ArtistExistsAsync(long artistId, CancellationToken cancellationToken = default)
+    {
+        if (artistId <= 0)
+        {
+            return false;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "SELECT EXISTS(SELECT 1 FROM artist WHERE id = @artistId);",
+            connection);
+        command.Parameters.AddWithValue("artistId", artistId);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is not null && result != DBNull.Value && Convert.ToInt32(result) == 1;
     }
 
     public async Task<IReadOnlyList<long>> GetArtistIdsBySourceIdAsync(string source, string sourceId, CancellationToken cancellationToken = default)

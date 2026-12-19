@@ -16,7 +16,7 @@
     </header>
 
     <!-- Main Navigation Tabs -->
-    <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="mediaManagementTabs">
+    <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="mediaManagementTabs" role="tablist" aria-label="Media management sections">
         <li class="nav-item">
             <button class="nav-link active" id="recommendations-tab" data-bs-toggle="tab" data-bs-target="#recommendations-content" type="button" role="tab" aria-controls="recommendations-content" aria-selected="true">
                 <i class="fas fa-broadcast-tower me-2"></i>Recommendations
@@ -77,19 +77,19 @@
 
         <!-- Watchlist Tab -->
         <div class="tab-pane fade" id="watchlist-content" role="tabpanel" aria-labelledby="watchlist-tab">
-            <ul class="nav nav-tabs nav-fill mb-3 ds-mobile-tabs" id="watchlistSubTabs">
+            <ul class="nav nav-tabs nav-fill mb-3 ds-mobile-tabs" id="watchlistSubTabs" role="tablist" aria-label="Watchlist sections">
                 <li class="nav-item">
-                    <button class="nav-link active" id="watchlist-playlists-tab" data-bs-toggle="tab" data-bs-target="#watchlist-playlists-content" type="button" role="tab" aria-selected="true">
+                    <button class="nav-link active" id="watchlist-playlists-tab" data-bs-toggle="tab" data-bs-target="#watchlist-playlists-content" type="button" role="tab" aria-controls="watchlist-playlists-content" aria-selected="true">
                         Playlists
                     </button>
                 </li>
                 <li class="nav-item">
-                    <button class="nav-link" id="watchlist-artists-tab" data-bs-toggle="tab" data-bs-target="#watchlist-artists-content" type="button" role="tab" aria-selected="false">
+                    <button class="nav-link" id="watchlist-artists-tab" data-bs-toggle="tab" data-bs-target="#watchlist-artists-content" type="button" role="tab" aria-controls="watchlist-artists-content" aria-selected="false">
                         Artists
                     </button>
                 </li>
                 <li class="nav-item">
-                    <button class="nav-link" id="watchlist-blocked-tab" data-bs-toggle="tab" data-bs-target="#watchlist-blocked-content" type="button" role="tab" aria-selected="false">
+                    <button class="nav-link" id="watchlist-blocked-tab" data-bs-toggle="tab" data-bs-target="#watchlist-blocked-content" type="button" role="tab" aria-controls="watchlist-blocked-content" aria-selected="false">
                         Blocked
                     </button>
                 </li>

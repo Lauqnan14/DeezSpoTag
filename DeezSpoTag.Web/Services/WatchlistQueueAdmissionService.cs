@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -68,6 +67,44 @@ public sealed record WatchlistPlaylistStateTransition(
     int? ConsecutiveFailures,
     bool TouchLastChecked = true);
 
+/// <summary>
+/// Process-wide per-playlist serialization of the playlist watch-state read-modify-write.
+/// The transition merges its fields into the row it reads, so two unsynchronized writers
+/// (a run transition and the user reset endpoint) could each read the same old row and the
+/// later writer would resurrect values the earlier one had just reset. Every state write,
+/// including the reset endpoint's, goes through <see cref="WatchlistStateService.TransitionPlaylistAsync"/>,
+/// so the gate is shared by construction.
+/// </summary>
+internal static class PlaylistWatchStateGate
+{
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
+
+    public static async Task<IDisposable> AcquireAsync(
+        string source,
+        string sourceId,
+        CancellationToken cancellationToken)
+    {
+        var gate = Gates.GetOrAdd(
+            $"{source?.Trim().ToLowerInvariant()}|{sourceId?.Trim()}",
+            static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                gate.Release();
+            }
+        }
+    }
+}
+
 public sealed class WatchlistStateService
 {
     private static readonly ConcurrentDictionary<string, byte> LoggedUnknownStatuses = new(StringComparer.Ordinal);
@@ -87,6 +124,13 @@ public sealed class WatchlistStateService
         WatchlistPlaylistStateTransition transition,
         CancellationToken cancellationToken)
     {
+        // The read below feeds a merge-write; holding the per-playlist gate across both
+        // means a concurrent reset (which writes through this same method) is never
+        // overwritten with a row snapshot taken before it.
+        using var stateLease = await PlaylistWatchStateGate.AcquireAsync(
+            transition.Source,
+            transition.SourceId,
+            cancellationToken);
         var state = await _repository.GetPlaylistWatchStateAsync(
             transition.Source,
             transition.SourceId,
@@ -259,11 +303,10 @@ public sealed class WatchlistQueueAdmissionService
     }
 
     public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(
-        DownloadQueueRepository queueRepository,
         DownloadOrchestrationService orchestrationService,
         CancellationToken cancellationToken)
     {
-        var repositoryGate = await EvaluateQueueGateAsync(queueRepository, cancellationToken);
+        var repositoryGate = await EvaluateQueueGateAsync(cancellationToken);
         if (!repositoryGate.Allowed)
         {
             return repositoryGate;
@@ -273,7 +316,6 @@ public sealed class WatchlistQueueAdmissionService
     }
 
     public async Task<WatchlistQueueAdmissionDecision> EvaluateQueueGateAsync(
-        DownloadQueueRepository queueRepository,
         CancellationToken cancellationToken)
     {
         if (_publicApiReadiness is not null)

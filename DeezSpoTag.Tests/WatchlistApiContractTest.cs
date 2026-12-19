@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
@@ -27,12 +28,15 @@ namespace DeezSpoTag.Tests;
 public sealed class WatchlistApiContractTest : IAsyncLifetime
 {
     private string _tempRoot = string.Empty;
+    private string _visualDataRoot = string.Empty;
+    private string _dbPath = string.Empty;
     private TestConfigRootScope _configScope = default!;
     private LibraryRepository _repository = default!;
     private LibraryConfigStore _configStore = default!;
     private PlaylistVisualService _playlistVisualService = default!;
     private PlatformAuthService _auth = default!;
     private PlaylistSyncService _sync = default!;
+    private PlaylistSyncScheduleStore _playlistSyncScheduleStore = default!;
 
     [Fact]
     public void TrackStatusIgnoresLoggedOutTargetsWithoutHidingConnectedFailures()
@@ -271,6 +275,11 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
 
         Assert.False(payload.GetProperty("queueStatusAvailable").GetBoolean());
         Assert.Equal(1, payload.GetProperty("playlists").GetArrayLength());
+        var degraded = Assert.Single(payload.GetProperty("playlists").EnumerateArray());
+        // No readable queue means neither count is trustworthy; both are reported as zero
+        // instead of echoing the persisted pending-claim count.
+        Assert.Equal(0, degraded.GetProperty("QueuedTrackCount").GetInt32());
+        Assert.Equal(0, degraded.GetProperty("DownloadingTrackCount").GetInt32());
         Assert.Equal(JsonValueKind.Null, payload.GetProperty("claims").GetProperty("orphanedPending").ValueKind);
         var connectedTargets = payload.GetProperty("connectedTargets").EnumerateArray().Select(static target => target.GetString()).ToList();
         Assert.Contains("plex", connectedTargets);
@@ -380,9 +389,13 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     {
         _tempRoot = Path.Join(Path.GetTempPath(), "deezspotag-watchlist-api-tests-" + Path.GetRandomFileName());
         Directory.CreateDirectory(_tempRoot);
+        // The visual service gets its own nested data root: a path-escape regression in
+        // its delete/write paths can then only reach inside the disposable _tempRoot.
+        _visualDataRoot = Path.Join(_tempRoot, "visual-data");
         _configScope = new TestConfigRootScope(_tempRoot);
 
         var dbPath = Path.Join(_tempRoot, "library.db");
+        _dbPath = dbPath;
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -414,10 +427,10 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             _repository,
             NullLogger<LibraryConfigStore>.Instance,
             new StubHostEnvironment(_tempRoot));
-        _playlistVisualService = new PlaylistVisualService(
-            new StubHttpClientFactory(),
+        _playlistVisualService = CreateVisualService();
+        _playlistSyncScheduleStore = new PlaylistSyncScheduleStore(
             new StubWebHostEnvironment(_tempRoot),
-            NullLogger<PlaylistVisualService>.Instance);
+            NullLogger<PlaylistSyncScheduleStore>.Instance);
     }
 
     public Task DisposeAsync()
@@ -723,7 +736,7 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             playlistId,
             new PlaylistWatchlistMetadataInput("Active artwork", "https://images.example/remote.jpg", null, null));
         var visualDir = Path.Join(
-            AppDataPaths.GetDataRoot(new StubWebHostEnvironment(_tempRoot)),
+            GetVisualDataRoot(),
             "playlist-visuals",
             "spotify",
             playlistId);
@@ -739,6 +752,58 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             "/api/library/playlists/spotify/active-artwork-status/visual",
             GetStringProperty(document.RootElement, "imageUrl"),
             StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetAll_ArtworkStateLookupUsesStoredSourceSpelling()
+    {
+        const string playlistId = "artwork-alias-source";
+        // A legacy row keeps the unaliased source spelling, and artwork rows are written
+        // with that same spelling. An alias-normalized lookup ("itunes" -> "apple") would
+        // silently miss it.
+        await _repository.AddPlaylistWatchlistAsync(
+            "itunes", playlistId, new PlaylistWatchlistMetadataInput("Alias", null, null, 1), CancellationToken.None);
+        Assert.NotNull(await _playlistVisualService.StoreUploadedVisualAsync(
+            "itunes", playlistId, new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None));
+        var changedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        await _repository.UpsertPlaylistWatchArtworkStateAsync(
+            new PlaylistWatchArtworkStateDto(
+                "itunes", playlistId, null, null, null, null, null, "ready", null, null, "rev-alias", changedUtc),
+            CancellationToken.None);
+
+        var result = Assert.IsType<OkObjectResult>(
+            await CreatePlaylistWatchlistController().GetAll(CancellationToken.None));
+        var item = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(result.Value));
+        Assert.Equal("itunes", item.Source);
+        Assert.Equal(changedUtc, item.ArtworkChangedUtc);
+    }
+
+    [Fact]
+    public async Task GetAllAndRuntime_PaddedLegacySourceId_StillResolveArtworkState()
+    {
+        await ExecuteDatabaseSqlAsync("""
+            INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', ' padded-art ', 'Padded');
+            """);
+        Assert.NotNull(await _playlistVisualService.StoreUploadedVisualAsync(
+            "spotify", "padded-art", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None));
+        var changedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        // The artwork row is written with the trimmed id, as the repository normalizes it.
+        await _repository.UpsertPlaylistWatchArtworkStateAsync(
+            new PlaylistWatchArtworkStateDto(
+                "spotify", "padded-art", null, null, null, null, null, "ready", null, null, "rev-padded", changedUtc),
+            CancellationToken.None);
+
+        var result = Assert.IsType<OkObjectResult>(
+            await CreatePlaylistWatchlistController().GetAll(CancellationToken.None));
+        var item = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(result.Value));
+        Assert.Equal(" padded-art ", item.SourceId);
+        Assert.Equal(changedUtc, item.ArtworkChangedUtc);
+
+        var runtime = Assert.IsType<OkObjectResult>(
+            await CreatePlaylistWatchlistController().GetWatchRuntime(CancellationToken.None));
+        var payload = JsonSerializer.SerializeToElement(runtime.Value);
+        var runtimeItem = Assert.Single(payload.GetProperty("playlists").EnumerateArray());
+        Assert.Equal(changedUtc, GetPropertyCaseInsensitive(runtimeItem, "artworkChangedUtc").GetDateTimeOffset());
     }
 
     [Fact]
@@ -763,7 +828,7 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
                 UpdateArtwork: true,
                 ReuseSavedArtwork: false));
         var visualDir = Path.Join(
-            AppDataPaths.GetDataRoot(new StubWebHostEnvironment(_tempRoot)),
+            GetVisualDataRoot(),
             "playlist-visuals",
             "spotify",
             playlistId);
@@ -959,6 +1024,8 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
 
     private async Task PlaylistWatchPreferences_Save_PersistsMultipleSyncTargetsCore(bool expectConnected)
     {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-sync-targets", new PlaylistWatchlistMetadataInput("Sync Targets", null, null, 1), CancellationToken.None);
         var controller = CreatePlaylistWatchlistController();
         var result = await controller.SavePreferences(
             new List<WatchlistApiController.PlaylistWatchPreferenceRequest>
@@ -1248,6 +1315,60 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             NullLogger<AutoTagProfileResolutionService>.Instance);
     }
 
+    /// <summary>
+    /// The environment the visual service runs under: rooted at the nested disposable data
+    /// root while the rest of the test keeps using <see cref="_tempRoot"/>.
+    /// </summary>
+    private IWebHostEnvironment CreateVisualEnvironment()
+        => new StubWebHostEnvironment(_tempRoot) { AppDataRoot = _visualDataRoot };
+
+    private string GetVisualDataRoot()
+        => AppDataPaths.GetDataRoot(CreateVisualEnvironment());
+
+    private PlaylistVisualService CreateVisualService()
+        => new(
+            new StubHttpClientFactory(),
+            CreateVisualEnvironment(),
+            NullLogger<PlaylistVisualService>.Instance);
+
+    /// <summary>
+    /// The smallest WatchlistEngine that can serve a cached-candidate read: only the
+    /// library repository and a provider-readiness revision are used on that path.
+    /// </summary>
+    private WatchlistEngine CreateMinimalWatchlistEngine()
+        => new(
+            _repository,
+            new WatchlistEngine.PlaylistWatchPlatformServices
+            {
+                SpotifyMetadataService = null!,
+                SpotifyPathfinderMetadataClient = null!,
+                SpotifyArtistService = null!,
+                DeezerClient = null!,
+                DeezerGatewayService = null!,
+                AppleCatalogService = null!,
+                BoomplayMetadataService = null!,
+                BoomplayWatchlistMappingService = null!,
+                LibraryRecommendationService = null!,
+                HttpClientFactory = new StubHttpClientFactory(),
+                TidalAccessTokenProvider = null!
+            },
+            new WatchlistEngine.PlaylistWatchRuntimeServices
+            {
+                PlaylistVisualService = _playlistVisualService,
+                WatchlistQueueAdmissionService = new WatchlistQueueAdmissionService(),
+                ActivitiesRealtimeService = null!
+            },
+            new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(
+                NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance),
+            serviceProvider: null!,
+            localIdentityResolver: new PassthroughLocalTrackAmbiguityResolver(),
+            logger: NullLogger<WatchlistEngine>.Instance);
+
+    private static async Task<string> GetProviderReadinessRevisionAsync(WatchlistEngine engine, string source)
+        => await (Task<string>)typeof(WatchlistEngine)
+            .GetMethod("BuildProviderReadinessRevisionAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(engine, [source])!;
+
     private async Task SeedBoundIncompletePlaylistAsync(string playlistId, long localTrackId)
     {
         await _repository.AddPlaylistWatchlistAsync(
@@ -1308,17 +1429,1495 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             CreatedAt: now,
             UpdatedAt: now);
 
-    private WatchlistApiController CreatePlaylistWatchlistController(BoomplayMetadataService? boomplayMetadataService = null, DeezSpoTag.Services.Download.Queue.DownloadQueueRepository? queueRepository = null)
+    [Fact]
+    public async Task ArtistWatchlist_Add_RejectsArtistIdThatDoesNotExistInTheLibrary()
+    {
+        var controller = CreatePlaylistWatchlistController();
+
+        var result = await controller.Add(
+            new WatchlistApiController.WatchlistRequest(987654321, "Ghost Artist"),
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Empty(await _repository.GetWatchlistAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ArtistWatchlist_AddApple_ReusesVerifiedSourceMappingAndWritesProviderIds()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "INSERT INTO artist (id, name) VALUES (5150, 'Verified Artist');";
+        await command.ExecuteNonQueryAsync();
+        await _repository.UpsertArtistSourceIdAsync(
+            5150, "deezer", "515151", CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().AddApple(
+            new WatchlistApiController.AppleWatchlistRequest("apple-verified", "Verified Artist", null, "515151"),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var entry = Assert.Single(await _repository.GetWatchlistAsync(CancellationToken.None));
+        Assert.Equal(5150, entry.ArtistId);
+        Assert.Equal(
+            "apple-verified",
+            await _repository.GetArtistSourceIdAsync(5150, "apple", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ArtistWatchlist_AddSpotify_NumericDeezerIdWithoutMapping_DoesNotBecomeArtistPrimaryKey()
+    {
+        var result = await CreatePlaylistWatchlistController().AddSpotify(
+            new WatchlistApiController.SpotifyWatchlistRequest("sp-numeric", "Numeric Artist", "777777"),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var entry = Assert.Single(await _repository.GetWatchlistAsync(CancellationToken.None));
+        Assert.NotEqual(777777, entry.ArtistId);
+        Assert.True(entry.ArtistId < 0);
+        Assert.Null(await _repository.GetArtistSourceIdAsync(777777, "spotify", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ArtistWatchlist_AddApple_NumericDeezerIdWithoutMapping_DoesNotBecomeArtistPrimaryKey()
+    {
+        var result = await CreatePlaylistWatchlistController().AddApple(
+            new WatchlistApiController.AppleWatchlistRequest("apple-numeric", "Numeric Artist", null, "888888"),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var entry = Assert.Single(await _repository.GetWatchlistAsync(CancellationToken.None));
+        Assert.NotEqual(888888, entry.ArtistId);
+        Assert.True(entry.ArtistId < 0);
+        Assert.Null(await _repository.GetArtistSourceIdAsync(888888, "apple", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ArtistWatchlist_AddDeezer_NumericIdWithoutVerifiedMapping_UsesSyntheticId()
+    {
+        var result = await CreatePlaylistWatchlistController().AddDeezer(
+            new WatchlistApiController.DeezerWatchlistRequest("999999", "Numeric Artist", null),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var entry = Assert.Single(await _repository.GetWatchlistAsync(CancellationToken.None));
+        Assert.NotEqual(999999, entry.ArtistId);
+        Assert.True(entry.ArtistId < 0);
+        Assert.Null(await _repository.GetArtistSourceIdAsync(999999, "deezer", CancellationToken.None));
+    }
+
+    [Fact]
+    public void PatchValue_JsonDistinguishesAbsentFromExplicitNull()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var omitted = JsonSerializer.Deserialize<WatchlistApiController.PlaylistWatchPreferenceRequest>(
+            """{"source":"spotify","sourceId":"pl","service":"plex","syncTargets":["plex"],"updateArtwork":true,"reuseSavedArtwork":false}""",
+            options)!;
+        Assert.False(omitted.FolderId.IsSpecified);
+        Assert.False(omitted.AtmosFolderId.IsSpecified);
+        Assert.False(omitted.PreferredEngine.IsSpecified);
+
+        var explicitNull = JsonSerializer.Deserialize<WatchlistApiController.PlaylistWatchPreferenceRequest>(
+            """{"source":"spotify","sourceId":"pl","folderId":null,"preferredEngine":null,"service":"plex","syncTargets":["plex"],"updateArtwork":true,"reuseSavedArtwork":false}""",
+            options)!;
+        Assert.True(explicitNull.FolderId.IsSpecified);
+        Assert.Null(explicitNull.FolderId.Value);
+        Assert.True(explicitNull.PreferredEngine.IsSpecified);
+        Assert.Null(explicitNull.PreferredEngine.Value);
+
+        // Re-serializing an absent patch field must keep it absent instead of writing null,
+        // which would turn a partial save into an explicit clear.
+        using var omittedRoundTrip = JsonDocument.Parse(JsonSerializer.Serialize(omitted, options));
+        Assert.False(omittedRoundTrip.RootElement.TryGetProperty("folderId", out _));
+        Assert.False(omittedRoundTrip.RootElement.TryGetProperty("atmosFolderId", out _));
+        Assert.False(omittedRoundTrip.RootElement.TryGetProperty("preferredEngine", out _));
+        using var nullRoundTrip = JsonDocument.Parse(JsonSerializer.Serialize(explicitNull, options));
+        Assert.Equal(JsonValueKind.Null, nullRoundTrip.RootElement.GetProperty("folderId").ValueKind);
+        Assert.Equal(JsonValueKind.Null, nullRoundTrip.RootElement.GetProperty("preferredEngine").ValueKind);
+    }
+
+    [Fact]
+    public void PatchValue_NullAssignmentFromCodeMeansUnspecified()
+    {
+        PatchValue<long?> fromNull = null;
+        Assert.False(fromNull.IsSpecified);
+
+        PatchValue<long?> fromValue = 5;
+        Assert.True(fromValue.IsSpecified);
+        Assert.Equal(5, fromValue.Value);
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_PartialSave_PreservesFolderAtmosAndEngine()
+    {
+        await _repository.AddWatchlistAsync(4245, "Patch Artist", "artist-patch", null, CancellationToken.None);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4245,
+                DestinationFolderId: 7,
+                DestinationFolderOverride: true,
+                AlbumGroups: ["album"],
+                TopSongsEnabled: true,
+                LatestReleasesOnly: false,
+                PreferredEngine: "qobuz",
+                DownloadEngineOrder: null,
+                RoutingRules: null,
+                AtmosDestinationFolderId: 8,
+                AtmosDestinationFolderOverride: true,
+                DownloadVariantMode: "dual_quality",
+                TopSongsSyncMode: "append",
+                DownloadDiscographyEnabled: false,
+                IgnoreRules: null),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            4245,
+            new WatchlistApiController.ArtistWatchlistPreferenceRequest(
+                DestinationFolderId: null,
+                DestinationFolderOverride: null,
+                WatchedArtistAlbumGroup: null,
+                WatchArtistTopSongsEnabled: null,
+                WatchArtistLatestReleasesOnly: null,
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                RoutingRules: null,
+                AtmosDestinationFolderId: null,
+                AtmosDestinationFolderOverride: null,
+                DownloadVariantMode: null,
+                TopSongsSyncMode: null,
+                DownloadDiscographyEnabled: null,
+                BlockRules: null),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(CancellationToken.None), item => item.ArtistId == 4245);
+        Assert.Equal(7, stored.DestinationFolderId);
+        Assert.Equal(8, stored.AtmosDestinationFolderId);
+        Assert.Equal("qobuz", stored.PreferredEngine);
+        Assert.Equal("dual_quality", stored.DownloadVariantMode);
+        Assert.Equal("append", stored.TopSongsSyncMode);
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_EmptyAlbumGroupsWithStoredTopSongs_SavesWithoutSpuriousBadRequest()
+    {
+        await _repository.AddWatchlistAsync(4248, "Top Songs Artist", "artist-top-songs", null, CancellationToken.None);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4248, null, null, ["album"], TopSongsEnabled: true, null, null, null, null, null, null, null, null, null, null),
+            CancellationToken.None);
+
+        // Album groups are explicitly emptied while TopSongs is omitted: the row keeps
+        // TopSongs=true, so the save is valid and must not be rejected as "no options".
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            4248,
+            EmptyArtistPreference() with { WatchedArtistAlbumGroup = Array.Empty<string>() },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4248);
+        Assert.Empty(stored.WatchedAlbumGroups!);
+        Assert.True(stored.TopSongsEnabled);
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_CustomEngineOrder_IsValidatedAndPersistedEnabled()
+    {
+        await _repository.AddWatchlistAsync(4253, "Custom Artist", "artist-custom-order", null, CancellationToken.None);
+        var order = DownloadEngineOrderSettings.CreateDefault();
+        Assert.False(order.Enabled);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            4253,
+            EmptyArtistPreference() with
+            {
+                PreferredEngine = "custom",
+                DownloadEngineOrder = order
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4253);
+        Assert.Equal("custom", stored.PreferredEngine);
+        Assert.NotNull(stored.DownloadEngineOrder);
+        Assert.True(stored.DownloadEngineOrder!.Enabled);
+        Assert.False(order.Enabled, "The request order must not be mutated.");
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_OrderOnlyPartialSave_UsesStoredCustomEngine()
+    {
+        const long artistId = 4254;
+        await _repository.AddWatchlistAsync(artistId, "Stored Custom", "artist-stored-custom", null, CancellationToken.None);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                artistId,
+                DestinationFolderId: null,
+                DestinationFolderOverride: null,
+                AlbumGroups: null,
+                TopSongsEnabled: null,
+                LatestReleasesOnly: null,
+                PreferredEngine: "custom",
+                DownloadEngineOrder: null,
+                RoutingRules: null,
+                AtmosDestinationFolderId: null,
+                AtmosDestinationFolderOverride: null,
+                DownloadVariantMode: null,
+                TopSongsSyncMode: null,
+                DownloadDiscographyEnabled: null,
+                IgnoreRules: null),
+            CancellationToken.None);
+
+        // The request omits PreferredEngine: the stored row is already Custom, so the order
+        // must be accepted and persisted instead of being judged against the request's null.
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            artistId,
+            EmptyArtistPreference() with { DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault() },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == artistId);
+        Assert.Equal("custom", stored.PreferredEngine);
+        Assert.NotNull(stored.DownloadEngineOrder);
+        Assert.True(stored.DownloadEngineOrder!.Enabled);
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_PartialSave_PreservesFolderAtmosAndEngine()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-patch", new PlaylistWatchlistMetadataInput("Patch", null, null, 1), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "pl-patch",
+                DestinationFolderId: 7,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: "qobuz",
+                DownloadEngineOrder: null,
+                DownloadVariantMode: "dual_quality",
+                SyncMode: "mirror",
+                UpdateArtwork: true,
+                ReuseSavedArtwork: false,
+                AtmosDestinationFolderId: 8),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            new List<WatchlistApiController.PlaylistWatchPreferenceRequest>
+            {
+                new(
+                    Source: "spotify",
+                    SourceId: "pl-patch",
+                    FolderId: null,
+                    AtmosFolderId: null,
+                    Service: null,
+                    SyncTargets: null,
+                    PreferredEngine: null,
+                    DownloadEngineOrder: null,
+                    DownloadVariantMode: null,
+                    SyncMode: "append",
+                    UpdateArtwork: null,
+                    ReuseSavedArtwork: null)
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-patch", CancellationToken.None);
+        Assert.NotNull(stored);
+        Assert.Equal(7, stored!.DestinationFolderId);
+        Assert.Equal(8, stored.AtmosDestinationFolderId);
+        Assert.Equal("qobuz", stored.PreferredEngine);
+        Assert.Equal("dual_quality", stored.DownloadVariantMode);
+        Assert.Equal("append", stored.SyncMode);
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_CaseDifferentRequest_SavesUnderMonitoredSpelling()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "Pl-Mixed-Case", new PlaylistWatchlistMetadataInput("Mixed", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            new List<WatchlistApiController.PlaylistWatchPreferenceRequest>
+            {
+                new(
+                    Source: " SPOTIFY ",
+                    SourceId: " pl-mixed-case ",
+                    FolderId: null,
+                    AtmosFolderId: null,
+                    Service: "plex",
+                    SyncTargets: ["plex"],
+                    PreferredEngine: null,
+                    DownloadEngineOrder: null,
+                    DownloadVariantMode: null,
+                    SyncMode: "append",
+                    UpdateArtwork: null,
+                    ReuseSavedArtwork: null)
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        // The monitored row's spelling is the key the coordinator reads, so the save must
+        // land there rather than on a second row named after the request.
+        var stored = await _repository.GetPlaylistWatchPreferenceAsync("spotify", "Pl-Mixed-Case", CancellationToken.None);
+        Assert.NotNull(stored);
+        Assert.Equal("append", stored!.SyncMode);
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-mixed-case", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_LeavingCustom_ClearsStoredOrder()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-leave-custom", new PlaylistWatchlistMetadataInput("Leave Custom", null, null, 1), CancellationToken.None);
+
+        var custom = await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-leave-custom", preferredEngine: "custom", downloadEngineOrder: DownloadEngineOrderSettings.CreateDefault())],
+            CancellationToken.None);
+        Assert.IsType<OkObjectResult>(custom);
+        Assert.NotNull((await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-leave-custom", CancellationToken.None))?.DownloadEngineOrder);
+
+        var switched = await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-leave-custom", preferredEngine: "qobuz")],
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(switched);
+        var stored = await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-leave-custom", CancellationToken.None);
+        Assert.Equal("qobuz", stored!.PreferredEngine);
+        Assert.Null(stored.DownloadEngineOrder);
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_CustomEngineOrder_IsPersistedEnabled()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-custom-order", new PlaylistWatchlistMetadataInput("Custom Order", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-custom-order", preferredEngine: "custom", downloadEngineOrder: DownloadEngineOrderSettings.CreateDefault())],
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-custom-order", CancellationToken.None);
+        Assert.NotNull(stored?.DownloadEngineOrder);
+        Assert.True(stored!.DownloadEngineOrder!.Enabled);
+        Assert.NotEmpty(stored.DownloadEngineOrder.Engines);
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_Validation_DoesNotMutateRequestOrder()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-order-mutation", new PlaylistWatchlistMetadataInput("No Mutation", null, null, 1), CancellationToken.None);
+        var order = DownloadEngineOrderSettings.CreateDefault();
+        Assert.False(order.Enabled);
+        var request = PlaylistPreferenceFor("pl-order-mutation", preferredEngine: "custom", downloadEngineOrder: order);
+
+        Assert.IsType<OkObjectResult>(await CreatePlaylistWatchlistController().SavePreferences([request], CancellationToken.None));
+
+        Assert.False(order.Enabled, "Validation must not flip the caller's request object to enabled.");
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_InvalidEngine_ReturnsBadRequestAndPersistsNothing()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-invalid-engine", new PlaylistWatchlistMetadataInput("Engine", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            new List<WatchlistApiController.PlaylistWatchPreferenceRequest>
+            {
+                new(
+                    Source: "spotify",
+                    SourceId: "pl-invalid-engine",
+                    FolderId: null,
+                    AtmosFolderId: null,
+                    Service: "plex",
+                    SyncTargets: ["plex"],
+                    PreferredEngine: "definitely-not-an-engine",
+                    DownloadEngineOrder: null,
+                    DownloadVariantMode: null,
+                    SyncMode: null,
+                    UpdateArtwork: null,
+                    ReuseSavedArtwork: null)
+            },
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-invalid-engine", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_UnknownModeValues_AreRejectedWithoutWriting()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-unknown-mode", new PlaylistWatchlistMetadataInput("Unknown mode", null, null, 1), CancellationToken.None);
+
+        // A typo must not be normalized to null and silently clear the stored choice.
+        Assert.IsType<BadRequestObjectResult>(await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-unknown-mode") with { SyncMode = "bogus" }], CancellationToken.None));
+        Assert.IsType<BadRequestObjectResult>(await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-unknown-mode") with { DownloadVariantMode = "bogus" }], CancellationToken.None));
+
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-unknown-mode", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_BatchWithInvalidItem_PersistsNoItems()
+    {
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            new List<WatchlistApiController.PlaylistWatchPreferenceRequest>
+            {
+                new(
+                    Source: "spotify", SourceId: "batch-first", FolderId: null, AtmosFolderId: null,
+                    Service: "plex", SyncTargets: ["plex"], PreferredEngine: null, DownloadEngineOrder: null,
+                    DownloadVariantMode: null, SyncMode: null, UpdateArtwork: null, ReuseSavedArtwork: null),
+                new(
+                    Source: "spotify", SourceId: "batch-second", FolderId: 987654, AtmosFolderId: null,
+                    Service: "plex", SyncTargets: ["plex"], PreferredEngine: null, DownloadEngineOrder: null,
+                    DownloadVariantMode: null, SyncMode: null, UpdateArtwork: null, ReuseSavedArtwork: null)
+            },
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-first", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_UnmonitoredPlaylist_ReturnsBadRequestWithoutWriting()
+    {
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-not-monitored")],
+            CancellationToken.None);
+
+        var badRequest = Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Contains("not monitored", Assert.IsType<string>(badRequest.Value), StringComparison.OrdinalIgnoreCase);
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-not-monitored", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_MidBatchFailure_RollsBackWholeBatch()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "batch-rollback-first", new PlaylistWatchlistMetadataInput("First", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "batch-rollback-failing", new PlaylistWatchlistMetadataInput("Failing", null, null, 1), CancellationToken.None);
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TRIGGER fail_second_preference
+            BEFORE INSERT ON playlist_watch_preferences
+            WHEN NEW.source_id = 'batch-rollback-failing'
+            BEGIN
+                SELECT RAISE(ABORT, 'forced mid-batch failure');
+            END;
+            """);
+
+        await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() =>
+            CreatePlaylistWatchlistController().SavePreferences(
+                [PlaylistPreferenceFor("batch-rollback-first"), PlaylistPreferenceFor("batch-rollback-failing")],
+                CancellationToken.None));
+
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-rollback-first", CancellationToken.None));
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "batch-rollback-failing", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_ExplicitNulls_ClearStoredValues()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-explicit-clear", new PlaylistWatchlistMetadataInput("Clear", null, null, 1), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "pl-explicit-clear", 7, "plex", ["plex"], "qobuz", null, "dual_quality",
+                "mirror", true, false, AtmosDestinationFolderId: 8), CancellationToken.None);
+
+        var request = JsonSerializer.Deserialize<WatchlistApiController.PlaylistWatchPreferenceRequest>(
+            """{"source":"spotify","sourceId":"pl-explicit-clear","folderId":null,"atmosFolderId":null,"preferredEngine":null,"downloadVariantMode":null,"syncMode":null}""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        var result = await CreatePlaylistWatchlistController().SavePreferences([request], CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-explicit-clear", CancellationToken.None);
+        Assert.NotNull(stored);
+        Assert.Null(stored!.DestinationFolderId);
+        Assert.Null(stored.AtmosDestinationFolderId);
+        Assert.Null(stored.PreferredEngine);
+        Assert.Null(stored.DownloadVariantMode);
+        Assert.Null(stored.SyncMode);
+    }
+
+    [Fact]
+    public async Task PlaylistPreferences_OrderWithoutCustomEngine_IsRejectedWithoutWriting()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-order-no-custom", new PlaylistWatchlistMetadataInput("Order", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            [PlaylistPreferenceFor("pl-order-no-custom", preferredEngine: "qobuz", downloadEngineOrder: DownloadEngineOrderSettings.CreateDefault())],
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Null(await _repository.GetPlaylistWatchPreferenceAsync("spotify", "pl-order-no-custom", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_PartialSave_PreservesRulesOverridesAndReflectsStoredState()
+    {
+        await _repository.AddWatchlistAsync(4249, "Partial Artist", "artist-partial-ecc", null, CancellationToken.None);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4249, 7, true, ["album"], true, false, "qobuz", null,
+                [new PlaylistTrackRoutingRule("artist", "equals", "Radiohead", 7, 0)],
+                8, true, "dual_quality", "append", true,
+                [new PlaylistTrackBlockRule("title", "contains", "Intro", 0)]),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            4249, EmptyArtistPreference(), CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4249);
+        Assert.Equal(7, stored.DestinationFolderId);
+        Assert.True(stored.DestinationFolderOverride);
+        Assert.Equal(["album"], stored.WatchedAlbumGroups);
+        Assert.True(stored.TopSongsEnabled);
+        Assert.False(stored.LatestReleasesOnly);
+        Assert.Equal("qobuz", stored.PreferredEngine);
+        Assert.Equal("dual_quality", stored.DownloadVariantMode);
+        Assert.Equal("append", stored.TopSongsSyncMode);
+        Assert.Equal(8, stored.AtmosDestinationFolderId);
+        Assert.True(stored.AtmosDestinationFolderOverride);
+        Assert.True(stored.DownloadDiscographyEnabled);
+        Assert.Single(stored.RoutingRules!);
+        Assert.Single(stored.IgnoreRules!);
+
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        // The response reports what is stored, not the request's omitted nulls.
+        Assert.Equal(7, GetPropertyCaseInsensitive(doc.RootElement, "destinationFolderId").GetInt64());
+        Assert.Equal(8, GetPropertyCaseInsensitive(doc.RootElement, "atmosDestinationFolderId").GetInt64());
+        Assert.Equal("qobuz", GetPropertyCaseInsensitive(doc.RootElement, "preferredEngine").GetString());
+        Assert.Equal("append", GetPropertyCaseInsensitive(doc.RootElement, "topSongsSyncMode").GetString());
+        Assert.Equal(JsonValueKind.Array, GetPropertyCaseInsensitive(doc.RootElement, "routingRules").ValueKind);
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_ExplicitNulls_ClearStoredValues()
+    {
+        await _repository.AddWatchlistAsync(4251, "Clear Artist", "artist-clear-ecc", null, CancellationToken.None);
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                4251, 7, true, ["album"], true, true, "qobuz", null,
+                [new PlaylistTrackRoutingRule("artist", "equals", "Radiohead", 7, 0)],
+                8, true, "dual_quality", "append", true,
+                [new PlaylistTrackBlockRule("title", "contains", "Intro", 0)]),
+            CancellationToken.None);
+
+        var request = JsonSerializer.Deserialize<WatchlistApiController.ArtistWatchlistPreferenceRequest>(
+            """
+            {"destinationFolderId":null,"destinationFolderOverride":null,"watchedArtistAlbumGroup":null,
+             "watchArtistTopSongsEnabled":null,"watchArtistLatestReleasesOnly":null,"preferredEngine":null,
+             "routingRules":null,"atmosDestinationFolderId":null,"atmosDestinationFolderOverride":null,
+             "downloadVariantMode":null,"topSongsSyncMode":null,"downloadDiscographyEnabled":null,"blockRules":null}
+            """,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        var result = await CreatePlaylistWatchlistController().SavePreferences(4251, request, CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4251);
+        Assert.Null(stored.DestinationFolderId);
+        Assert.Null(stored.DestinationFolderOverride);
+        Assert.Null(stored.WatchedAlbumGroups);
+        Assert.Null(stored.TopSongsEnabled);
+        Assert.Null(stored.LatestReleasesOnly);
+        Assert.Null(stored.PreferredEngine);
+        Assert.Null(stored.RoutingRules);
+        Assert.Null(stored.AtmosDestinationFolderId);
+        Assert.Null(stored.AtmosDestinationFolderOverride);
+        Assert.Null(stored.DownloadVariantMode);
+        Assert.Null(stored.TopSongsSyncMode);
+        Assert.Null(stored.DownloadDiscographyEnabled);
+        Assert.Null(stored.IgnoreRules);
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_InvalidEngine_ReturnsBadRequestAndKeepsStoredEngineAndOrder()
+    {
+        const long artistId = 4255;
+        await _repository.AddWatchlistAsync(artistId, "Invalid Engine Artist", "artist-invalid-engine", null, CancellationToken.None);
+        var seededOrder = DownloadEngineOrderSettings.CreateDefault();
+        seededOrder.Enabled = true;
+        await _repository.UpdateWatchlistPreferencesAsync(
+            new LibraryRepository.ArtistWatchPreferenceUpdateInput(
+                artistId, null, null, null, null, null, "qobuz", seededOrder,
+                null, null, null, null, null, null, null),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().SavePreferences(
+            artistId,
+            EmptyArtistPreference() with { PreferredEngine = "definitely-not-an-engine" },
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.IsType<BadRequestObjectResult>(await CreatePlaylistWatchlistController().SavePreferences(
+            artistId,
+            EmptyArtistPreference() with { DownloadVariantMode = "bogus" },
+            CancellationToken.None));
+        // The rejections must not have written anything: both the engine and the order
+        // that were already stored are still there.
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == artistId);
+        Assert.Equal("qobuz", stored.PreferredEngine);
+        Assert.NotNull(stored.DownloadEngineOrder);
+        Assert.Equal(
+            seededOrder.Engines.Select(static engine => engine.Engine),
+            stored.DownloadEngineOrder!.Engines.Select(static engine => engine.Engine));
+    }
+
+    [Fact]
+    public async Task ArtistPreferences_OrderWithoutCustomEngine_IsRejectedWithoutWriting()
+    {
+        await _repository.AddWatchlistAsync(4252, "Order Artist", "artist-order-ecc", null, CancellationToken.None);
+
+        foreach (var request in new[]
+                 {
+                     EmptyArtistPreference() with
+                     {
+                         PreferredEngine = "qobuz",
+                         DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+                     },
+                     EmptyArtistPreference() with
+                     {
+                         DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+                     }
+                 })
+        {
+            var result = await CreatePlaylistWatchlistController().SavePreferences(4252, request, CancellationToken.None);
+            Assert.IsType<BadRequestObjectResult>(result);
+        }
+
+        var stored = Assert.Single(await _repository.GetWatchlistAsync(), item => item.ArtistId == 4252);
+        Assert.Null(stored.PreferredEngine);
+        Assert.Null(stored.DownloadEngineOrder);
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_CaseCollidingIds_ReturnBadRequestInsteadOfServerError()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "dup-id", new PlaylistWatchlistMetadataInput("Lower", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "DUP-ID", new PlaylistWatchlistMetadataInput("Upper", null, null, 1), CancellationToken.None);
+        var before = (await _repository.GetPlaylistWatchlistAsync(CancellationToken.None))
+            .ToDictionary(item => item.SourceId, item => item.SyncPriority, StringComparer.Ordinal);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            [new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "dup-id"),
+             new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "DUP-ID")],
+            CancellationToken.None);
+
+        // The rows already collide case-insensitively, so this must be refused by the
+        // duplicate-key check itself, not by the later count/duplicate validation.
+        var badRequest = Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Contains("differ only by case", Assert.IsType<string>(badRequest.Value), StringComparison.OrdinalIgnoreCase);
+        // Nothing was reordered.
+        var after = (await _repository.GetPlaylistWatchlistAsync(CancellationToken.None))
+            .ToDictionary(item => item.SourceId, item => item.SyncPriority, StringComparer.Ordinal);
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task TriggerOne_MatchesStoredPlaylistIdCaseInsensitively()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "Pl-Case-Stored", new PlaylistWatchlistMetadataInput("Case", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().TriggerOne(
+            " SPOTIFY ", " pl-case-stored ", CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+    }
+
+    [Fact]
+    public async Task SelectVisual_TraversalFileName_IsRejectedWithoutWritingActiveMarker()
+    {
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "spotify", "visual-traversal-write", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None);
+        var before = _playlistVisualService.GetStoredVisual("spotify", "visual-traversal-write");
+        Assert.NotNull(before);
+
+        var result = await CreatePlaylistWatchlistController().SelectVisual(
+            "spotify",
+            "visual-traversal-write",
+            new WatchlistApiController.PlaylistVisualSelectRequest("../outside.png"),
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        var after = _playlistVisualService.GetStoredVisual("spotify", "visual-traversal-write");
+        Assert.Equal(before!.FilePath, after!.FilePath);
+        Assert.False(_playlistVisualService.SetActiveVisual("spotify", "visual-traversal-write", "../outside.png"));
+    }
+
+    [Fact]
+    public async Task GetVisual_TraversalActiveMarker_DoesNotServeFileOutsideVisualFolder()
+    {
+        const string source = "spotify";
+        const string sourceId = "visual-traversal-read";
+        var visualDir = Path.Join(
+            GetVisualDataRoot(),
+            "playlist-visuals",
+            source,
+            sourceId);
+        Directory.CreateDirectory(visualDir);
+        var outsidePath = Path.Join(_tempRoot, "outside.png");
+        await File.WriteAllBytesAsync(outsidePath, new byte[] { 9, 9, 9 });
+        // The marker must name the existing outside file relative to the real visual
+        // directory; a hard-coded "../outside.png" would point at a non-existent file and
+        // the denial would be proven only by the file being absent.
+        var relativeOutside = Path.GetRelativePath(visualDir, outsidePath);
+        Assert.True(relativeOutside.StartsWith("..", StringComparison.Ordinal));
+        await File.WriteAllTextAsync(Path.Join(visualDir, "active.txt"), relativeOutside);
+
+        Assert.Null(_playlistVisualService.GetStoredVisual(source, sourceId));
+        Assert.IsType<NotFoundResult>(CreatePlaylistWatchlistController().GetVisual(source, sourceId));
+    }
+
+    /// <summary>
+    /// The directory two ".." segments reach from the visuals root. It is the parent of the
+    /// nested data root, which is the disposable test root itself.
+    /// </summary>
+    private string GetVisualEscapeTarget()
+    {
+        var escapeTarget = Path.GetFullPath(Path.Join(GetVisualDataRoot(), "playlist-visuals", "..", ".."));
+        Assert.Equal(Path.GetFullPath(_tempRoot), escapeTarget);
+        return escapeTarget;
+    }
+
+    [Fact]
+    public async Task DeleteStoredVisuals_DotSegments_CannotEscapeTheVisualsRoot()
+    {
+        var dataRoot = GetVisualDataRoot();
+        var escapeTarget = GetVisualEscapeTarget();
+        var sentinelAtEscapeTarget = Path.Join(escapeTarget, "escape-temp-sentinel.txt");
+        Directory.CreateDirectory(dataRoot);
+        await File.WriteAllTextAsync(sentinelAtEscapeTarget, "keep");
+
+        _playlistVisualService.DeleteStoredVisuals("..", "..");
+        _playlistVisualService.DeleteStoredVisuals(".", ".");
+        _playlistVisualService.DeleteStoredVisuals("../..", "....");
+
+        // The service is rooted at the nested data root, so a fully regressed containment
+        // check can only reach the disposable test root - never the system temp parent.
+        Assert.True(File.Exists(sentinelAtEscapeTarget), "Deletion escaped above the playlist visuals root.");
+        Assert.True(Directory.Exists(dataRoot));
+    }
+
+    [Fact]
+    public async Task DotSegmentSource_CannotReadOrWriteOutsideTheVisualsRoot()
+    {
+        // The real escape target of two ".." segments, so a broken containment check is
+        // caught by an actual read/write there rather than by an unrelated empty directory.
+        var escapeTarget = GetVisualEscapeTarget();
+        var outsidePath = Path.Join(escapeTarget, "dot-segment-outside.jpg");
+        await File.WriteAllBytesAsync(outsidePath, new byte[] { 7, 7, 7 });
+        // The marker names the existing outside file: if ".." survived as a segment the
+        // read below would resolve this file instead of returning null.
+        await File.WriteAllTextAsync(Path.Join(escapeTarget, "active.txt"), Path.GetFileName(outsidePath));
+
+        Assert.Null(_playlistVisualService.GetStoredVisual("..", ".."));
+
+        var stored = await _playlistVisualService.StoreUploadedVisualAsync(
+            "..", "..", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None);
+        Assert.NotNull(stored);
+        Assert.Empty(Directory.EnumerateFiles(escapeTarget, "cover-*", SearchOption.TopDirectoryOnly));
+    }
+
+    [Fact]
+    public async Task StoredVisual_DeleteInvalidatesListing_SoDifferentCasingRecreatesANewDirectory()
+    {
+        // Warm a positive listing of the source directory that contains "warm-id".
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "apple", "warm-id", new byte[] { 1 }, "image/png", CancellationToken.None);
+        Assert.Null(_playlistVisualService.GetStoredVisual("apple", "other-id"));
+
+        _playlistVisualService.DeleteStoredVisuals("apple", "warm-id");
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "apple", "Warm-Id", new byte[] { 2 }, "image/png", CancellationToken.None);
+
+        var resolved = _playlistVisualService.GetStoredVisual("apple", "Warm-Id");
+        Assert.NotNull(resolved);
+        var sourceDirectory = Path.Join(GetVisualDataRoot(), "playlist-visuals", "apple");
+        // A stale listing would match the deleted lower-case entry and resurrect it; the
+        // read must land in the newly created directory instead.
+        var expectedDirectory = Path.Join(sourceDirectory, "Warm-Id");
+        Assert.True(
+            resolved!.FilePath.StartsWith(expectedDirectory, StringComparison.Ordinal),
+            $"Expected a visual under '{expectedDirectory}' but got '{resolved.FilePath}'.");
+        Assert.False(Directory.Exists(Path.Join(sourceDirectory, "warm-id")));
+    }
+
+    [Fact]
+    public async Task InvalidSegments_DoNotCollideWithARealPlaylistNamedLikeTheReservedPath()
+    {
+        // "__invalid__" is a legitimate playlist name; the reserved path must use a shape
+        // the segment sanitizer can never produce.
+        const string reservedName = "__invalid__";
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            reservedName, reservedName, new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None);
+        Assert.NotNull(_playlistVisualService.GetStoredVisual(reservedName, reservedName));
+
+        Assert.Null(_playlistVisualService.GetStoredVisual("..", ".."));
+        _playlistVisualService.DeleteStoredVisuals("..", "..");
+
+        // Neither the read nor the delete above may touch the real playlist's artwork.
+        Assert.NotNull(_playlistVisualService.GetStoredVisual(reservedName, reservedName));
+    }
+
+    [Fact]
+    public async Task StoredVisual_AllDotSegments_AreReplacedInsteadOfAddressed()
+    {
+        // Windows strips trailing dots/spaces, so these would collapse to "." or "".
+        var stored = await _playlistVisualService.StoreUploadedVisualAsync(
+            "...", ". .", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None);
+
+        Assert.NotNull(stored);
+        var visualsRoot = Path.Join(GetVisualDataRoot(), "playlist-visuals");
+        var sourceDir = Assert.Single(Directory.EnumerateDirectories(visualsRoot));
+        Assert.Equal("___", Path.GetFileName(sourceDir));
+        var idDir = Assert.Single(Directory.EnumerateDirectories(sourceDir));
+        Assert.Equal("___", Path.GetFileName(idDir));
+        Assert.DoesNotContain(
+            Directory.EnumerateDirectories(visualsRoot),
+            directory => Path.GetFileName(directory).Trim(' ', '.').Length == 0);
+    }
+
+    [Fact]
+    public async Task DeleteStoredVisuals_MissingDirectory_StillInvalidatesCachedListing()
+    {
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "apple", "warm", new byte[] { 1 }, "image/png", CancellationToken.None);
+        Assert.Null(_playlistVisualService.GetStoredVisual("banana", "target")); // caches [apple]
+        Directory.Delete(Path.Join(GetVisualDataRoot(), "playlist-visuals", "apple"), recursive: true);
+
+        // The directory is already gone, so the delete has nothing to remove - but the
+        // cached listing still names it and must not survive.
+        _playlistVisualService.DeleteStoredVisuals("apple", "warm");
+
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "APPLE", "target", new byte[] { 2 }, "image/png", CancellationToken.None);
+        var resolved = _playlistVisualService.GetStoredVisual("APPLE", "target");
+        Assert.NotNull(resolved);
+        Assert.StartsWith(
+            Path.Join(GetVisualDataRoot(), "playlist-visuals", "APPLE"),
+            resolved!.FilePath,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StoredVisual_StaleListingFromAnotherWriter_IsRefreshedInsteadOfTrusted()
+    {
+        // Two instances over the same root emulate two processes: the writer's
+        // invalidation cannot reach the reader's in-memory listing cache.
+        var reader = CreateVisualService();
+        var writer = CreateVisualService();
+        await writer.StoreUploadedVisualAsync(
+            "spotify", "warm", new byte[] { 1 }, "image/png", CancellationToken.None);
+        Assert.Null(reader.GetStoredVisual("apple", "target")); // caches the pre-create listing
+
+        await writer.StoreUploadedVisualAsync(
+            "apple", "target", new byte[] { 2 }, "image/png", CancellationToken.None);
+
+        // Trusting the cached negative would hide the new directory; a miss is re-checked
+        // against the filesystem instead.
+        Assert.NotNull(reader.GetStoredVisual("APPLE", "target"));
+    }
+
+    [Fact]
+    public async Task StoredVisual_SourceCasing_ResolvesSameArtwork()
+    {
+        await _playlistVisualService.StoreUploadedVisualAsync(
+            "spotify", "visual-case-source", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None);
+        var lower = _playlistVisualService.GetStoredVisual("spotify", "visual-case-source");
+        Assert.NotNull(lower);
+
+        var upper = _playlistVisualService.GetStoredVisual("SPOTIFY", "visual-case-source");
+
+        Assert.NotNull(upper);
+        Assert.Equal(lower!.FilePath, upper!.FilePath);
+        Assert.True(_playlistVisualService.SetActiveVisual("Spotify", "visual-case-source", Path.GetFileName(upper.FilePath)));
+    }
+
+    [Fact]
+    public async Task PlaylistRuntimeReset_ActiveCoordinatorItem_ReturnsConflictWithoutWritingState()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-reset-race", new PlaylistWatchlistMetadataInput("Reset Race", null, null, 5), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchStateAsync(
+            new LibraryRepository.PlaylistWatchStateUpsertInput(
+                Source: "spotify",
+                SourceId: "pl-reset-race",
+                SnapshotId: "snapshot-before-reset",
+                TrackCount: 5,
+                BatchNextOffset: null,
+                BatchProcessingSnapshotId: null,
+                LastCheckedUtc: DateTimeOffset.UtcNow),
+            CancellationToken.None);
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist",
+                "spotify",
+                "pl-reset-race",
+                DateTimeOffset.UtcNow.AddMinutes(-1),
+                DateTimeOffset.UtcNow),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().ResetPlaylistRuntime(
+            "spotify", "pl-reset-race", CancellationToken.None);
+
+        Assert.IsType<ConflictObjectResult>(result);
+        var state = await _repository.GetPlaylistWatchStateAsync("spotify", "pl-reset-race", CancellationToken.None);
+        Assert.Equal("snapshot-before-reset", state?.SnapshotId);
+    }
+
+    [Fact]
+    public async Task ResetAndSkip_ActiveCoordinatorItem_ReturnsConflictWithoutWritingState()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-skip-race", new PlaylistWatchlistMetadataInput("Skip Race", null, null, 5), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchStateAsync(
+            new LibraryRepository.PlaylistWatchStateUpsertInput(
+                Source: "spotify",
+                SourceId: "pl-skip-race",
+                SnapshotId: "snapshot-before-skip",
+                TrackCount: 5,
+                BatchNextOffset: null,
+                BatchProcessingSnapshotId: null,
+                LastCheckedUtc: DateTimeOffset.UtcNow),
+            CancellationToken.None);
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist",
+                "spotify",
+                "pl-skip-race",
+                DateTimeOffset.UtcNow.AddMinutes(-1),
+                DateTimeOffset.UtcNow),
+            CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().ResetPlaylistAndSkip(
+            "spotify", "pl-skip-race", CancellationToken.None);
+
+        Assert.IsType<ConflictObjectResult>(result);
+        var state = await _repository.GetPlaylistWatchStateAsync("spotify", "pl-skip-race", CancellationToken.None);
+        Assert.Equal("snapshot-before-skip", state?.SnapshotId);
+    }
+
+    [Fact]
+    public async Task SyncSchedule_UnmonitoredPlaylist_ReturnsNotFoundWithoutWriting()
+    {
+        var result = await CreatePlaylistWatchlistController(scheduleStore: _playlistSyncScheduleStore).SetSyncSchedule(
+            new PlaylistSyncScheduleRequest
+            {
+                Source = "spotify",
+                SourcePlaylistId = "schedule-orphan",
+                Cadence = "Manual"
+            },
+            CancellationToken.None);
+
+        Assert.IsType<NotFoundObjectResult>(result);
+        Assert.Null(await _playlistSyncScheduleStore.GetAsync("spotify", "schedule-orphan", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SyncSchedule_MonitoredPlaylist_IsSavedUnderNormalizedKey()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "schedule-monitored", new PlaylistWatchlistMetadataInput("Scheduled", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController(scheduleStore: _playlistSyncScheduleStore).SetSyncSchedule(
+            new PlaylistSyncScheduleRequest
+            {
+                Source = " SPOTIFY ",
+                SourcePlaylistId = " schedule-monitored ",
+                Cadence = "Manual"
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        Assert.NotNull(await _playlistSyncScheduleStore.GetAsync("spotify", "schedule-monitored", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SyncSchedule_StoredPlaylistIdDifferentCase_IsAccepted()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "Pl-Case-Stored", new PlaylistWatchlistMetadataInput("Scheduled Case", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController(scheduleStore: _playlistSyncScheduleStore).SetSyncSchedule(
+            new PlaylistSyncScheduleRequest
+            {
+                Source = "spotify",
+                SourcePlaylistId = "pl-case-stored",
+                Cadence = "Manual"
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        // The schedule is keyed by the monitored row's spelling, not the request's: the
+        // scheduler's watched check reads that key and would not recognize the entry
+        // otherwise.
+        var entry = await _playlistSyncScheduleStore.GetAsync("spotify", "Pl-Case-Stored", CancellationToken.None);
+        Assert.NotNull(entry);
+        Assert.Equal("Pl-Case-Stored", entry!.SourcePlaylistId);
+        Assert.Equal("spotify", entry.SourceService);
+    }
+
+    [Fact]
+    public async Task SyncSchedule_PaddedLegacyPlaylistId_IsAccepted()
+    {
+        await ExecuteDatabaseSqlAsync("""
+            INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', ' padded-schedule ', 'Padded');
+            """);
+
+        var result = await CreatePlaylistWatchlistController(scheduleStore: _playlistSyncScheduleStore).SetSyncSchedule(
+            new PlaylistSyncScheduleRequest
+            {
+                Source = "spotify",
+                SourcePlaylistId = "padded-schedule",
+                Cadence = "Manual"
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+    }
+
+    [Fact]
+    public async Task GetTrackCandidates_MixedCaseRequest_ReadsCacheAndLedgerUnderStoredSpelling()
+    {
+        const string storedSource = "Spotify";
+        const string storedId = "Pl-Mixed-Ledger";
+        // Legacy row: stored with its original spelling instead of the normalized one.
+        await ExecuteDatabaseSqlAsync(
+            $"INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('{storedSource}', '{storedId}', 'Mixed');");
+
+        var engine = CreateMinimalWatchlistEngine();
+        var candidates = new[]
+        {
+            new PlaylistTrackCandidate(
+                "track-1", "ISRC-MIXED-1", "Song", "Artist", "Album", null, 180000, false, Array.Empty<string>())
+        };
+        await _repository.UpsertPlaylistTrackCandidateCacheAsync(
+            storedSource,
+            storedId,
+            "snapshot-mixed",
+            JsonSerializer.Serialize(candidates),
+            PlaylistCandidateContract.CurrentCacheSchemaVersion,
+            PlaylistCandidateContract.BuildIdentityRevision(storedSource, candidates),
+            await GetProviderReadinessRevisionAsync(engine, storedSource),
+            isComplete: true,
+            cancellationToken: CancellationToken.None,
+            sourceItemsObserved: candidates.Length);
+
+        await _repository.AddPlaylistWatchTracksAsync(
+            storedSource, storedId, [new PlaylistWatchTrackInsert("track-1", "ISRC-MIXED-1")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            storedSource, storedId, new PlaylistWatchTrackVerification("track-1", 42, "identity_verified"));
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            storedSource, storedId, [new PlaylistWatchIgnoreInsert("track-1", "ISRC-MIXED-1")], CancellationToken.None);
+
+        var queue = new DownloadQueueRepository(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(_tempRoot, "queue-mixed.db")}"
+            }).Build(),
+            NullLogger<DownloadQueueRepository>.Instance);
+        await queue.EnqueueAsync(CreateQueueItem("queue-mixed", "running", DateTimeOffset.UtcNow), skipDuplicateCheck: true);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            storedSource, storedId, "track-1", ["queue-mixed"], 42);
+
+        var controller = CreatePlaylistWatchlistController(
+            queueRepository: queue,
+            reconciler: new PlaylistWatchReconciler(engine));
+        var result = Assert.IsType<OkObjectResult>(
+            await controller.GetTrackCandidates("SPOTIFY", "pl-mixed-ledger", CancellationToken.None));
+
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(result.Value));
+        var item = Assert.Single(document.RootElement.EnumerateArray());
+        Assert.Equal("track-1", GetStringProperty(item, "trackSourceId"));
+        // Ignored, verified and claimed rows were all written under the stored spelling;
+        // reading them with the request's casing would lose every one of these fields.
+        Assert.Equal("blocked", GetStringProperty(item, "locationStatus"));
+        Assert.Equal("running", GetStringProperty(item, "watchStatus"));
+        Assert.True(GetBooleanProperty(item, "inLocalLibrary"));
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_TrimsAndMatchesStoredIdentifiers()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-priority-a", new PlaylistWatchlistMetadataInput("A", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-priority-b", new PlaylistWatchlistMetadataInput("B", null, null, 1), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            new List<WatchlistApiController.PlaylistWatchlistPriorityRequest>
+            {
+                new(" SPOTIFY ", " pl-priority-b "),
+                new("spotify", "pl-priority-a")
+            },
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var items = await _repository.GetPlaylistWatchlistAsync(CancellationToken.None);
+        Assert.Equal(1, items.Single(item => item.SourceId == "pl-priority-b").SyncPriority);
+        Assert.Equal(2, items.Single(item => item.SourceId == "pl-priority-a").SyncPriority);
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_LegacyStoredSourceSpelling_IsUpdated()
+    {
+        // A legacy row keeps its original spelling; the reorder request uses the
+        // normalized one. The update must match it instead of silently doing nothing.
+        await ExecuteDatabaseSqlAsync("""
+            INSERT INTO playlist_watchlist (source, source_id, name, sync_priority)
+            VALUES ('Spotify', 'legacy-priority', 'Legacy', 9);
+            """);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            [new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "legacy-priority")],
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetPlaylistWatchlistAsync(CancellationToken.None));
+        Assert.Equal("Spotify", stored.Source);
+        Assert.Equal(1, stored.SyncPriority);
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_LegacyWhitespaceStoredId_IsMatched()
+    {
+        await ExecuteDatabaseSqlAsync("""
+            INSERT INTO playlist_watchlist (source, source_id, name, sync_priority)
+            VALUES ('spotify', ' padded-id ', 'Padded', 9);
+            """);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            [new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "padded-id")],
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var stored = Assert.Single(await _repository.GetPlaylistWatchlistAsync(CancellationToken.None));
+        Assert.Equal(" padded-id ", stored.SourceId);
+        Assert.Equal(1, stored.SyncPriority);
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_UpdateMatchingNothing_DoesNotReturnOk()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "priority-noop", new PlaylistWatchlistMetadataInput("Noop", null, null, 1), CancellationToken.None);
+        // Simulate a concurrent change: the row the controller just read can no longer be
+        // updated by the time the update statement runs.
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TRIGGER ignore_priority_update
+            BEFORE UPDATE OF sync_priority ON playlist_watchlist
+            WHEN NEW.source_id = 'priority-noop'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            [new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "priority-noop")],
+            CancellationToken.None);
+
+        Assert.IsType<ConflictObjectResult>(result);
+    }
+
+    [Fact]
+    public async Task PlaylistPriorityOrder_PartialUpdate_RollsBackAndReturnsConflict()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "priority-ignored", new PlaylistWatchlistMetadataInput("Ignored", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "priority-applied", new PlaylistWatchlistMetadataInput("Applied", null, null, 1), CancellationToken.None);
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TRIGGER ignore_priority_update
+            BEFORE UPDATE OF sync_priority ON playlist_watchlist
+            WHEN NEW.source_id = 'priority-ignored'
+            BEGIN
+                SELECT RAISE(IGNORE);
+            END;
+            """);
+        var before = (await _repository.GetPlaylistWatchlistAsync(CancellationToken.None))
+            .ToDictionary(item => item.SourceId, item => item.SyncPriority);
+
+        var result = await CreatePlaylistWatchlistController().UpdatePriorityOrder(
+            [
+                new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "priority-ignored"),
+                new WatchlistApiController.PlaylistWatchlistPriorityRequest("spotify", "priority-applied")
+            ],
+            CancellationToken.None);
+
+        Assert.IsType<ConflictObjectResult>(result);
+        // The row that did update was rolled back together with the ignored one; a
+        // committed partial reorder would change its stored priority.
+        var after = (await _repository.GetPlaylistWatchlistAsync(CancellationToken.None))
+            .ToDictionary(item => item.SourceId, item => item.SyncPriority);
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task RoutingAndIgnoreRules_WhitespaceSourceId_ReturnBadRequestInsteadOfServerError()
+    {
+        var controller = CreatePlaylistWatchlistController();
+
+        // The preference write refuses an empty key; the endpoints must translate that
+        // into a client error rather than letting the ArgumentException become a 500.
+        Assert.IsType<BadRequestObjectResult>(
+            await controller.SaveRoutingRules("spotify", "   ", [], CancellationToken.None));
+        Assert.IsType<BadRequestObjectResult>(
+            await controller.SaveIgnoreRules("spotify", "   ", [], CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GetPreferences_HidesInternalRoutingTemplateAndOrphanedPreferences()
+    {
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "global", "__playlist_routing_rules_template__", null, null, null, null, null, null, null,
+                true, false), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "orphan-preference", null, null, null, null, null, null, null,
+                true, false), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "monitored-preference", new PlaylistWatchlistMetadataInput("Monitored", null, null, 1), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "monitored-preference", null, null, null, null, null, null, null,
+                true, false), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().GetPreferences(CancellationToken.None);
+
+        var items = Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchPreferenceDto>>(
+            Assert.IsType<OkObjectResult>(result).Value);
+        var item = Assert.Single(items);
+        Assert.Equal("monitored-preference", item.SourceId);
+    }
+
+    [Fact]
+    public async Task GetPreferences_PaddedLegacyWatchlistId_StillListsItsPreference()
+    {
+        await ExecuteDatabaseSqlAsync("""
+            INSERT INTO playlist_watchlist (source, source_id, name) VALUES ('spotify', ' padded-pref ', 'Padded');
+            """);
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                "spotify", "padded-pref", null, null, null, null, null, null, null, true, false), CancellationToken.None);
+
+        var result = await CreatePlaylistWatchlistController().GetPreferences(CancellationToken.None);
+
+        // Preferences store a trimmed id; the padded watchlist row must not hide its own
+        // preference as orphaned.
+        var item = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchPreferenceDto>>(
+            Assert.IsType<OkObjectResult>(result).Value));
+        Assert.Equal("padded-pref", item.SourceId);
+    }
+
+    [Fact]
+    public async Task GetWatchRuntime_DoesNotMutateCircuitStateOnGet()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-runtime-readonly", new PlaylistWatchlistMetadataInput("Runtime", null, null, 1), CancellationToken.None);
+        await _repository.UpsertWatchlistTargetCircuitStateAsync(
+            new LibraryRepository.WatchlistTargetCircuitStateUpsertInput(
+                TargetService: "plex",
+                IsOpen: true,
+                OpenUntilUtc: DateTimeOffset.UtcNow.AddMinutes(-5),
+                Reason: "expired but should be closed by the worker, not a GET",
+                FailureCount: 2),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(await CreatePlaylistWatchlistController().GetWatchRuntime(CancellationToken.None));
+
+        var circuit = await _repository.GetWatchlistTargetCircuitStateAsync("plex", CancellationToken.None);
+        Assert.NotNull(circuit);
+        Assert.True(circuit!.IsOpen);
+    }
+
+    [Fact]
+    public async Task GetVisual_AuthorizedContent_IsNotPubliclyCacheable()
+    {
+        Assert.NotNull(await _playlistVisualService.StoreUploadedVisualAsync(
+            "spotify", "visual-cache", new byte[] { 1, 2, 3 }, "image/png", CancellationToken.None));
+        var controller = CreatePlaylistWatchlistController();
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext()
+        };
+
+        Assert.IsType<PhysicalFileResult>(controller.GetVisual("spotify", "visual-cache"));
+
+        var cacheControl = controller.Response.Headers.CacheControl.ToString();
+        Assert.StartsWith("private", cacheControl, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("public", cacheControl, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SelectVisual_UnconfiguredLibraryDatabase_Returns503()
+    {
+        // The resolver always supplies a fallback path, so the repository is constructed
+        // through the test seam with an explicitly empty connection string to exercise the
+        // endpoint's defensive not-configured branch.
+        var unconfigured = new LibraryRepository(
+            new ConfigurationBuilder().Build(),
+            NullLogger<LibraryRepository>.Instance,
+            connectionString: string.Empty);
+        var controller = CreatePlaylistWatchlistController(repository: unconfigured);
+
+        var result = await controller.SelectVisual(
+            "spotify",
+            "visual-unconfigured",
+            new WatchlistApiController.PlaylistVisualSelectRequest("cover.png"),
+            CancellationToken.None);
+
+        var status = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(503, status.StatusCode);
+    }
+
+    [Fact]
+    public async Task WatchlistHistory_InvalidQueryDate_ReturnsBadRequest()
+    {
+        var result = await CreatePlaylistWatchlistController().GetHistory(
+            limit: null,
+            offset: null,
+            sinceId: null,
+            source: null,
+            sourceId: null,
+            status: null,
+            fromUtc: "not-a-real-date",
+            toUtc: null,
+            playlist: null,
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+    }
+
+    [Fact]
+    public void OwnedController_ScopesWatchlistReadsAndUsesRequestCancellation()
+    {
+        var source = File.ReadAllText(ResolvePlaylistControllerSourcePath());
+
+        var sync = ExtractMethodBody(source, "public async Task<IActionResult> Sync(");
+        var compactSync = string.Join(' ', sync.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("ReconcilePlaylistAsync( item, cancellationToken,", compactSync, StringComparison.Ordinal);
+        Assert.DoesNotContain("CancellationToken.None", sync, StringComparison.Ordinal);
+
+        var candidates = ExtractMethodBody(source, "public async Task<IActionResult> GetTrackCandidates(");
+        Assert.DoesNotContain("GetTasksAsync", candidates, StringComparison.Ordinal);
+        // The monitored row keeps its stored spelling, so the exact lookup alone would
+        // treat a case-different id as unmonitored.
+        Assert.Contains("FindWatchlistItemAsync", candidates, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetPlaylistWatchlistEntryAsync", candidates, StringComparison.Ordinal);
+        // The cache and ledger reads go through the resolved stored spelling rather than
+        // the request's casing (falling back to the normalized request for unmonitored rows).
+        Assert.Contains("var lookupSource = playlist?.Source ?? normalizedSource;", candidates, StringComparison.Ordinal);
+        Assert.Contains("var lookupSourceId = playlist?.SourceId ?? normalizedSourceId;", candidates, StringComparison.Ordinal);
+        var compactCandidates = string.Join(' ', candidates.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("GetCachedPlaylistTrackCandidatesAsync( lookupSource, lookupSourceId", compactCandidates, StringComparison.Ordinal);
+        Assert.Contains("GetPlaylistWatchTrackStatusesAsync(lookupSource, lookupSourceId", candidates, StringComparison.Ordinal);
+        Assert.Contains("GetPlaylistWatchIgnoredTrackIdsAsync(lookupSource, lookupSourceId", candidates, StringComparison.Ordinal);
+        Assert.Contains("GetPlaylistWatchDownloadClaimsForPlaylistAsync(lookupSource, lookupSourceId", candidates, StringComparison.Ordinal);
+
+        var schedule = ExtractMethodBody(source, "public async Task<IActionResult> SetSyncSchedule(");
+        Assert.Contains("FindWatchlistItemAsync", schedule, StringComparison.Ordinal);
+        Assert.DoesNotContain("IsPlaylistWatchlistedAsync", schedule, StringComparison.Ordinal);
+
+        var find = ExtractMethodBody(source, "private async Task<PlaylistWatchlistDto?> FindWatchlistItemAsync(");
+        Assert.Contains("GetPlaylistWatchlistEntryAsync", find, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetPlaylistWatchlistAsync", find, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GetAll_ReusesBatchArtworkStateLookup()
+    {
+        var source = File.ReadAllText(ResolvePlaylistControllerSourcePath());
+        var getAll = ExtractMethodBody(source, "private async Task<IActionResult> GetAllMeasuredCore(");
+
+        // The list endpoint must use the batch lookup, not one query per playlist.
+        Assert.Contains("GetPlaylistWatchArtworkStatesAsync", getAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetPlaylistWatchArtworkStateAsync(", getAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("HydratePlaylistVisualAsync", getAll, StringComparison.Ordinal);
+    }
+
+    private static string ResolvePlaylistControllerSourcePath()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null
+               && !Directory.Exists(Path.Join(directory.FullName, "DeezSpoTag.Web", "Controllers")))
+        {
+            directory = directory.Parent;
+        }
+
+        Assert.NotNull(directory);
+        return Path.Join(
+            directory!.FullName,
+            "DeezSpoTag.Web",
+            "Controllers",
+            "Api",
+            "LibraryPlaylistWatchlistApiController.cs");
+    }
+
+    private static string ExtractMethodBody(string source, string signature)
+    {
+        var signatureIndex = source.IndexOf(signature, StringComparison.Ordinal);
+        Assert.True(signatureIndex >= 0, $"Method not found: {signature}");
+        var bodyStart = source.IndexOf('{', signatureIndex);
+        var expressionStart = source.IndexOf("=>", signatureIndex, StringComparison.Ordinal);
+        if (expressionStart >= 0 && (bodyStart < 0 || expressionStart < bodyStart))
+        {
+            var end = source.IndexOf(';', expressionStart);
+            Assert.True(end > expressionStart, $"Expression body not terminated: {signature}");
+            return source[expressionStart..(end + 1)];
+        }
+
+        Assert.True(bodyStart >= 0, $"Method body not found: {signature}");
+        var depth = 0;
+        for (var index = bodyStart; index < source.Length; index++)
+        {
+            if (source[index] == '{')
+            {
+                depth++;
+            }
+            else if (source[index] == '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return source[bodyStart..(index + 1)];
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"Unbalanced method body: {signature}");
+    }
+
+    private WatchlistApiController CreatePlaylistWatchlistController(
+        BoomplayMetadataService? boomplayMetadataService = null,
+        DeezSpoTag.Services.Download.Queue.DownloadQueueRepository? queueRepository = null,
+        LibraryRepository? repository = null,
+        PlaylistSyncScheduleStore? scheduleStore = null,
+        PlaylistWatchReconciler? reconciler = null)
         => new(new LibraryPlaylistWatchlistDependencies
         {
-            Repository = _repository,
+            Repository = repository ?? _repository,
             ConfigStore = _configStore,
-            PlaylistWatchReconciler = null!,
+            PlaylistWatchReconciler = reconciler ?? null!,
             PlaylistSyncService = _sync,
             PlaylistVisualService = _playlistVisualService,
             QueueRepository = queueRepository!,
             ProfileResolutionService = CreateProfileResolutionService(),
-            BoomplayMetadataService = boomplayMetadataService!
+            BoomplayMetadataService = boomplayMetadataService!,
+            PlaylistSyncScheduleStore = scheduleStore
         });
 
     private sealed class StubHostEnvironment : IHostEnvironment
@@ -1335,7 +2934,7 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         public IFileProvider ContentRootFileProvider { get; set; }
     }
 
-    private sealed class StubWebHostEnvironment : IWebHostEnvironment
+    private sealed class StubWebHostEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
         public StubWebHostEnvironment(string rootPath)
         {
@@ -1351,6 +2950,7 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         public IFileProvider ContentRootFileProvider { get; set; }
         public string WebRootPath { get; set; }
         public IFileProvider WebRootFileProvider { get; set; }
+        public string? AppDataRoot { get; init; }
     }
 
     private sealed class StubHttpClientFactory(string responseBody = "") : IHttpClientFactory
@@ -1365,6 +2965,49 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             {
                 Content = new StringContent(responseBody)
             });
+    }
+
+    private static WatchlistApiController.PlaylistWatchPreferenceRequest PlaylistPreferenceFor(
+        string sourceId,
+        string? preferredEngine = null,
+        DownloadEngineOrderSettings? downloadEngineOrder = null)
+        => new(
+            Source: "spotify",
+            SourceId: sourceId,
+            FolderId: null,
+            AtmosFolderId: null,
+            Service: "plex",
+            SyncTargets: ["plex"],
+            PreferredEngine: preferredEngine,
+            DownloadEngineOrder: downloadEngineOrder,
+            DownloadVariantMode: null,
+            SyncMode: null,
+            UpdateArtwork: null,
+            ReuseSavedArtwork: null);
+
+    private static WatchlistApiController.ArtistWatchlistPreferenceRequest EmptyArtistPreference()
+        => new(
+            DestinationFolderId: null,
+            DestinationFolderOverride: null,
+            WatchedArtistAlbumGroup: null,
+            WatchArtistTopSongsEnabled: null,
+            WatchArtistLatestReleasesOnly: null,
+            PreferredEngine: null,
+            DownloadEngineOrder: null,
+            RoutingRules: null,
+            AtmosDestinationFolderId: null,
+            AtmosDestinationFolderOverride: null,
+            DownloadVariantMode: null,
+            TopSongsSyncMode: null,
+            DownloadDiscographyEnabled: null,
+            BlockRules: null);
+
+    private async Task ExecuteDatabaseSqlAsync(string sql)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}");
+        await connection.OpenAsync();
+        await using var command = new Microsoft.Data.Sqlite.SqliteCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
     }
 
     private static JsonElement GetPropertyCaseInsensitive(JsonElement element, string propertyName)

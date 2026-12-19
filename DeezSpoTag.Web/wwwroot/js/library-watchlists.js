@@ -1,21 +1,37 @@
 // Extracted from library.js: watchlist and playlist feature module
 
-function escapeHtml(text) {
-    const shared = globalThis.DeezSpoTagLibraryPageCommon?.escapeHtml;
-    if (typeof shared === 'function') {
-        return shared(text);
+// library.js already owns the global escapeHtml. Only provide the fallback when this module
+// runs without it (for example a standalone test harness), so the page never has two
+// competing global declarations.
+if (typeof globalThis.escapeHtml !== 'function') {
+    globalThis.escapeHtml = function (text) {
+        const shared = globalThis.DeezSpoTagLibraryPageCommon?.escapeHtml;
+        if (typeof shared === 'function') {
+            return shared(text);
+        }
+
+        if (text === null || text === undefined) {
+            return '';
+        }
+
+        return String(text)
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+    };
+}
+
+// Provider ids come from remote services, so they may contain quotes or brackets that would
+// break an attribute selector. CSS.escape is the correct escaper when the browser has it.
+function escapeSelectorValue(value) {
+    const text = String(value ?? '');
+    if (typeof globalThis.CSS?.escape === 'function') {
+        return globalThis.CSS.escape(text);
     }
 
-    if (text === null || text === undefined) {
-        return '';
-    }
-
-    return String(text)
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&#39;');
+    return text.replace(/["\\\]]/g, '\\$&');
 }
 
 /// Every line the watchlist header shows about worker and queue health, from the
@@ -134,7 +150,8 @@ function buildWatchlistRuntimeHealthSummary(runtime) {
             parts.push(`${count} ${label}`);
         }
     });
-    return parts;
+    // Every part is escaped here, once. Callers insert the joined summary as-is.
+    return parts.map(part => escapeHtml(part));
 }
 
 function emitActivitiesLiveUpdate(source, context = {}) {
@@ -179,15 +196,129 @@ async function confirmWithAppUi(message, options = {}) {
     return result?.value === true;
 }
 
-async function loadWatchlist() {
+// Runs one button action at a time. The button is disabled for the whole request so a second
+// click cannot start a duplicate mutation, and it is always re-enabled when the request settles.
+async function runButtonAction(button, action) {
+    if (!button || button.disabled === true) {
+        return undefined;
+    }
+
+    button.disabled = true;
+    try {
+        return await action();
+    } finally {
+        button.disabled = false;
+    }
+}
+
+// A refresh after a successful mutation is not part of that mutation. Its failure is logged
+// and never rethrown into the mutation's error path, where it would be reported as "failed"
+// even though the server already applied the change.
+async function refreshAfterSuccessfulAction(refresh, label = 'view') {
+    try {
+        await refresh();
+        return true;
+    } catch (error) {
+        console.warn(`Post-action ${label} refresh failed.`, error);
+        return false;
+    }
+}
+
+const WATCHLIST_HISTORY_PAGE_SIZE = 200;
+const WATCHLIST_HISTORY_MAX_PAGES = 5;
+let watchlistLoadPromise = null;
+let watchlistRefreshQueued = false;
+let watchlistAbortController = null;
+
+if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', () => {
+        watchlistAbortController?.abort();
+    });
+}
+
+function isArtistWatchlistPaneActiveForRefresh() {
+    const watchlistPane = document.getElementById('watchlist-content');
+    const artistPane = document.getElementById('watchlist-artists-content');
+    return Boolean(
+        artistPane
+        && (artistPane.classList.contains('active') || artistPane.classList.contains('show'))
+        && (!watchlistPane || watchlistPane.classList.contains('active') || watchlistPane.classList.contains('show')));
+}
+
+function loadWatchlist() {
+    if (watchlistLoadPromise) {
+        watchlistRefreshQueued = true;
+        return watchlistLoadPromise;
+    }
+
+    watchlistAbortController = new AbortController();
+    const signal = watchlistAbortController.signal;
+    watchlistLoadPromise = loadWatchlistCore(signal).finally(() => {
+        watchlistLoadPromise = null;
+        watchlistAbortController = null;
+        if (watchlistRefreshQueued) {
+            watchlistRefreshQueued = false;
+            const container = document.getElementById('watchlistContainer');
+            if (container && isArtistWatchlistPaneActiveForRefresh()) {
+                void loadWatchlist();
+            } else if (container) {
+                container.dataset.stale = 'true';
+            }
+        }
+    });
+    return watchlistLoadPromise;
+}
+
+// The history endpoint caps a page at 200 rows. Asking for 500 silently returned 200, so the
+// per-artist "detected" count only ever saw the newest slice of history.
+async function loadWatchlistDetectionHistory(signal) {
+    const entries = [];
+    let total = null;
+    for (let page = 0; page < WATCHLIST_HISTORY_MAX_PAGES; page++) {
+        const offset = page * WATCHLIST_HISTORY_PAGE_SIZE;
+        const payload = await fetchJson(
+            `/api/history/watchlist?limit=${WATCHLIST_HISTORY_PAGE_SIZE}&offset=${offset}`,
+            { signal });
+        const pageEntries = normalizeWatchlistHistoryEntries(payload);
+        entries.push(...pageEntries);
+        const reportedTotal = Number(payload?.total);
+        if (Number.isFinite(reportedTotal)) {
+            total = reportedTotal;
+        }
+        if (pageEntries.length < WATCHLIST_HISTORY_PAGE_SIZE
+            || (total !== null && entries.length >= total)) {
+            return { entries, truncated: false };
+        }
+    }
+    return { entries, truncated: total === null || entries.length < total };
+}
+
+function countDetectedByItemKey(historyEntries) {
+    const detectedByItemKey = {};
+    for (const entry of Array.isArray(historyEntries) ? historyEntries : []) {
+        if (String(entry?.watchType || '').trim().toLowerCase() !== 'artist' || !entry.itemKey) {
+            continue;
+        }
+        // History also stores failures and skips; only a queued album was a detection.
+        if (String(entry.status || '').trim().toLowerCase() !== 'queued') {
+            continue;
+        }
+        const key = String(entry.itemKey).toLowerCase();
+        detectedByItemKey[key] = (detectedByItemKey[key] || 0) + 1;
+    }
+    return detectedByItemKey;
+}
+
+async function loadWatchlistCore(signal) {
     const container = document.getElementById('watchlistContainer');
     if (!container) {
         return;
     }
+    container.dataset.loadState = 'loading';
     try {
         if (!Array.isArray(libraryState.folders) || !libraryState.folders.length) {
             try {
-                const folders = await fetchJson('/api/library/folders?downloadOnly=true&contentType=music');
+                const folders = await fetchJson('/api/library/folders?downloadOnly=true&contentType=music', { signal });
                 libraryState.folders = Array.isArray(folders)
                     ? folders.map(normalizeFolderConversionState)
                     : [];
@@ -195,27 +326,24 @@ async function loadWatchlist() {
                 libraryState.folders = [];
             }
         }
-        const [items, historyRaw] = await Promise.all([
-            fetchJson('/api/library/watchlist'),
-            fetchJson('/api/history/watchlist?limit=500&offset=0').catch(() => ({ entries: [] }))
+        const [items, history] = await Promise.all([
+            fetchJson('/api/library/watchlist', { signal }),
+            loadWatchlistDetectionHistory(signal).catch(() => ({ entries: [], truncated: false }))
         ]);
-
-        if (!Array.isArray(items) || items.length === 0) {
-            container.innerHTML = '<div class="watchlist-empty-state">No monitored artists yet.</div>';
+        if (signal.aborted) {
             return;
         }
 
-        // Build detected-count map from history
-        const detectedByItemKey = {};
-        const historyEntries = normalizeWatchlistHistoryEntries(historyRaw);
-        for (const h of historyEntries) {
-            if (h.watchType === 'artist' && h.itemKey) {
-                const key = String(h.itemKey).toLowerCase();
-                detectedByItemKey[key] = (detectedByItemKey[key] || 0) + 1;
-            }
+        if (!Array.isArray(items) || items.length === 0) {
+            container.innerHTML = '<div class="watchlist-empty-state">No monitored artists yet.</div>';
+            container.dataset.loadState = 'ready';
+            container.dataset.stale = 'false';
+            return;
         }
 
-        container.innerHTML = items.map(item => {
+        const detectedByItemKey = countDetectedByItemKey(history.entries);
+
+        container.innerHTML = items.map((item, index) => {
             const cover = item.artistImagePath
                 ? appendCacheKey(`/api/library/image?path=${encodeURIComponent(item.artistImagePath)}&size=300`)
                 : '';
@@ -232,14 +360,18 @@ async function loadWatchlist() {
             ].filter(Boolean).join('');
 
             const detectedCount = detectedByItemKey[`artist:${item.artistId}`] || 0;
+            const detectedLabel = detectedCount > 0
+                ? `${detectedCount}${history.truncated ? '+' : ''} detected`
+                : '';
             const lastChecked = formatRelativeTime(item.lastCheckedUtc);
             const statsHtml = [
-                detectedCount > 0 ? `<span class="watchlist-card-stat">${detectedCount} detected</span>` : '',
+                detectedLabel ? `<span class="watchlist-card-stat">${detectedLabel}</span>` : '',
                 lastChecked ? `<span class="watchlist-card-stat">Checked ${lastChecked}</span>` : ''
             ].filter(Boolean).join('');
 
             const deezerId = item.deezerId || '';
             const spotifyId = item.spotifyId || '';
+            const menuId = `artist-watchlist-menu-${index}`;
 
             return `<div class="watchlist-artist-card">
                 <button class="watchlist-card-art" type="button"
@@ -251,15 +383,15 @@ async function loadWatchlist() {
                     ${statsHtml ? `<div class="watchlist-card-stats">${statsHtml}</div>` : ''}
                 </button>
                 <div class="watchlist-action-menu watchlist-action-menu--hover">
-                    <button class="watchlist-kebab-btn" type="button" title="Actions" data-artist-menu-toggle="${escapeHtml(String(item.artistId || ''))}" aria-expanded="false">
+                    <button class="watchlist-kebab-btn" type="button" title="Actions" aria-label="Actions for ${escapeHtml(item.artistName)}" aria-haspopup="menu" aria-controls="${menuId}" data-artist-menu-toggle="${escapeHtml(String(item.artistId || ''))}" aria-expanded="false">
                         <i class="fa-solid fa-ellipsis-vertical"></i>
                     </button>
-                    <div class="watchlist-action-dropdown watchlist-action-dropdown--hover" data-artist-menu="${escapeHtml(String(item.artistId || ''))}" hidden>
-                        <button class="dropdown-item" data-artist-action="settings" data-artist-id="${escapeHtml(String(item.artistId || ''))}" data-artist-name="${escapeHtml(item.artistName)}" data-artist-folder="${escapeHtml(item.destinationFolderId == null ? '' : String(item.destinationFolderId))}" data-artist-folder-override="${escapeHtml(item.destinationFolderOverride == null ? '' : String(item.destinationFolderOverride))}" data-artist-groups="${escapeHtml(JSON.stringify(item.watchedAlbumGroups ?? null))}" data-artist-top-songs="${escapeHtml(item.topSongsEnabled == null ? '' : String(item.topSongsEnabled))}" data-artist-latest="${escapeHtml(item.latestReleasesOnly == null ? '' : String(item.latestReleasesOnly))}" data-artist-engine="${escapeHtml(item.preferredEngine || '')}" data-artist-engine-order="${escapeHtml(JSON.stringify(item.downloadEngineOrder || null))}" data-artist-routing-rules="${escapeHtml(JSON.stringify(item.routingRules || []))}" data-artist-atmos-folder="${escapeHtml(item.atmosDestinationFolderId == null ? '' : String(item.atmosDestinationFolderId))}" data-artist-atmos-folder-override="${escapeHtml(item.atmosDestinationFolderOverride == null ? '' : String(item.atmosDestinationFolderOverride))}" data-artist-download-mode="${escapeHtml(item.downloadVariantMode || '')}" data-artist-top-songs-sync="${escapeHtml(item.topSongsSyncMode || 'mirror')}" data-artist-discography="${escapeHtml(item.downloadDiscographyEnabled == null ? '' : String(item.downloadDiscographyEnabled))}" data-artist-block-rules="${escapeHtml(JSON.stringify(item.ignoreRules || []))}" type="button">
+                    <div class="watchlist-action-dropdown watchlist-action-dropdown--hover" id="${menuId}" role="menu" data-artist-menu="${escapeHtml(String(item.artistId || ''))}" hidden>
+                        <button class="dropdown-item" role="menuitem" data-artist-action="settings" data-artist-id="${escapeHtml(String(item.artistId || ''))}" data-artist-name="${escapeHtml(item.artistName)}" data-artist-folder="${escapeHtml(item.destinationFolderId == null ? '' : String(item.destinationFolderId))}" data-artist-folder-override="${escapeHtml(item.destinationFolderOverride == null ? '' : String(item.destinationFolderOverride))}" data-artist-groups="${escapeHtml(JSON.stringify(item.watchedAlbumGroups ?? null))}" data-artist-top-songs="${escapeHtml(item.topSongsEnabled == null ? '' : String(item.topSongsEnabled))}" data-artist-latest="${escapeHtml(item.latestReleasesOnly == null ? '' : String(item.latestReleasesOnly))}" data-artist-engine="${escapeHtml(item.preferredEngine || '')}" data-artist-engine-order="${escapeHtml(JSON.stringify(item.downloadEngineOrder || null))}" data-artist-routing-rules="${escapeHtml(JSON.stringify(item.routingRules || []))}" data-artist-atmos-folder="${escapeHtml(item.atmosDestinationFolderId == null ? '' : String(item.atmosDestinationFolderId))}" data-artist-atmos-folder-override="${escapeHtml(item.atmosDestinationFolderOverride == null ? '' : String(item.atmosDestinationFolderOverride))}" data-artist-download-mode="${escapeHtml(item.downloadVariantMode || '')}" data-artist-top-songs-sync="${escapeHtml(item.topSongsSyncMode || 'mirror')}" data-artist-discography="${escapeHtml(item.downloadDiscographyEnabled == null ? '' : String(item.downloadDiscographyEnabled))}" data-artist-block-rules="${escapeHtml(JSON.stringify(item.ignoreRules || []))}" type="button">
                             <i class="fa-solid fa-gear"></i>
                             <span>Settings</span>
                         </button>
-                        <button class="dropdown-item danger" data-watchlist-remove="${escapeHtml(String(item.artistId || ''))}" type="button">
+                        <button class="dropdown-item danger" role="menuitem" data-watchlist-remove="${escapeHtml(String(item.artistId || ''))}" type="button">
                             <i class="fa-solid fa-trash"></i>
                             <span>Unmonitor</span>
                         </button>
@@ -285,7 +417,7 @@ async function loadWatchlist() {
                 event.stopPropagation();
                 const artistId = button.dataset.artistMenuToggle;
                 const menu = artistId
-                    ? container.querySelector(`[data-artist-menu="${artistId}"]`)
+                    ? container.querySelector(`[data-artist-menu="${escapeSelectorValue(artistId)}"]`)
                     : null;
                 const shouldOpen = Boolean(menu?.hidden);
                 closeArtistActionMenus();
@@ -360,6 +492,12 @@ async function loadWatchlist() {
             button.addEventListener('click', async () => {
                 const artistId = button.dataset.watchlistRemove;
                 if (!artistId) return;
+                const confirmed = await confirmWithAppUi(
+                    'Stop monitoring this artist? Existing downloads are kept.',
+                    { title: 'Unmonitor Artist', okText: 'Unmonitor' });
+                if (!confirmed) {
+                    return;
+                }
                 const card = button.closest('.watchlist-artist-card');
                 const strip = button.closest('.watchlist-card-strip');
                 const previousOpacity = card ? card.style.opacity : '';
@@ -396,10 +534,17 @@ async function loadWatchlist() {
                 const fallbackId = button.dataset.watchlistOpen || '';
                 if (deezerId) { globalThis.location.href = `/Artist?id=${encodeURIComponent(deezerId)}&source=deezer`; return; }
                 if (spotifyId) { globalThis.location.href = `/Artist?id=${encodeURIComponent(spotifyId)}&source=spotify`; return; }
-                if (fallbackId) { globalThis.location.href = `/Artist?id=${encodeURIComponent(fallbackId)}&source=deezer`; }
+                // The fallback is the internal library artist id, not a Deezer id.
+                if (fallbackId) { globalThis.location.href = `/Library/Artist/${encodeURIComponent(fallbackId)}`; }
             });
         });
+        container.dataset.loadState = 'ready';
+        container.dataset.stale = 'false';
     } catch (error) {
+        if (signal.aborted) {
+            return;
+        }
+        container.dataset.loadState = 'error';
         container.innerHTML = `<div class="watchlist-empty-state">Failed to load watchlist: ${escapeHtml(error?.message || 'Unknown error')}</div>`;
     }
 }
@@ -490,9 +635,9 @@ async function loadPlaylistBlockedRulesCore(signal) {
     container.dataset.loadState = 'loading';
     try {
         const [blocklistRaw, playlistPrefs, blockedRowsRaw] = await Promise.all([
-            fetchJson('/api/library/blocklist', { signal }).catch(() => []),
-            hydratePlaylistPreferences().catch(() => ({})),
-            fetchJson('/api/library/playlists/blocked-track-details', { signal }).catch(() => [])
+            fetchJson('/api/library/blocklist', { signal }),
+            hydratePlaylistPreferences().catch(error => ({ __loadError: error?.message || 'Playlist preferences unavailable' })),
+            fetchJson('/api/library/playlists/blocked-track-details', { signal })
         ]);
         if (signal.aborted) return;
 
@@ -663,10 +808,11 @@ async function loadPlaylistBlockedRulesCore(signal) {
                 }
                 try {
                     await openPlaylistSettingsPanel(source, sourceId, playlistName, playlistPrefs);
-                    await loadPlaylistBlockedRules();
                 } catch (error) {
                     showToast(`Playlist settings failed to load: ${error?.message || 'Unknown error'}`, true);
+                    return;
                 }
+                await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
             });
         });
         container.dataset.stale = 'false';
@@ -684,6 +830,18 @@ function renderSharedPlaylistActions(options = {}) {
         return '';
     }
     return renderer(options);
+}
+
+function renderPlaylistReorderActions(item) {
+    const source = escapeHtml(String(item?.source || ''));
+    const sourceId = escapeHtml(String(item?.sourceId || ''));
+    return `
+        <button class="dropdown-item" role="menuitem" type="button" data-playlist-move="up" data-playlist-source="${source}" data-playlist-id="${sourceId}">
+            <i class="fa-solid fa-arrow-up"></i><span>Move up</span>
+        </button>
+        <button class="dropdown-item" role="menuitem" type="button" data-playlist-move="down" data-playlist-source="${source}" data-playlist-id="${sourceId}">
+            <i class="fa-solid fa-arrow-down"></i><span>Move down</span>
+        </button>`;
 }
 
 function parseArtistSettingsGroups(rawValue) {
@@ -721,10 +879,14 @@ function parseArtistDownloadEngineOrder(rawValue) {
 function createArtistWatchOption(id, label, checked) {
     const row = document.createElement('label');
     row.className = 'checkbox-group';
-    row.innerHTML = `
-        <input type="checkbox" id="${id}" ${checked ? 'checked' : ''} />
-        <span>${label}</span>
-    `;
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = id;
+    input.checked = checked;
+    const text = document.createElement('span');
+    text.textContent = label;
+    row.appendChild(input);
+    row.appendChild(text);
     return row;
 }
 
@@ -778,6 +940,67 @@ function appendArtistSettingsFolderOptions(select, folders) {
         option.textContent = String(folder.displayName || 'Folder');
         select.appendChild(option);
     });
+}
+
+// A stored value whose option disappeared (folder unshared, engine retired) used to make
+// select.value silently fall back to '', so the next Save cleared the configured value.
+// Represent the stored value explicitly and mark it as unavailable instead.
+function ensureSelectValueRepresented(select, value, unavailableLabel = 'Saved value') {
+    const normalized = String(value ?? '').trim();
+    if (!select || !normalized) {
+        return false;
+    }
+
+    const options = Array.from(select.options || []);
+    const exact = options.find(option => String(option.value) === normalized);
+    if (exact) {
+        select.value = exact.value;
+        return false;
+    }
+
+    const caseInsensitive = options.find(option =>
+        String(option.value).trim().toLowerCase() === normalized.toLowerCase());
+    if (caseInsensitive) {
+        select.value = caseInsensitive.value;
+        return false;
+    }
+
+    const option = document.createElement('option');
+    option.value = normalized;
+    option.textContent = `${unavailableLabel} ${normalized} (not in the current list)`;
+    option.dataset.unavailableStoredValue = 'true';
+    select.appendChild(option);
+    select.value = normalized;
+    return true;
+}
+
+function collectArtistWatchSelection(panel) {
+    const collectGroup = (id, value) => panel.querySelector(`#${id}`)?.checked ? value : null;
+    const downloadDiscographyEnabled = panel.querySelector('#artist-watch-discography')?.checked === true;
+    const watchedArtistAlbumGroup = downloadDiscographyEnabled
+        ? ['album', 'single', 'compilation', 'appears_on']
+        : [
+            collectGroup('artist-watch-album', 'album'),
+            collectGroup('artist-watch-single', 'single'),
+            collectGroup('artist-watch-compilation', 'compilation'),
+            collectGroup('artist-watch-appears-on', 'appears_on')
+        ].filter(Boolean);
+    return {
+        downloadDiscographyEnabled,
+        watchedArtistAlbumGroup,
+        watchArtistTopSongsEnabled: !downloadDiscographyEnabled
+            && panel.querySelector('#artist-watch-top-songs')?.checked === true,
+        watchArtistLatestReleasesOnly: !downloadDiscographyEnabled
+            && panel.querySelector('#artist-watch-latest-releases')?.checked === true
+    };
+}
+
+function validateArtistWatchSelection(selection) {
+    if (selection.watchedArtistAlbumGroup.length === 0 && !selection.watchArtistTopSongsEnabled) {
+        return 'Select at least one artist watch option.';
+    }
+
+    return null;
 }
 
 function createArtistWatchOptionsSection(currentDiscography, latestOnly, selectedGroups, topSongsEnabled) {
@@ -874,6 +1097,12 @@ async function getWatchlistDownloadSourceCatalog() {
                     ],
                     defaultDownloadEngineOrder
                 };
+            })
+            .catch(error => {
+                // A rejected catalog must not stay cached: the next panel would fail forever
+                // even after the endpoint recovered.
+                watchlistDownloadSourceCatalogPromise = null;
+                throw error;
             });
     }
 
@@ -1168,7 +1397,7 @@ async function createPlaylistSyncTargetsSection(source, sourceId, selectedTarget
 }
 
 function collectPlaylistSyncTargets(container, source, sourceId) {
-    return Array.from(container.querySelectorAll(`[data-playlist-sync-target="${source}"][data-playlist-id="${sourceId}"]`))
+    return Array.from(container.querySelectorAll(`[data-playlist-sync-target="${escapeSelectorValue(source)}"][data-playlist-id="${escapeSelectorValue(sourceId)}"]`))
         .filter(input => input.checked)
         .map(input => String(input.value || '').trim().toLowerCase())
         .filter(Boolean);
@@ -1238,9 +1467,11 @@ async function openArtistSettingsPanel({
     folderSelect.appendChild(noFolderOption);
     folderSelect.appendChild(new Option('No folder', '__none'));
     appendArtistSettingsFolderOptions(folderSelect, enabledFolders);
-    folderSelect.value = currentFolderOverride === 'true'
+    const desiredFolderValue = currentFolderOverride === 'true'
         ? (currentFolderId ? String(currentFolderId) : '__none')
         : '';
+    folderSelect.value = desiredFolderValue;
+    ensureSelectValueRepresented(folderSelect, desiredFolderValue, 'Folder');
     const folderHint = document.createElement('div');
     folderHint.className = 'playlist-settings-help';
     folderHint.textContent = 'Used by artist watchlist downloads, including latest releases and Spotify top songs.';
@@ -1259,9 +1490,11 @@ async function openArtistSettingsPanel({
     atmosFolderSelect.appendChild(new Option('Use global Atmos folder', ''));
     atmosFolderSelect.appendChild(new Option('No Atmos folder', '__none'));
     appendArtistSettingsFolderOptions(atmosFolderSelect, enabledFolders);
-    atmosFolderSelect.value = currentAtmosFolderOverride === 'true'
+    const desiredAtmosFolderValue = currentAtmosFolderOverride === 'true'
         ? (currentAtmosFolderId ? String(currentAtmosFolderId) : '__none')
         : '';
+    atmosFolderSelect.value = desiredAtmosFolderValue;
+    ensureSelectValueRepresented(atmosFolderSelect, desiredAtmosFolderValue, 'Atmos folder');
     const atmosFolderHint = document.createElement('div');
     atmosFolderHint.className = 'playlist-settings-help';
     atmosFolderHint.textContent = 'Used when artist watchlist download mode includes Atmos.';
@@ -1270,14 +1503,16 @@ async function openArtistSettingsPanel({
     atmosFolderSection.appendChild(atmosFolderHint);
     panel.appendChild(atmosFolderSection);
 
+    const desiredEngineValue = String(currentPreferredEngine || '').toLowerCase();
     const artistEngine = createPlaylistSettingsSelectSection({
         title: 'Download engine',
         selectClass: 'ps-engine-select',
         options: downloadSourceOptions,
-        value: String(currentPreferredEngine || '').toLowerCase(),
+        value: desiredEngineValue,
         helpText: 'Selects the download source for this watched artist.'
     });
     const engineSelect = artistEngine.select;
+    ensureSelectValueRepresented(engineSelect, desiredEngineValue, 'Download engine');
     panel.appendChild(artistEngine.section);
     const customEngineOrder = createWatchlistDownloadEngineOrderSection(
         currentDownloadEngineOrder,
@@ -1497,7 +1732,22 @@ async function openArtistSettingsPanel({
         dialogClass: 'is-resizable playlist-settings-modal',
         contentElement: panel,
         buttons: [
-            { label: 'Save', value: 'save', primary: true },
+            {
+                label: 'Save',
+                value: 'save',
+                primary: true,
+                onClick: () => {
+                    const selection = collectArtistWatchSelection(panel);
+                    const validationError = validateArtistWatchSelection(selection)
+                        || validatePlaylistSettingsPanel(rulesList, blockRulesList);
+                    if (validationError) {
+                        showToast(validationError, true);
+                        return false;
+                    }
+
+                    return true;
+                }
+            },
             { label: 'Cancel', value: 'cancel' }
         ]
     });
@@ -1508,20 +1758,12 @@ async function openArtistSettingsPanel({
 
     const destinationFolderOverride = folderSelect.value !== '';
     const destinationFolderId = folderSelect.value && folderSelect.value !== '__none' ? Number(folderSelect.value) : null;
-    const collectGroup = (id, value) => panel.querySelector(`#${id}`)?.checked ? value : null;
-    const downloadDiscographyEnabled = panel.querySelector('#artist-watch-discography')?.checked === true;
-    const watchedArtistAlbumGroup = downloadDiscographyEnabled
-        ? ['album', 'single', 'compilation', 'appears_on']
-        : [
-            collectGroup('artist-watch-album', 'album'),
-            collectGroup('artist-watch-single', 'single'),
-            collectGroup('artist-watch-compilation', 'compilation'),
-            collectGroup('artist-watch-appears-on', 'appears_on')
-        ].filter(Boolean);
-    const watchArtistTopSongsEnabled = !downloadDiscographyEnabled
-        && panel.querySelector('#artist-watch-top-songs')?.checked === true;
-    const watchArtistLatestReleasesOnly = !downloadDiscographyEnabled
-        && panel.querySelector('#artist-watch-latest-releases')?.checked === true;
+    const {
+        downloadDiscographyEnabled,
+        watchedArtistAlbumGroup,
+        watchArtistTopSongsEnabled,
+        watchArtistLatestReleasesOnly
+    } = collectArtistWatchSelection(panel);
     const preferredEngine = engineSelect.value || null;
     const downloadEngineOrder = preferredEngine === 'custom'
         ? collectWatchlistDownloadEngineOrder(panel)
@@ -1532,9 +1774,6 @@ async function openArtistSettingsPanel({
     const atmosDestinationFolderOverride = atmosFolderSelect.value !== '';
     const atmosDestinationFolderId = atmosFolderSelect.value && atmosFolderSelect.value !== '__none' ? Number(atmosFolderSelect.value) : null;
     const topSongsSyncMode = topSongsSyncSelect.value || 'mirror';
-    if (watchedArtistAlbumGroup.length === 0 && !watchArtistTopSongsEnabled) {
-        throw new Error('Select at least one artist watch option.');
-    }
 
     await fetchJson(`/api/library/watchlist/${encodeURIComponent(artistId)}/preferences`, {
         method: 'POST',
@@ -1746,7 +1985,7 @@ function renderPlaylistWatchlistSkeletonCards() {
 function buildWatchlistRuntimeHealthCards(runtime) {
     const esc = typeof escapeHtml === 'function' ? escapeHtml : (value => String(value ?? ''));
     if (!runtime) {
-        return `<div class="watchlist-runtime-health">${esc(buildWatchlistRuntimeHealthSummary(runtime).join(' • '))}</div>`;
+        return `<div class="watchlist-runtime-health">${buildWatchlistRuntimeHealthSummary(runtime).join(' • ')}</div>`;
     }
 
     const runtimeHealth = runtime.runtime || {};
@@ -2128,6 +2367,12 @@ function applyPlaylistWatchlistFilters() {
         ? document.querySelector('.watchlist-filter-chips .soundtrack-pill.is-active')
         : null;
     const filter = activeChip?.dataset?.watchlistFilter || 'all';
+    // Reordering a filtered list would move cards the user cannot see, so drag (and the
+    // keyboard move actions) are refused until the filter is cleared.
+    const reorderDisabled = Boolean(query) || source !== 'all' || filter !== 'all';
+    if (container.dataset) {
+        container.dataset.reorderDisabled = reorderDisabled ? 'true' : 'false';
+    }
     let visible = 0;
     let total = 0;
     container.querySelectorAll('.watchlist-playlist-card-v2').forEach(card => {
@@ -2152,6 +2397,7 @@ function applyPlaylistWatchlistFilters() {
         }
 
         card.style.display = show ? '' : 'none';
+        card.draggable = !reorderDisabled;
     });
     const count = document.getElementById('playlistWatchlistFilterCount');
     if (count) {
@@ -2275,18 +2521,39 @@ function bindPlaylistWatchlistRealtimeRefresh() {
 
     globalThis.__deezspotagPlaylistWatchlistRealtimeRefreshBound = true;
     globalThis.addEventListener('deezspotag:watchlist-updated', () => {
-        const container = document.getElementById('playlistWatchlistContainer');
-        if (!container) {
-            return;
+        const playlistContainer = document.getElementById('playlistWatchlistContainer');
+        if (playlistContainer) {
+            if (isPlaylistWatchlistPaneActiveForRefresh()) {
+                void loadPlaylistWatchlist();
+            } else {
+                playlistContainer.dataset.stale = 'true';
+            }
         }
 
-        if (isPlaylistWatchlistPaneActiveForRefresh()) {
-            void loadPlaylistWatchlist();
-            return;
+        const artistContainer = document.getElementById('watchlistContainer');
+        if (artistContainer) {
+            if (isArtistWatchlistPaneActiveForRefresh()) {
+                void loadWatchlist();
+            } else {
+                artistContainer.dataset.stale = 'true';
+            }
         }
-
-        container.dataset.stale = 'true';
     });
+}
+
+function setsHaveSameValues(left, right) {
+    if (!left || !right) {
+        return left === right;
+    }
+    if (left.size !== right.size) {
+        return false;
+    }
+    for (const value of left) {
+        if (!right.has(value)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 async function refreshPlaylistWatchlistRuntimeCards() {
@@ -2302,9 +2569,15 @@ async function refreshPlaylistWatchlistRuntimeCards() {
     }
 
     if (!findRuntimeCards()) {
-        // The initial load failed outright (e.g. the app was restarting and rendered
-        // only the empty state). Reload in full so the page recovers on its own once
-        // the app is reachable again, instead of waiting for a manual refresh.
+        if (container.dataset.loadState === 'ready') {
+            // A ready container without runtime cards is the empty watchlist. Reloading the
+            // whole page every poll would hammer the server without anything new to show.
+            return;
+        }
+
+        // The initial load failed outright (e.g. the app was restarting and rendered only the
+        // empty state). Reload in full so the page recovers on its own once the app is
+        // reachable again, instead of waiting for a manual refresh.
         if (!playlistWatchlistLoadPromise) {
             void loadPlaylistWatchlist();
         }
@@ -2320,8 +2593,16 @@ async function refreshPlaylistWatchlistRuntimeCards() {
         }
 
         if (Array.isArray(runtime.connectedTargets)) {
-            playlistWatchlistConnectedTargets = new Set(
+            const nextConnectedTargets = new Set(
                 runtime.connectedTargets.map(target => String(target || '').trim().toLowerCase()));
+            const connectedTargetsChanged = !setsHaveSameValues(nextConnectedTargets, playlistWatchlistConnectedTargets);
+            playlistWatchlistConnectedTargets = nextConnectedTargets;
+            if (connectedTargetsChanged) {
+                // The per-target chips are rendered into the cards, so a changed connected set
+                // needs a fresh card render rather than only new runtime numbers.
+                void loadPlaylistWatchlist();
+                return;
+            }
         }
 
         const grid = findRuntimeCards();
@@ -2368,14 +2649,28 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 }
 
 function refreshPlaylistWatchlistPriorityBadges(container) {
-    container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]').forEach((card, index) => {
+    let priorityNumber = 0;
+    container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]').forEach(card => {
         const badge = card.querySelector('.playlist-watchlist-priority-badge');
-        const priorityNumber = index + 1;
-        if (badge) {
-            badge.textContent = String(priorityNumber);
-            badge.title = `Sync priority ${priorityNumber}`;
+        if (!badge) {
+            // Disabled playlists render no badge; they must not consume a priority number.
+            return;
         }
+
+        priorityNumber++;
+        badge.textContent = String(priorityNumber);
+        badge.title = `Sync priority ${priorityNumber}`;
     });
+}
+
+function refreshPlaylistWatchlistAfterRemoval(container) {
+    refreshPlaylistWatchlistPriorityBadges(container);
+    const remainingItems = Array.from(container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]'))
+        .map(card => ({ source: card.dataset.watchlistSource || card.dataset.playlistSource || '' }))
+        .filter(item => item.source);
+    refreshPlaylistWatchlistSourceFilter(remainingItems);
+    applyPlaylistWatchlistFilters();
+    return remainingItems;
 }
 
 function collectPlaylistWatchlistPriorityOrder(container) {
@@ -2406,6 +2701,11 @@ function bindPlaylistWatchlistDragOrdering(container) {
 
     container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]').forEach(card => {
         card.addEventListener('dragstart', (event) => {
+            if (container.dataset.reorderDisabled === 'true' || card.draggable === false) {
+                // Dragging a filtered list would silently reorder cards the user cannot see.
+                event.preventDefault();
+                return;
+            }
             draggedCard = card;
             dragMoved = false;
             card.classList.add('is-dragging');
@@ -2430,13 +2730,13 @@ function bindPlaylistWatchlistDragOrdering(container) {
                 showToast('Playlist sync priority updated.');
             } catch (error) {
                 showToast(`Priority update failed: ${error.message}`, true);
-                await loadPlaylistWatchlist();
+                await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
             }
         });
     });
 
     container.ondragover = (event) => {
-        if (!draggedCard) {
+        if (!draggedCard || container.dataset.reorderDisabled === 'true') {
             return;
         }
 
@@ -2454,10 +2754,49 @@ function bindPlaylistWatchlistDragOrdering(container) {
     };
 }
 
+// Keyboard/touch path for reordering: the menu buttons work without a drag gesture. Hidden
+// cards are never skipped over, because the action is refused while filters are active.
+async function movePlaylistWatchlistCard(container, button, direction) {
+    if (direction !== 'up' && direction !== 'down') {
+        return false;
+    }
+    if (container.dataset.reorderDisabled === 'true') {
+        showToast('Clear the filters before reordering playlists.', true);
+        return false;
+    }
+
+    const card = button?.closest?.('.watchlist-playlist-card-v2');
+    const cards = Array.from(container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]'));
+    const index = cards.indexOf(card);
+    const swapIndex = direction === 'up' ? index - 1 : index + 1;
+    if (index < 0 || swapIndex < 0 || swapIndex >= cards.length) {
+        return false;
+    }
+
+    const swapWith = cards[swapIndex];
+    if (direction === 'up') {
+        container.insertBefore(card, swapWith);
+    } else {
+        container.insertBefore(swapWith, card);
+    }
+    refreshPlaylistWatchlistPriorityBadges(container);
+    try {
+        await savePlaylistWatchlistPriorityOrder(container);
+        showToast('Playlist sync priority updated.');
+    } catch (error) {
+        showToast(`Priority update failed: ${error.message}`, true);
+        await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+    }
+    return true;
+}
+
 let playlistWatchlistLoadPromise = null;
 let playlistWatchlistRefreshQueued = false;
 let playlistWatchlistAbortController = null;
 let playlistWatchlistConnectedTargets = null;
+// Keys ("source:sourceId") of playlists that still exist on the server. Local preference
+// entries outside this set are stale and must never be posted (the batch save is all-or-nothing).
+let monitoredPlaylistPreferenceKeys = null;
 
 if (typeof globalThis.addEventListener === 'function') {
     globalThis.addEventListener('pagehide', () => {
@@ -2540,9 +2879,13 @@ async function loadPlaylistWatchlistCore(signal) {
         }
         let items = Array.isArray(runtime?.playlists) ? runtime.playlists : null;
         if (items === null) {
-            const itemsRaw = await fetchJson('/api/library/playlists', { signal }).catch(() => []);
+            // No catch: a failed fallback is unknown, not an empty watchlist, and the
+            // outer handler renders it as an error instead of "No monitored playlists".
+            const itemsRaw = await fetchJson('/api/library/playlists', { signal });
             items = Array.isArray(itemsRaw) ? itemsRaw : [];
         }
+        // The monitored list is authoritative for which cached preferences may be sent back.
+        setMonitoredPlaylistPreferenceKeys(items);
         let manualUnavailableCount = Number(manualUnavailable?.count);
         if (!Number.isFinite(manualUnavailableCount)) {
             const fullManualUnavailable = await fetchJson('/api/library/playlists/manual-unavailable', { signal }).catch(() => null);
@@ -2554,6 +2897,11 @@ async function loadPlaylistWatchlistCore(signal) {
         if (items.length === 0 && !hasManualUnavailable) {
             container.innerHTML = '<div class="watchlist-empty-state">No monitored playlists yet.</div>';
             container.dataset.loadState = 'ready';
+            container.dataset.stale = 'false';
+            // The filter UI is a projection of the card list: an empty list must not leave
+            // pills or a count from the previous render behind.
+            refreshPlaylistWatchlistSourceFilter([]);
+            applyPlaylistWatchlistFilters();
             return;
         }
 
@@ -2590,11 +2938,15 @@ async function loadPlaylistWatchlistCore(signal) {
                     }
                     resetRuntimeButton.disabled = true;
                     try {
-                        const result = await fetchJson('/api/library/playlists/reset-runtime', { method: 'POST' });
-                        showToast(`Watchlist runtime reset (${result?.playlistsReset || 0} playlists).`);
-                        await loadPlaylistWatchlist();
-                    } catch (error) {
-                        showToast(`Runtime reset failed: ${error.message}`, true);
+                        try {
+                            const result = await fetchJson('/api/library/playlists/reset-runtime', { method: 'POST' });
+                            showToast(`Watchlist runtime reset (${result?.playlistsReset || 0} playlists).`);
+                        } catch (error) {
+                            showToast(`Runtime reset failed: ${error.message}`, true);
+                            return;
+                        }
+                        await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+                    } finally {
                         resetRuntimeButton.disabled = false;
                     }
                 } catch (error) {
@@ -2633,16 +2985,17 @@ async function loadPlaylistWatchlistCore(signal) {
                     <div class="playlist-watchlist-presentation-slot">${presentationBadges}</div>
                 </button>
                 <div class="watchlist-action-menu watchlist-action-menu--hover">
-                    <button class="watchlist-kebab-btn" type="button" title="Actions" data-playlist-menu-toggle="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" aria-expanded="false">
+                    <button class="watchlist-kebab-btn" type="button" title="Actions" aria-label="Actions for ${escapeHtml(item.name || 'playlist')}" aria-haspopup="menu" aria-controls="playlist-watchlist-menu-${index}" data-playlist-menu-toggle="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" aria-expanded="false">
                         <i class="fa-solid fa-ellipsis-vertical"></i>
                     </button>
-                    <div class="watchlist-action-dropdown watchlist-action-dropdown--hover" data-playlist-menu="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" hidden>
+                    <div class="watchlist-action-dropdown watchlist-action-dropdown--hover" id="playlist-watchlist-menu-${index}" role="menu" data-playlist-menu="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" hidden>
                         ${renderSharedPlaylistActions({
                             actionAttribute: 'data-playlist-action',
                             source: item.source,
                             sourceId: item.sourceId,
                             name: item.name
                         })}
+                        ${renderPlaylistReorderActions(item)}
                     </div>
                 </div>
                 <div class="watchlist-card-strip">
@@ -2666,6 +3019,13 @@ async function loadPlaylistWatchlistCore(signal) {
         applyPlaylistWatchlistFilters();
 
         bindPlaylistWatchlistDragOrdering(container);
+        container.querySelectorAll('[data-playlist-move]').forEach(button => {
+            button.addEventListener('click', () => {
+                void movePlaylistWatchlistCard(container, button, button.dataset.playlistMove || '');
+            });
+        });
+        container.querySelectorAll('[data-artist-menu] .dropdown-item, [data-playlist-menu] .dropdown-item')
+            .forEach(item => item.setAttribute('role', 'menuitem'));
 
         container.querySelectorAll('[data-playlist-open]').forEach(button => {
             button.addEventListener('click', () => {
@@ -2696,7 +3056,7 @@ async function loadPlaylistWatchlistCore(signal) {
                 const source = button.dataset.playlistMenuToggle;
                 const sourceId = button.dataset.playlistId;
                 const menu = source && sourceId
-                    ? container.querySelector(`[data-playlist-menu="${source}"][data-playlist-id="${sourceId}"]`)
+                    ? container.querySelector(`[data-playlist-menu="${escapeSelectorValue(source)}"][data-playlist-id="${escapeSelectorValue(sourceId)}"]`)
                     : null;
                 const shouldOpen = Boolean(menu?.hidden);
                 closePlaylistActionMenus();
@@ -2719,6 +3079,13 @@ async function loadPlaylistWatchlistCore(signal) {
                 const source = button.dataset.playlistSource;
                 const sourceId = button.dataset.playlistId;
                 if (!source || !sourceId) return;
+                const playlistName = button.dataset.playlistName || 'this playlist';
+                const confirmed = await confirmWithAppUi(
+                    `Stop monitoring ${playlistName}? Existing downloads are kept.`,
+                    { title: 'Unmonitor Playlist', okText: 'Unmonitor' });
+                if (!confirmed) {
+                    return;
+                }
                 const card = button.closest('.watchlist-playlist-card-v2');
                 const previousOpacity = card ? card.style.opacity : '';
                 button.disabled = true;
@@ -2727,17 +3094,21 @@ async function loadPlaylistWatchlistCore(signal) {
                 }
                 try {
                     await fetchJson(`/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}`, { method: 'DELETE' });
+                    if (monitoredPlaylistPreferenceKeys) {
+                        monitoredPlaylistPreferenceKeys.delete(`${source}:${sourceId}`);
+                        pruneStoredPlaylistPreferences(monitoredPlaylistPreferenceKeys);
+                    }
                     if (card) {
                         card.remove();
                     }
-                    const remainingCards = container.querySelectorAll('.watchlist-playlist-card-v2[data-playlist-source][data-playlist-id]').length;
-                    if (remainingCards === 0) {
+                    const remainingItems = refreshPlaylistWatchlistAfterRemoval(container);
+                    if (remainingItems.length === 0) {
                         container.innerHTML = '<div class="watchlist-empty-state">No monitored playlists yet.</div>';
                     }
                     if (mergeButton) {
-                        mergeButton.disabled = remainingCards < 2;
+                        mergeButton.disabled = remainingItems.length < 2;
                     }
-                    await loadPlaylistBlockedRules();
+                    await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
                 } catch (error) {
                     button.disabled = false;
                     if (card) {
@@ -2749,7 +3120,7 @@ async function loadPlaylistWatchlistCore(signal) {
         });
 
         container.querySelectorAll('[data-playlist-action="sync"]').forEach(button => {
-            button.addEventListener('click', async () => {
+            button.addEventListener('click', () => runButtonAction(button, async () => {
                 const source = button.dataset.playlistSource;
                 const sourceId = button.dataset.playlistId;
                 if (!source || !sourceId) return;
@@ -2759,7 +3130,7 @@ async function loadPlaylistWatchlistCore(signal) {
                 } catch (error) {
                     showToast(`Playlist sync failed: ${error.message}`, true);
                 }
-            });
+            }));
         });
 
         const bindPlaylistRuntimeAction = ({
@@ -2790,11 +3161,13 @@ async function loadPlaylistWatchlistCore(signal) {
                         try {
                             const result = await fetchJson(`/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}/${endpointSuffix}`, { method: 'POST' });
                             showToast(resolveSuccessMessage ? resolveSuccessMessage(result) : successMessage);
-                            await loadPlaylistWatchlist();
                         } catch (error) {
                             showToast(`${failurePrefix}: ${error.message}`, true);
                             button.disabled = false;
+                            return;
                         }
+                        await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+                        button.disabled = false;
                     } catch (error) {
                         showToast(`Failed to open confirmation dialog: ${error?.message || 'Unknown error'}`, true);
                     }
@@ -2828,19 +3201,22 @@ async function loadPlaylistWatchlistCore(signal) {
         });
 
         container.querySelectorAll('[data-playlist-action="refresh-artwork"]').forEach(button => {
-            button.addEventListener('click', async () => {
+            button.addEventListener('click', () => runButtonAction(button, async () => {
                 const source = button.dataset.playlistSource;
                 const sourceId = button.dataset.playlistId;
                 if (!source || !sourceId) return;
                 try {
                     await fetchJson(`/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}/refresh-artwork`, { method: 'POST' });
-                    await loadPlaylistWatchlist();
-                    await loadPlaylistBlockedRules();
-                    showToast('Playlist artwork refreshed.');
                 } catch (error) {
                     showToast(`Artwork refresh failed: ${error.message}`, true);
+                    return;
                 }
-            });
+                // The artwork is already refreshed on the server; a failed reload is a
+                // separate problem and must not be reported as a failed refresh.
+                showToast('Playlist artwork refreshed.');
+                await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+                await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
+            }));
         });
 
         container.querySelectorAll('[data-playlist-action="choose-artwork"]').forEach(button => {
@@ -2851,8 +3227,8 @@ async function loadPlaylistWatchlistCore(signal) {
                 if (!source || !sourceId) return;
                 const opened = await openSharedPlaylistArtworkPickerViaShared(source, sourceId, playlistName);
                 if (opened) {
-                    await loadPlaylistWatchlist();
-                    await loadPlaylistBlockedRules();
+                    await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+                    await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
                 }
             });
         });
@@ -2917,6 +3293,8 @@ function bindPlaylistWatchlistTabHydration() {
     const watchlistTab = document.getElementById('watchlist-tab');
     const playlistSubTab = document.getElementById('watchlist-playlists-tab');
     const playlistPane = document.getElementById('watchlist-playlists-content');
+    const artistSubTab = document.getElementById('watchlist-artists-tab');
+    const artistPane = document.getElementById('watchlist-artists-content');
     const blockedSubTab = document.getElementById('watchlist-blocked-tab');
     const blockedPane = document.getElementById('watchlist-blocked-content');
     if (!playlistPane || playlistPane.dataset.playlistHydrationBound === 'true') {
@@ -2967,15 +3345,37 @@ function bindPlaylistWatchlistTabHydration() {
         container.dataset.stale = 'false';
         void loadPlaylistBlockedRules();
     };
+    const ensureArtistWatchlistLoaded = () => {
+        if (!isWatchlistParentActive() || !isPaneActive(artistPane)) {
+            return;
+        }
+
+        const container = document.getElementById('watchlistContainer');
+        if (!shouldLoadContainer(container)) {
+            return;
+        }
+
+        container.dataset.stale = 'false';
+        void loadWatchlist();
+    };
 
     const ensureActiveWatchlistSubTabLoaded = () => {
         ensurePlaylistWatchlistLoaded();
         ensureBlockedWatchlistLoaded();
+        ensureArtistWatchlistLoaded();
     };
 
     watchlistTab?.addEventListener('shown.bs.tab', ensureActiveWatchlistSubTabLoaded);
     playlistSubTab?.addEventListener('shown.bs.tab', ensurePlaylistWatchlistLoaded);
+    artistSubTab?.addEventListener('shown.bs.tab', ensureArtistWatchlistLoaded);
     blockedSubTab?.addEventListener('shown.bs.tab', ensureBlockedWatchlistLoaded);
+
+    // The runtime poll belongs to the Watchlist tab. Leaving the parent tab or the playlist
+    // sub-tab must stop the 10s interval instead of polling a pane nobody can see.
+    [watchlistTab, playlistSubTab, artistSubTab, blockedSubTab].forEach(tab => {
+        tab?.addEventListener('hidden.bs.tab', () => syncPlaylistWatchlistRuntimeRefreshState());
+        tab?.addEventListener('shown.bs.tab', () => syncPlaylistWatchlistRuntimeRefreshState());
+    });
 
     bindPlaylistWatchlistFilters();
     ensureActiveWatchlistSubTabLoaded();
@@ -3375,18 +3775,46 @@ async function refreshExistingTargetPlaylistControls(controls, loadTargetPlaylis
     controls.jellyfinExistingSelect.disabled = !allowJellyfin;
     controls.navidromeExistingSelect.disabled = !allowNavidrome;
 
-    await refreshMergeTargetSelect('plex', allowPlex, controls.plexExistingSelect, loadTargetPlaylistOptions);
-    await refreshMergeTargetSelect('jellyfin', allowJellyfin, controls.jellyfinExistingSelect, loadTargetPlaylistOptions);
-    await refreshMergeTargetSelect('navidrome', allowNavidrome, controls.navidromeExistingSelect, loadTargetPlaylistOptions);
+    // One target failing must not leave the other two selects unrefreshed.
+    const results = await Promise.allSettled([
+        refreshMergeTargetSelect('plex', allowPlex, controls.plexExistingSelect, loadTargetPlaylistOptions),
+        refreshMergeTargetSelect('jellyfin', allowJellyfin, controls.jellyfinExistingSelect, loadTargetPlaylistOptions),
+        refreshMergeTargetSelect('navidrome', allowNavidrome, controls.navidromeExistingSelect, loadTargetPlaylistOptions)
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) {
+        throw failure.reason;
+    }
 }
 
 async function refreshMergeTargetSelect(target, enabled, selectElement, loadTargetPlaylistOptions) {
-    if (enabled) {
-        await loadTargetPlaylistOptions(target, selectElement);
+    if (!enabled) {
+        selectElement.value = '';
         return;
     }
 
-    selectElement.value = '';
+    // Reloading the option list must not discard the playlist already chosen here; a toggle
+    // on a different target used to clear this one back to the default option.
+    const previousValue = String(selectElement.value || '');
+    await loadTargetPlaylistOptions(target, selectElement);
+    if (!previousValue) {
+        return;
+    }
+
+    const options = Array.from(selectElement.options || []);
+    if (options.some(option => String(option.value) === previousValue)) {
+        selectElement.value = previousValue;
+    }
+}
+
+function bindMergeTargetToggle(checkbox, refresh) {
+    checkbox.addEventListener('change', () => {
+        Promise.resolve()
+            .then(refresh)
+            .catch(error => {
+                showToast(`Failed to load target playlists: ${error?.message || 'Unknown error'}`, true);
+            });
+    });
 }
 
 function collectSelectedMergePlaylists(sourceList) {
@@ -3416,6 +3844,11 @@ function validateMergeSelection(selectedPlaylists, controls, artworkState) {
         return false;
     }
 
+    if (artworkState?.selectedMode === 'upload' && !artworkState.uploadDataUrl) {
+        showToast('Select a custom artwork image or choose one of the playlist covers.', true);
+        return false;
+    }
+
     if (!controls.useExistingCheck.checked) {
         return true;
     }
@@ -3432,11 +3865,6 @@ function validateMergeSelection(selectedPlaylists, controls, artworkState) {
 
     if (controls.navidromeCheck.checked && !controls.navidromeExistingSelect.value) {
         showToast('Select an existing Navidrome playlist.', true);
-        return false;
-    }
-
-    if (artworkState?.selectedMode === 'upload' && !artworkState.uploadDataUrl) {
-        showToast('Select a custom artwork image or choose one of the playlist covers.', true);
         return false;
     }
 
@@ -3615,18 +4043,17 @@ async function openPlaylistMergePanel(items) {
         } catch (error) {
             showToast(`Failed to load target playlists: ${error?.message || 'Unknown error'}`, true);
             useExistingCheck.checked = false;
-            await refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions);
+            try {
+                await refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions);
+            } catch (retryError) {
+                showToast(`Failed to load target playlists: ${retryError?.message || 'Unknown error'}`, true);
+            }
         }
     });
-    plexCheck.addEventListener('change', () => {
-        void refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions);
-    });
-    jellyfinCheck.addEventListener('change', () => {
-        void refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions);
-    });
-    navidromeCheck.addEventListener('change', () => {
-        void refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions);
-    });
+
+    bindMergeTargetToggle(plexCheck, () => refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions));
+    bindMergeTargetToggle(jellyfinCheck, () => refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions));
+    bindMergeTargetToggle(navidromeCheck, () => refreshExistingTargetPlaylistControls(mergeControls, loadTargetPlaylistOptions));
 
     const confirmed = await globalThis.DeezSpoTag.ui.showModal({
         title: 'Merge Monitored Playlists',
@@ -3635,7 +4062,17 @@ async function openPlaylistMergePanel(items) {
         dialogClass: 'is-resizable playlist-settings-modal',
         contentElement: panel,
         buttons: [
-            { label: 'Merge & Sync', value: 'merge', primary: true },
+            {
+                label: 'Merge & Sync',
+                value: 'merge',
+                primary: true,
+                // Validate while the modal is open: returning false keeps the panel (and the
+                // target/artwork choices the user just made) on screen.
+                onClick: () => validateMergeSelection(
+                    collectSelectedMergePlaylists(sourceList),
+                    mergeControls,
+                    artworkState)
+            },
             { label: 'Cancel', value: 'cancel' }
         ]
     });
@@ -3647,9 +4084,6 @@ async function openPlaylistMergePanel(items) {
     }
 
     const selectedPlaylists = collectSelectedMergePlaylists(sourceList);
-    if (!validateMergeSelection(selectedPlaylists, mergeControls, artworkState)) {
-        return;
-    }
 
     const payload = buildMergePayload(
         selectedPlaylists,
@@ -3788,18 +4222,9 @@ async function openPlaylistSettingsPanel(source, sourceId, playlistName, playlis
     const enabledFolders = (libraryState.folders || []).filter(isMusicRecommendationEligibleFolder);
 
     const prefKey = `${source}:${sourceId}`;
-    const resolvedPlaylistPrefs = playlistPrefs && typeof playlistPrefs.then === 'function'
-        ? await playlistPrefs
-        : playlistPrefs;
-    const serverPrefs = normalizePlaylistPreferenceMap(
-        resolvedPlaylistPrefs && typeof resolvedPlaylistPrefs === 'object'
-            ? resolvedPlaylistPrefs
-            : await hydrateSinglePlaylistPreference(source, sourceId));
+    const serverPrefs = await resolvePlaylistPreferencesForSettings(playlistPrefs, source, sourceId);
     const localPlaylistPrefs = getStoredPreferences('playlistWatchlist');
-    const stored = {
-        ...serverPrefs[prefKey],
-        ...localPlaylistPrefs[prefKey]
-    };
+    const stored = mergePlaylistPreferenceSources(serverPrefs[prefKey], localPlaylistPrefs[prefKey]);
 
     const trackCandidatesPromise = fetchJson(
         `/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}/tracks`)
@@ -4450,9 +4875,21 @@ async function openPlaylistSettingsPanel(source, sourceId, playlistName, playlis
                 artworkToggle.checked = true;
             }
         };
-        if (folderSel && stored.folderId) folderSel.value = String(stored.folderId);
-        if (atmosFolderSel) atmosFolderSel.value = stored.atmosFolderId ? String(stored.atmosFolderId) : '';
-        if (engineSel) engineSel.value = stored.preferredEngine || '';
+        const storedFolderValue = stored.folderId ? String(stored.folderId) : '';
+        if (folderSel) {
+            folderSel.value = storedFolderValue;
+            ensureSelectValueRepresented(folderSel, storedFolderValue, 'Folder');
+        }
+        const storedAtmosFolderValue = stored.atmosFolderId ? String(stored.atmosFolderId) : '';
+        if (atmosFolderSel) {
+            atmosFolderSel.value = storedAtmosFolderValue;
+            ensureSelectValueRepresented(atmosFolderSel, storedAtmosFolderValue, 'Atmos folder');
+        }
+        const storedEngineValue = stored.preferredEngine || '';
+        if (engineSel) {
+            engineSel.value = storedEngineValue;
+            ensureSelectValueRepresented(engineSel, storedEngineValue, 'Download engine');
+        }
         syncCustomEngineOrderVisibility();
         if (downloadModeSel) downloadModeSel.value = stored.downloadVariantMode || 'standard';
         syncAtmosFolderVisibility();
@@ -4501,7 +4938,7 @@ async function openPlaylistSettingsPanel(source, sourceId, playlistName, playlis
                     panel,
                     source,
                     sourceId,
-                    playlistPrefs: resolvedPlaylistPrefs,
+                    playlistPrefs: serverPrefs,
                     prefKey,
                     rulesList,
                     blockRulesList
@@ -4517,6 +4954,10 @@ async function openPlaylistSettingsPanel(source, sourceId, playlistName, playlis
 }
 
 async function refreshPlaylistSettingsViewsAfterSave() {
+    // Saved settings change folder/target/engine values that drive the cards, the source
+    // filter and the badges, so the playlist view is rebuilt before anything else.
+    await refreshAfterSuccessfulAction(() => loadPlaylistWatchlist(), 'playlist watchlist');
+
     const blockedPane = document.getElementById('watchlist-blocked-content');
     const blockedPaneVisible = blockedPane
         && (blockedPane.classList.contains('active') || blockedPane.classList.contains('show'));
@@ -4524,11 +4965,7 @@ async function refreshPlaylistSettingsViewsAfterSave() {
         return;
     }
 
-    try {
-        await loadPlaylistBlockedRules();
-    } catch (error) {
-        console.warn('Failed to refresh monitored playlist blocked rules after settings save.', error);
-    }
+    await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
 }
 
 async function savePlaylistSettingsFromPanel({
@@ -4540,6 +4977,12 @@ async function savePlaylistSettingsFromPanel({
     rulesList,
     blockRulesList
 }) {
+    const validationError = validatePlaylistSettingsPanel(rulesList, blockRulesList);
+    if (validationError) {
+        showToast(validationError, true);
+        return false;
+    }
+
     const values = collectPlaylistSettingsValues(panel);
     const rules = collectPlaylistRoutingRules(rulesList);
     const blockRules = collectPlaylistBlockRules(blockRulesList);
@@ -4689,6 +5132,36 @@ function collectPlaylistRuleRows(container, options) {
     return rules;
 }
 
+// Incomplete rows used to be dropped silently by collectPlaylistRuleRows, so the user's
+// half-entered rule vanished without a message. Validate while the modal is still open.
+function validatePlaylistRuleRows(container, options) {
+    const rows = Array.from(container?.querySelectorAll?.(options.rowSelector) || []);
+    for (const row of rows) {
+        const field = row.querySelector(options.fieldSelector)?.value || 'artist';
+        const value = String(row.querySelector(options.valueSelector)?.value || '').trim();
+        if (field !== 'explicit' && !value) {
+            return 'Every rule needs a value before saving.';
+        }
+        if (options.folderSelector && !row.querySelector(options.folderSelector)?.value) {
+            return 'Every routing rule needs a destination folder before saving.';
+        }
+    }
+    return null;
+}
+
+function validatePlaylistSettingsPanel(rulesList, blockRulesList) {
+    return validatePlaylistRuleRows(rulesList, {
+        rowSelector: '.routing-rule-row',
+        fieldSelector: '.rr-field',
+        valueSelector: '.rr-value-choice',
+        folderSelector: '.rr-folder'
+    }) || validatePlaylistRuleRows(blockRulesList, {
+        rowSelector: '.block-rule-row',
+        fieldSelector: '.br-field',
+        valueSelector: '.br-value-choice'
+    });
+}
+
 function getStoredPreferences(key) {
     try {
         const raw = localStorage.getItem(key);
@@ -4720,13 +5193,56 @@ function storePreferences(key, payload) {
     }
 }
 
-async function fetchPlaylistPreferences() {
-    try {
-        const items = await fetchJson('/api/library/playlists/preferences');
-        return Array.isArray(items) ? items : [];
-    } catch {
-        return [];
+function toPlaylistPreferenceKey(item) {
+    const source = String(item?.source || '').trim();
+    const sourceId = String(item?.sourceId || '').trim();
+    return source && sourceId ? `${source}:${sourceId}` : '';
+}
+
+// Drops cached preferences for playlists that no longer exist. Entries for monitored
+// playlists - including explicitly edited ones - are kept untouched.
+function pruneStoredPlaylistPreferences(monitoredKeys) {
+    if (!(monitoredKeys instanceof Set)) {
+        return getStoredPreferences('playlistWatchlist');
     }
+
+    const prefs = getStoredPreferences('playlistWatchlist');
+    let changed = false;
+    Object.keys(prefs).forEach(key => {
+        if (!monitoredKeys.has(key)) {
+            delete prefs[key];
+            changed = true;
+        }
+    });
+    if (changed) {
+        storePreferences('playlistWatchlist', prefs);
+    }
+    return prefs;
+}
+
+function setMonitoredPlaylistPreferenceKeys(items) {
+    monitoredPlaylistPreferenceKeys = new Set(
+        (Array.isArray(items) ? items : [])
+            .map(toPlaylistPreferenceKey)
+            .filter(Boolean));
+    pruneStoredPlaylistPreferences(monitoredPlaylistPreferenceKeys);
+    return monitoredPlaylistPreferenceKeys;
+}
+
+async function resolveMonitoredPlaylistPreferenceKeys() {
+    if (monitoredPlaylistPreferenceKeys) {
+        return monitoredPlaylistPreferenceKeys;
+    }
+
+    const items = await fetchJson('/api/library/playlists');
+    return setMonitoredPlaylistPreferenceKeys(Array.isArray(items) ? items : []);
+}
+
+async function fetchPlaylistPreferences() {
+    // Failure is propagated: callers that can display defaults must decide explicitly, not
+    // receive an empty list that looks like "nothing is saved".
+    const items = await fetchJson('/api/library/playlists/preferences');
+    return Array.isArray(items) ? items : [];
 }
 
 async function fetchSinglePlaylistPreference(source, sourceId) {
@@ -4736,7 +5252,7 @@ async function fetchSinglePlaylistPreference(source, sourceId) {
         return null;
     }
 
-    return fetchJson(`/api/library/playlists/preferences/${encodeURIComponent(normalizedSource)}/${encodeURIComponent(normalizedSourceId)}`);
+    return fetchJsonOptional(`/api/library/playlists/preferences/${encodeURIComponent(normalizedSource)}/${encodeURIComponent(normalizedSourceId)}`);
 }
 
 function normalizePlaylistPreferenceMap(rawPrefs) {
@@ -4783,6 +5299,45 @@ async function hydrateSinglePlaylistPreference(source, sourceId) {
     return normalizePlaylistPreferenceMap([item]);
 }
 
+// localStorage is only a cache. When the server has a value it wins; local values fill fields
+// the server has no row for at all.
+function mergePlaylistPreferenceSources(serverPreference, localPreference) {
+    return {
+        ...(localPreference && typeof localPreference === 'object' ? localPreference : {}),
+        ...(serverPreference && typeof serverPreference === 'object' ? serverPreference : {})
+    };
+}
+
+// Resolves the preferences a settings panel may display. A failed list request falls back to
+// the single-preference endpoint; when both fail the panel must not open with defaults that a
+// Save would write over the persisted settings.
+async function resolvePlaylistPreferencesForSettings(playlistPrefs, source, sourceId) {
+    if (!playlistPrefs) {
+        return hydrateSinglePlaylistPreference(source, sourceId);
+    }
+
+    try {
+        const resolved = playlistPrefs && typeof playlistPrefs.then === 'function'
+            ? await playlistPrefs
+            : playlistPrefs;
+        if (resolved && typeof resolved === 'object' && resolved.__loadError) {
+            throw new Error(String(resolved.__loadError));
+        }
+        const normalized = normalizePlaylistPreferenceMap(resolved);
+        // The list request succeeded, so a missing row is authoritative: nothing is saved.
+        return normalized;
+    } catch (listError) {
+        try {
+            return { ...(await hydrateSinglePlaylistPreference(source, sourceId)) };
+        } catch (singleError) {
+            throw new Error(
+                'Could not load saved playlist settings ('
+                + `list request failed: ${listError?.message || listError}; `
+                + `single preference request failed: ${singleError?.message || singleError}).`);
+        }
+    }
+}
+
 async function hydratePlaylistPreferences() {
     const serverPrefs = await fetchPlaylistPreferences();
     return normalizePlaylistPreferenceMap(serverPrefs);
@@ -4793,54 +5348,6 @@ function storePlaylistPreference(source, sourceId, updates) {
     const prefs = getStoredPreferences('playlistWatchlist');
     prefs[key] = { ...prefs[key], ...updates };
     storePreferences('playlistWatchlist', prefs);
-}
-
-async function persistPlaylistPreference(container, source, sourceId) {
-    const folderSelect = container.querySelector(`[data-playlist-folder="${source}"][data-playlist-id="${sourceId}"]`);
-    const atmosFolderSelect = container.querySelector(`[data-playlist-atmos-folder="${source}"][data-playlist-id="${sourceId}"]`);
-    const syncTargets = collectPlaylistSyncTargets(container, source, sourceId);
-    const engineSelect = container.querySelector(`[data-playlist-engine="${source}"][data-playlist-id="${sourceId}"]`);
-    const downloadModeSelect = container.querySelector(`[data-playlist-download-mode="${source}"][data-playlist-id="${sourceId}"]`);
-    const folderId = folderSelect?.value || null;
-    const atmosFolderId = atmosFolderSelect?.value || '';
-    const service = getPrimaryPlaylistSyncTarget(syncTargets);
-    const preferredEngine = engineSelect?.value || '';
-    const downloadVariantMode = downloadModeSelect?.value || 'standard';
-    const syncMode = container.querySelector(`[data-playlist-sync-mode="${source}"][data-playlist-id="${sourceId}"]`)?.value || 'mirror';
-    const normalizedArtwork = normalizePlaylistArtworkPreference(
-        container.querySelector(`[data-playlist-update-artwork="${source}"][data-playlist-id="${sourceId}"]`)?.checked !== false,
-        container.querySelector(`[data-playlist-reuse-artwork="${source}"][data-playlist-id="${sourceId}"]`)?.checked === true);
-    const updateArtwork = normalizedArtwork.updateArtwork;
-    const reuseSavedArtwork = normalizedArtwork.reuseSavedArtwork;
-    storePlaylistPreference(source, sourceId, {
-        folderId: folderId || '',
-        atmosFolderId: atmosFolderId || '',
-        service,
-        syncTargets,
-        preferredEngine,
-        downloadVariantMode,
-        syncMode,
-        updateArtwork,
-        reuseSavedArtwork
-    });
-    const payload = [{
-        source,
-        sourceId,
-        folderId: folderId ? Number(folderId) : null,
-        atmosFolderId: atmosFolderId ? Number(atmosFolderId) : null,
-        service,
-        syncTargets,
-        preferredEngine,
-        downloadVariantMode,
-        syncMode,
-        updateArtwork,
-        reuseSavedArtwork
-    }];
-    await fetchJson('/api/library/playlists/preferences', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-        headers: { 'Content-Type': 'application/json' }
-    });
 }
 
 function savePlaylistWatchlistPreferences() {
@@ -4913,7 +5420,25 @@ function savePlaylistWatchlistPreferences() {
 }
 
 async function savePlaylistPreferencesToServer(prefs) {
+    let monitoredKeys;
+    try {
+        monitoredKeys = await resolveMonitoredPlaylistPreferenceKeys();
+    } catch (error) {
+        // Without the monitored list we cannot tell a stale id from a real one, and the
+        // all-or-nothing batch would fail as a whole. Refuse instead of guessing.
+        showToast(`Playlist preferences save failed: could not verify monitored playlists (${error.message})`, true);
+        return;
+    }
+
+    const skippedKeys = [];
     const payload = Object.entries(prefs || {})
+        .filter(([key]) => {
+            if (monitoredKeys.has(key)) {
+                return true;
+            }
+            skippedKeys.push(key);
+            return false;
+        })
         .map(([key, value]) => {
             const parts = key.split(':');
             if (parts.length < 2) {
@@ -4936,8 +5461,15 @@ async function savePlaylistPreferencesToServer(prefs) {
         })
         .filter(Boolean);
 
+    if (skippedKeys.length > 0) {
+        // The server list proves these entries are stale; drop them from the local cache too.
+        pruneStoredPlaylistPreferences(monitoredKeys);
+    }
+
     if (!payload.length) {
-        showToast('Playlist preferences saved.');
+        showToast(skippedKeys.length > 0
+            ? 'Playlist preferences saved; stale entries were removed.'
+            : 'Playlist preferences saved.');
         return;
     }
 

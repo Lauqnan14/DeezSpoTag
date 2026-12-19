@@ -11557,6 +11557,13 @@ function isMediaManagementBlockedWatchlistActive() {
         && (pane.classList.contains('active') || pane.classList.contains('show'));
 }
 
+function isMediaManagementArtistWatchlistActive() {
+    const pane = document.getElementById('watchlist-artists-content');
+    return isMediaManagementWatchlistPaneActive()
+        && !!pane
+        && (pane.classList.contains('active') || pane.classList.contains('show'));
+}
+
 function queueStandardInitialLoadTasks(targets, tasks, options = {}) {
     const skipArtists = options.skipArtists === true;
     const skipScanStatus = options.skipScanStatus === true;
@@ -11569,7 +11576,7 @@ function queueStandardInitialLoadTasks(targets, tasks, options = {}) {
     if (targets.shouldLoadArtistAlbums) {
         tasks.push(loadAlbums());
     }
-    if (targets.shouldLoadWatchlist) {
+    if (targets.shouldLoadWatchlist && isMediaManagementArtistWatchlistActive()) {
         tasks.push(loadWatchlist());
     }
     if (targets.shouldLoadPlaylistWatchlist && isMediaManagementPlaylistWatchlistActive()) {

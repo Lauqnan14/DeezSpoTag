@@ -995,6 +995,166 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RunOnce_LeaseRenewalFault_StillEndsTheAdmissionRun()
+    {
+        var admission = _provider.GetRequiredService<WatchlistQueueAdmissionService>();
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance)
+        {
+            // The renewal loop faults once it runs; the run's cleanup must still reach EndRun.
+            LifecycleFaultInjectionForTesting = stage =>
+                stage == "lease-renewal" ? new InvalidOperationException("lease renewal failed") : null
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeRunOnceAsync(coordinator));
+
+        var activeGeneration = typeof(WatchlistQueueAdmissionService)
+            .GetField("_activeGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(admission);
+        Assert.Equal(0L, activeGeneration);
+    }
+
+    [Fact]
+    public async Task RunOnce_SetupFaultAfterGateWait_ReleasesTheCycleGate()
+    {
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance)
+        {
+            LifecycleFaultInjectionForTesting = stage =>
+                stage == "cycle-setup" ? new InvalidOperationException("cycle setup failed") : null
+        };
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeRunOnceAsync(coordinator));
+        Assert.Equal("cycle setup failed", failure.Message);
+
+        // The setup fault also escaped before the cycle body's finally: a runtime reset
+        // must not find a stale, already-disposed active-cycle CTS.
+        await coordinator.ResetRuntimeAsync(CancellationToken.None);
+
+        // The gate was acquired before the fault: a second run must not wait forever.
+        coordinator.LifecycleFaultInjectionForTesting = null;
+        await InvokeRunOnceAsync(coordinator).WaitAsync(TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
+    public async Task RuntimeReset_AfterCycleTokenSourceWasDisposed_DoesNotThrow()
+    {
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        var field = typeof(WatchlistRunCoordinator)
+            .GetField("_activeCycleCancellation", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var disposed = new CancellationTokenSource();
+        disposed.Dispose();
+        field.SetValue(hosted, disposed);
+
+        // The run's using-disposal can win the race against the outer finally that clears
+        // the field; cancelling the stale source is then a no-op, not a reset failure.
+        await hosted.ResetRuntimeAsync(CancellationToken.None);
+
+        Assert.Null(field.GetValue(hosted));
+    }
+
+    [Fact]
+    public async Task RunOnce_FaultDuringAdmissionSetup_CancelsAndAwaitsTheLeaseRenewalLoop()
+    {
+        var renewalEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renewalRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renewalExited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance)
+        {
+            LifecycleFaultInjectionForTesting = stage =>
+                stage == "cycle-admission" ? new InvalidOperationException("admission setup failed") : null,
+            LeaseRenewalDelayForTesting = async (_, token) =>
+            {
+                renewalEntered.TrySetResult();
+                await renewalRelease.Task;
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+                finally
+                {
+                    renewalExited.TrySetResult(token.IsCancellationRequested);
+                }
+            }
+        };
+
+        var run = InvokeRunOnceAsync(coordinator);
+        await renewalEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        // Strict: while the renewal seam is blocked the run cannot be complete, so the
+        // run's finally must actually be awaiting the renewal loop.
+        Assert.False(run.IsCompleted);
+        renewalRelease.TrySetResult();
+
+        // The fault happens after the renewal loop started but before the run's own
+        // try/finally. The exception must be the injected one (never an
+        // ObjectDisposedException from the renewal's linked CTS)...
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => run);
+        Assert.Equal("admission setup failed", failure.Message);
+        // ...and the renewal loop must have been cancelled and awaited to completion.
+        Assert.True(await renewalExited.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task RunOnce_LeaseRenewalFault_DoesNotReplaceTheCycleFailure()
+    {
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance)
+        {
+            LifecycleFaultInjectionForTesting = stage => stage switch
+            {
+                "cycle-core" => new InvalidOperationException("cycle core failed"),
+                "lease-renewal" => new InvalidOperationException("lease renewal failed"),
+                _ => null
+            }
+        };
+
+        // A renewal fault is raised from the run's finally; it must not replace the cycle's
+        // own exception.
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => InvokeRunOnceAsync(coordinator));
+        Assert.Equal("cycle core failed", failure.Message);
+    }
+
+    [Fact]
+    public async Task RunOnce_SummaryPublishFailure_DoesNotWedgeTheCycleGate()
+    {
+        var coordinator = new WatchlistRunCoordinator(
+            new ThrowingSummaryServiceProvider(_provider),
+            NullLogger<WatchlistRunCoordinator>.Instance);
+
+        // The publish failure is observability-only: it must neither escape the run nor
+        // skip the cycle-gate release in the finally.
+        await InvokeRunOnceAsync(coordinator).WaitAsync(TimeSpan.FromSeconds(20));
+        // A second run proves the gate was released; a wedged gate would wait forever.
+        await InvokeRunOnceAsync(coordinator).WaitAsync(TimeSpan.FromSeconds(20));
+    }
+
+    [Fact]
+    public void PreparationProgress_NeverReportsMoreCheckedPlaylistsThanExist()
+    {
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        var publish = typeof(WatchlistRunCoordinator)
+            .GetMethod("PublishPlatformProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var recordPreparation = typeof(WatchlistRunCoordinator)
+            .GetMethod("RecordPreparationProgress", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        publish.Invoke(coordinator, new object[]
+        {
+            new List<WatchlistPlatformProgress>
+            {
+                new("spotify", "Spotify", TotalPlaylists: 2, HeadsChecked: 2, Unchanged: 2,
+                    Changed: 0, New: 0, RequiresExpansion: 0, Failed: 0)
+            }
+        });
+        // Both heads were already counted; repeated preparation (a retried playlist)
+        // must not push the checked count past the total.
+        recordPreparation.Invoke(coordinator, new object[] { "spotify" });
+        recordPreparation.Invoke(coordinator, new object[] { "spotify" });
+        recordPreparation.Invoke(coordinator, new object[] { "spotify" });
+
+        var progress = Assert.Single(coordinator.GetRuntimeHealth().PlatformProgress);
+        Assert.Equal(2, progress.TotalPlaylists);
+        Assert.Equal(2, progress.HeadsChecked);
+    }
+
+    [Fact]
     public async Task CancelledRun_ReportsCancellationWhileWaitingForCycleGate()
     {
         var logger = new ListLogger<WatchlistRunCoordinator>();
@@ -2489,6 +2649,186 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task PlaylistRuntimeReset_WaitsForThePerPlaylistStateGate()
+    {
+        const string id = "pl-reset-gate";
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", id, new PlaylistWatchlistMetadataInput("Reset Gate", null, null, 2));
+        await _repository.UpsertPlaylistWatchStateAsync(new LibraryRepository.PlaylistWatchStateUpsertInput(
+            Source: "spotify",
+            SourceId: id,
+            SnapshotId: "snapshot-before-reset",
+            TrackCount: 2,
+            BatchNextOffset: null,
+            BatchProcessingSnapshotId: null,
+            LastCheckedUtc: DateTimeOffset.UtcNow));
+        var controller = CreatePlaylistWatchlistController(_provider.GetRequiredService<WatchlistEngine>());
+
+        var gate = await PlaylistWatchStateGate.AcquireAsync("spotify", id, CancellationToken.None);
+        Task<Microsoft.AspNetCore.Mvc.IActionResult>? reset = null;
+        try
+        {
+            reset = controller.ResetPlaylistRuntime("spotify", id, CancellationToken.None);
+            // Bounded observation window: the gate exposes no ordering signal to await, so
+            // the not-completed assertion cannot be made exact without a global test hook
+            // that would race parallel tests. The persisted state assertion below is the
+            // deterministic proof that the reset shared the writer gate.
+            await Task.Delay(500);
+            // The reset writes through the same per-playlist gate as run transitions instead
+            // of racing them on the same row.
+            Assert.False(reset.IsCompleted);
+        }
+        finally
+        {
+            gate.Dispose();
+        }
+
+        Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            await reset!.WaitAsync(TimeSpan.FromSeconds(20)));
+
+        var state = await _repository.GetPlaylistWatchStateAsync("spotify", id);
+        Assert.Equal("pending", state?.LastRunStatus);
+        Assert.Equal("Manual runtime reset.", state?.LastRunMessage);
+    }
+
+    [Fact]
+    public async Task RunOnce_WritesAndClearsActivePlaylistMarker()
+    {
+        await _repository.AddPlaylistWatchlistAsync("unsupported", "pl-active-marker", new PlaylistWatchlistMetadataInput("Active Marker", null, null, null));
+        await ConfigurePlaylistDestinationAsync("unsupported", "pl-active-marker");
+        // Audit every scheduler write so the marker's presence can be observed without
+        // racing the run: the rows are produced by the real run path, not seeded by hand.
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TABLE scheduler_audit (active_source TEXT, active_source_id TEXT);
+            CREATE TRIGGER audit_scheduler_insert AFTER INSERT ON watchlist_scheduler_state
+            BEGIN
+                INSERT INTO scheduler_audit VALUES (NEW.active_source, NEW.active_source_id);
+            END;
+            CREATE TRIGGER audit_scheduler_update AFTER UPDATE ON watchlist_scheduler_state
+            BEGIN
+                INSERT INTO scheduler_audit VALUES (NEW.active_source, NEW.active_source_id);
+            END;
+            """);
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        await InvokeRunOnceAsync(hosted);
+
+        var audit = await ReadSchedulerAuditAsync();
+        var markedIndex = audit.FindIndex(row => row.ActiveSourceId == "pl-active-marker");
+        Assert.True(markedIndex >= 0, "The run never wrote itself as the active playlist.");
+        Assert.Equal("unsupported", audit[markedIndex].ActiveSource);
+        Assert.Contains(audit.Skip(markedIndex + 1), row => row.ActiveSourceId is null);
+        Assert.Null((await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None))?.ActiveSourceId);
+    }
+
+    [Fact]
+    public async Task RunOnce_StartupRecovery_ClearsStaleActiveMarkerFromHardKill()
+    {
+        // A hard kill leaves the active-item projection behind; nothing is running on
+        // restart, so recovery must clear it instead of making the reset guard return 409.
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist", "unsupported", "pl-hard-killed", DateTimeOffset.UtcNow.AddMinutes(-5), null),
+            CancellationToken.None);
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        await InvokeRunOnceAsync(hosted);
+
+        var scheduler = await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None);
+        Assert.Null(scheduler?.ActiveSource);
+        Assert.Null(scheduler?.ActiveSourceId);
+    }
+
+    [Fact]
+    public async Task RuntimeReset_ExplicitlyClearsActiveMarkerBeforeCleanup()
+    {
+        await _repository.UpsertWatchlistSchedulerStateAsync(
+            new LibraryRepository.WatchlistSchedulerStateUpsertInput(
+                "playlist", "unsupported", "pl-reset-active", DateTimeOffset.UtcNow.AddMinutes(-5), null),
+            CancellationToken.None);
+        // Only UPDATEs are audited: the bulk cleanup deletes the row, so a null marker row
+        // can only come from the explicit clear, not from the cleanup removing the row.
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TABLE scheduler_audit (active_source TEXT, active_source_id TEXT);
+            CREATE TRIGGER audit_scheduler_update AFTER UPDATE ON watchlist_scheduler_state
+            BEGIN
+                INSERT INTO scheduler_audit VALUES (NEW.active_source, NEW.active_source_id);
+            END;
+            """);
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        await hosted.ResetRuntimeAsync(CancellationToken.None);
+
+        var scheduler = await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None);
+        Assert.Null(scheduler?.ActiveSource);
+        Assert.Null(scheduler?.ActiveSourceId);
+        var audit = await ReadSchedulerAuditAsync();
+        Assert.Contains(audit, row => row.ActiveSource is null && row.ActiveSourceId is null);
+    }
+
+    [Fact]
+    public async Task ProcessPlaylistWatchItems_CancelledRun_WritesThenClearsActiveMarkerInFinally()
+    {
+        const string id = "30682744";
+        await _repository.AddPlaylistWatchlistAsync(
+            "audiomack", id, new PlaylistWatchlistMetadataInput("Cancel Finally", null, null, 1));
+        await ConfigurePlaylistDestinationAsync("audiomack", id);
+        // No pre-seeded scheduler row: every marker row read below is produced by the run.
+        await ExecuteDatabaseSqlAsync("""
+            CREATE TABLE scheduler_audit (active_source TEXT, active_source_id TEXT);
+            CREATE TRIGGER audit_scheduler_insert AFTER INSERT ON watchlist_scheduler_state
+            BEGIN
+                INSERT INTO scheduler_audit VALUES (NEW.active_source, NEW.active_source_id);
+            END;
+            CREATE TRIGGER audit_scheduler_update AFTER UPDATE ON watchlist_scheduler_state
+            BEGIN
+                INSERT INTO scheduler_audit VALUES (NEW.active_source, NEW.active_source_id);
+            END;
+            """);
+        _snapshotHttp.Response = _ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""
+                {"results":{"id":30682744,"type":"playlist","title":"Cancel Finally","tracks":[
+                  {"id":101,"title":"One","artist":"Artist","isrc":"USAAA2600001","duration":180,"url_slug":"one","uploader":{"url_slug":"artist"}}
+                ]}}
+                """)
+        };
+        // Hold the per-playlist state gate so the run is guaranteed to be alive after it
+        // writes the active marker (reconcile blocks on its first state write), then cancel.
+        var stateGate = await PlaylistWatchStateGate.AcquireAsync("audiomack", id, CancellationToken.None);
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        var playlist = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+        var buildItems = typeof(WatchlistRunCoordinator)
+            .GetMethod("BuildPlaylistWatchItems", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var items = buildItems.Invoke(null, new object[] { new List<PlaylistWatchlistDto> { playlist } })!;
+        var process = typeof(WatchlistRunCoordinator)
+            .GetMethod("ProcessPlaylistWatchItemsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var cancellation = new CancellationTokenSource();
+        Task? run = null;
+        try
+        {
+            run = (Task)process.Invoke(hosted, new[] { items, _settingsService.LoadSettings(), _repository, _provider, cancellation.Token })!;
+            await WaitUntilAsync(
+                async () => (await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None))?.ActiveSourceId == id,
+                () => $"The run never wrote itself as the active playlist (run: {(run!.IsFaulted ? run.Exception!.ToString() : run.Status.ToString())}).");
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        }
+        finally
+        {
+            stateGate.Dispose();
+        }
+
+        var scheduler = await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None);
+        Assert.Null(scheduler?.ActiveSource);
+        Assert.Null(scheduler?.ActiveSourceId);
+        var audit = await ReadSchedulerAuditAsync();
+        var markedIndex = audit.FindIndex(row => row.ActiveSourceId == id);
+        Assert.True(markedIndex >= 0, "The run never wrote itself as the active playlist.");
+        Assert.Contains(audit.Skip(markedIndex + 1), row => row.ActiveSourceId is null);
+    }
+
+    [Fact]
     public async Task RunOnce_StalePlaylistFocus_DoesNotOverridePriorityOrder()
     {
         var settings = _settingsService.LoadSettings();
@@ -2922,7 +3262,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             soulseek: null);
         var closedAdmission = new WatchlistQueueAdmissionService(
             readiness, NullLogger<WatchlistQueueAdmissionService>.Instance);
-        Assert.False((await closedAdmission.EvaluateQueueGateAsync(_queueRepository, CancellationToken.None)).Allowed);
+        Assert.False((await closedAdmission.EvaluateQueueGateAsync(CancellationToken.None)).Allowed);
 
         var auth = new PlatformAuthService(
             new StubWebHostEnvironment(_tempRoot),
@@ -2979,7 +3319,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         Assert.Equal("pending", recordedJob.Status);
         Assert.Equal(0, recordingTarget.CreateCount);
         Assert.Empty(await _queueRepository.GetTasksAsync());
-        Assert.False((await closedAdmission.EvaluateQueueGateAsync(_queueRepository, CancellationToken.None)).Allowed);
+        Assert.False((await closedAdmission.EvaluateQueueGateAsync(CancellationToken.None)).Allowed);
 
         // The independent worker drains the recorded request and completes a real successful
         // membership — still with admission closed throughout.
@@ -4412,6 +4752,34 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
                 ReuseSavedArtwork: false));
     }
 
+    private async Task ExecuteDatabaseSqlAsync(string sql)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            $"Data Source={Path.Join(_tempRoot, "library.db")}");
+        await connection.OpenAsync();
+        await using var command = new Microsoft.Data.Sqlite.SqliteCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private async Task<List<(string? ActiveSource, string? ActiveSourceId)>> ReadSchedulerAuditAsync()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            $"Data Source={Path.Join(_tempRoot, "library.db")}");
+        await connection.OpenAsync();
+        await using var command = new Microsoft.Data.Sqlite.SqliteCommand(
+            "SELECT active_source, active_source_id FROM scheduler_audit ORDER BY rowid;", connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var rows = new List<(string?, string?)>();
+        while (await reader.ReadAsync())
+        {
+            rows.Add((
+                reader.IsDBNull(0) ? null : reader.GetString(0),
+                reader.IsDBNull(1) ? null : reader.GetString(1)));
+        }
+
+        return rows;
+    }
+
     private AutoTagProfileResolutionService CreateProfileResolutionService()
     {
         var environment = new StubWebHostEnvironment(_tempRoot);
@@ -4540,6 +4908,29 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
 
         public void Invalidate()
         {
+        }
+    }
+
+    private sealed class ThrowingSummaryServiceProvider(IServiceProvider inner) : IServiceProvider
+    {
+        private readonly ThrowingSummaryListener _listener = new();
+
+        public object? GetService(Type serviceType)
+            => serviceType == typeof(DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener)
+                ? _listener
+                : inner.GetService(serviceType);
+
+        private sealed class ThrowingSummaryListener : DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener
+        {
+            public void Send(string eventName, object? data = null)
+            {
+                if (string.Equals(eventName, "summaryToast", StringComparison.Ordinal))
+                {
+                    // Not in ExpectedExceptionPolicy: the old publish catch let it escape
+                    // and the cycle gate was never released.
+                    throw new Exception("summary publish failed");
+                }
+            }
         }
     }
 
