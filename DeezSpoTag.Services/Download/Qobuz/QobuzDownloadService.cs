@@ -128,7 +128,10 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
                 ZarzSignedSessionContract.ResolveVerificationUrl,
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
-            () => _apiClient, zarzSessions, zarzOptionsResolver);
+            () => _apiClient, zarzSessions, zarzOptionsResolver,
+            (stage, elapsedMs, succeeded) => _logger.LogInformation(
+                "Qobuz acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                stage, elapsedMs, succeeded));
     }
 
     public async Task<string> DownloadByUrlAsync(QobuzDownloadRequest request, CancellationToken cancellationToken)
@@ -811,8 +814,10 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         return !string.IsNullOrWhiteSpace(url);
     }
 
-    private Task DownloadFileAsync(string url, string outputPath, Func<double, double, Task>? progressCallback, CancellationToken cancellationToken)
-        => DownloadStreamHelper.DownloadFileAsync(_downloadClient, url, outputPath, progressCallback, cancellationToken);
+    private Task DownloadFileAsync(string url, string outputPath, Func<double, double, Task>? progressCallback,
+        CancellationToken cancellationToken, Action? onFirstByte = null)
+        => DownloadStreamHelper.DownloadFileAsync(_downloadClient, url, outputPath,
+            progressCallback, cancellationToken, onFirstByte: onFirstByte);
 
     private static async Task EnsureFinalDestinationAllowedAsync(
         QobuzDownloadRequest request,
@@ -838,11 +843,41 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         DownloadFileUtilities.TryDeleteFile(stagingPath);
         try
         {
-            await DownloadFileAsync(
-                context.DownloadUrl,
-                stagingPath,
-                context.Request.ProgressCallback,
-                cancellationToken);
+            var audioWait = System.Diagnostics.Stopwatch.StartNew();
+            var firstByteObserved = false;
+            try
+            {
+                await DownloadFileAsync(
+                    context.DownloadUrl,
+                    stagingPath,
+                    context.Request.ProgressCallback,
+                    cancellationToken,
+                    () =>
+                    {
+                        if (firstByteObserved) return;
+                        firstByteObserved = true;
+                        _logger.LogInformation("Qobuz acquisition audio-first-byte elapsedMs={ElapsedMs}",
+                            audioWait.ElapsedMilliseconds);
+                    });
+            }
+            finally
+            {
+                if (!firstByteObserved)
+                {
+                    // A cancelled transfer is expected to end without audio; only warn when the
+                    // transfer finished (or failed) without ever producing a byte.
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        _logger.LogDebug("Qobuz acquisition audio-first-byte canceled elapsedMs={ElapsedMs}",
+                            audioWait.ElapsedMilliseconds);
+                    }
+                    else
+                    {
+                        _logger.LogWarning("Qobuz acquisition audio-first-byte missing elapsedMs={ElapsedMs}",
+                            audioWait.ElapsedMilliseconds);
+                    }
+                }
+            }
 
             var durationValidation = AudioDurationGuard.ValidateAgainstPreview(
                 stagingPath,

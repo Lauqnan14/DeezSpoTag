@@ -111,7 +111,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
             return response;
         }));
         var path = Path.Combine(_root, "resumed.flac");
-        await (Task)method!.Invoke(null, [client, "https://audio.invalid/recording", path, null, CancellationToken.None, null])!;
+        await (Task)method!.Invoke(null, [client, "https://audio.invalid/recording", path, null, CancellationToken.None, null, null])!;
         Assert.Equal(2, calls);
         Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, await System.IO.File.ReadAllBytesAsync(path));
         Assert.False(System.IO.File.Exists(path + ".partial"));
@@ -166,7 +166,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
             return response;
         }));
         var path = Path.Combine(_root, "representation.flac");
-        await (Task)method.Invoke(null, [client, "https://audio.invalid/recording", path, null, CancellationToken.None, null])!;
+        await (Task)method.Invoke(null, [client, "https://audio.invalid/recording", path, null, CancellationToken.None, null, null])!;
         Assert.Equal(invalidRange ? 3 : 2, calls);
         Assert.Equal(replacement, await System.IO.File.ReadAllBytesAsync(path));
     }

@@ -8,9 +8,11 @@ using System.Threading.Tasks;
 using DeezSpoTag.Integrations.Qobuz;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.Fallback;
 using System.Text.Json;
 using System.Net;
@@ -22,6 +24,33 @@ namespace DeezSpoTag.Tests;
 [Collection("Settings Config Isolation")]
 public sealed class QobuzQualityFallbackTest
 {
+    [Fact]
+    public async Task AudioTransferReportsFirstByteOnlyAfterDataArrives()
+    {
+        using var input = new MemoryStream([1, 2, 3]);
+        using var output = new MemoryStream();
+        var firstBytes = 0;
+        await DownloadStreamHelper.CopyToAsyncWithProgress(
+            input, output, 3, null, CancellationToken.None, onFirstByte: () => firstBytes++);
+        Assert.Equal(1, firstBytes);
+        Assert.Equal(new byte[] { 1, 2, 3 }, output.ToArray());
+
+        using var emptyInput = new MemoryStream();
+        await DownloadStreamHelper.CopyToAsyncWithProgress(
+            emptyInput, output, null, null, CancellationToken.None, onFirstByte: () => firstBytes++);
+        Assert.Equal(1, firstBytes);
+
+        // A resumed transfer must report its first newly read byte, not wait for offset zero.
+        using var resumedInput = new MemoryStream([4, 5]);
+        using var resumedOutput = new MemoryStream();
+        var resumedFirstBytes = 0;
+        await DownloadStreamHelper.CopyToAsyncWithProgress(
+            resumedInput, resumedOutput, 4, null, CancellationToken.None, initialBytes: 2,
+            onFirstByte: () => resumedFirstBytes++);
+        Assert.Equal(1, resumedFirstBytes);
+        Assert.Equal(new byte[] { 4, 5 }, resumedOutput.ToArray());
+    }
+
     [Fact]
     public void DownloadedAudio_WithoutEmbeddedIdentityIsNotMarkedVerified()
     {
@@ -174,7 +203,8 @@ public sealed class QobuzQualityFallbackTest
             var handler = new RenewedStreamHandler(audio);
             using var client = new HttpClient(handler);
             var credentials = new CountingCredentials { Personal = personalCredentials };
-            var service = await CreateSignedQualityServiceAsync(credentials);
+            var logger = new StageLogger();
+            var service = await CreateSignedQualityServiceAsync(credentials, logger);
             foreach (var field in new[] { "_apiClient", "_downloadClient" })
                 typeof(QobuzDownloadService).GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, client);
             var request = new QobuzDownloadRequest
@@ -192,6 +222,11 @@ public sealed class QobuzQualityFallbackTest
             Assert.Equal(16, saved.Properties.BitsPerSample);
             Assert.Equal(44100, saved.Properties.AudioSampleRate);
             Assert.Equal("6", request.Quality);
+            Assert.Contains(logger.Messages, message => message.Contains("audio-first-byte elapsedMs=", StringComparison.Ordinal));
+            if (!savedPersonalStream)
+                Assert.Contains(logger.Messages, message => message.Contains("audio-first-byte missing", StringComparison.Ordinal));
+            Assert.DoesNotContain(logger.Messages, message => message.Contains("fixture-secret", StringComparison.Ordinal)
+                || message.Contains("expired.invalid", StringComparison.Ordinal));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -202,7 +237,8 @@ public sealed class QobuzQualityFallbackTest
             => Task.FromResult(new QobuzOfficialCredentials("app", "token", "secret"));
     }
 
-    private static async Task<QobuzDownloadService> CreateSignedQualityServiceAsync(IQobuzCredentialProvider credentials)
+    private static async Task<QobuzDownloadService> CreateSignedQualityServiceAsync(
+        IQobuzCredentialProvider credentials, ILogger<QobuzDownloadService>? logger = null)
     {
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
         await coordinator.RegisterScopeAsync(new ZarzSessionClientOptions(
@@ -216,7 +252,24 @@ public sealed class QobuzQualityFallbackTest
         var registry = new EmptyQualityProviders { Providers = [new QobuzPublicProvider(
             "zarz", "fixture-" + Guid.NewGuid().ToString("N"), "zarz-v2", "https://api.zarz.moe/v2/dl/qbz", null, null, null,
             true, "online", null, null, null, null, null, null)] };
-        return new(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()), credentials, coordinator, registry);
+        return new(logger ?? NullLogger<QobuzDownloadService>.Instance,
+            Options.Create(new QobuzApiConfig()), credentials, coordinator, registry);
+    }
+
+    private sealed class StageLogger : ILogger<QobuzDownloadService>
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => NullScope.Instance;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
+
+        private sealed class NullScope : IDisposable
+        {
+            public static NullScope Instance { get; } = new();
+            public void Dispose() { }
+        }
     }
 
     private sealed class RenewedStreamHandler(byte[] audio) : HttpMessageHandler

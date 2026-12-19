@@ -79,7 +79,10 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                 ZarzSignedSessionContract.ResolveVerificationUrl,
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
-            () => _client, zarzSessions, zarzOptionsResolver);
+            () => _client, zarzSessions, zarzOptionsResolver,
+            (stage, elapsedMs, succeeded) => _logger.LogInformation(
+                "Deezer acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                stage, elapsedMs, succeeded));
     }
 
     public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
@@ -334,10 +337,15 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
     {
         var directory = Path.GetDirectoryName(outputPath);
         if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+        var audioStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        void OnFirstByte() => _logger.LogInformation(
+            "Deezer acquisition audio-first-byte elapsedMs={ElapsedMs}",
+            (long)System.Diagnostics.Stopwatch.GetElapsedTime(audioStarted).TotalMilliseconds);
 
         if (!descriptor.RequiresDecryption)
         {
-            await DownloadStreamHelper.DownloadFileAsync(_client, descriptor.Url, outputPath, null, cancellationToken);
+            await DownloadStreamHelper.DownloadFileAsync(_client, descriptor.Url, outputPath, null,
+                cancellationToken, onFirstByte: OnFirstByte);
             EnsureAudioFile(outputPath);
             return;
         }
@@ -345,7 +353,8 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
         var encryptedPath = BuildEncryptedTempPath(outputPath);
         try
         {
-            await DownloadStreamHelper.DownloadFileAsync(_client, descriptor.Url, encryptedPath, null, cancellationToken);
+            await DownloadStreamHelper.DownloadFileAsync(_client, descriptor.Url, encryptedPath, null,
+                cancellationToken, onFirstByte: OnFirstByte);
             using var scope = _serviceProvider.CreateScope();
             var decryptor = scope.ServiceProvider.GetRequiredService<DecryptionStreamProcessor>();
             var keyTrack = new DeezSpoTag.Core.Models.Track { Id = descriptor.MediaTrackId };

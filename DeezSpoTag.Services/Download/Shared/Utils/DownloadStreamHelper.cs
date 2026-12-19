@@ -24,6 +24,7 @@ public static class DownloadStreamHelper
         ResumeState Resume,
         Func<HttpRequestMessage>? RequestFactory,
         Func<double, double, Task>? ProgressCallback,
+        Action? OnFirstByte,
         CancellationToken CancellationToken,
         int Attempt,
         TimeSpan RetryDelay);
@@ -34,7 +35,7 @@ public static class DownloadStreamHelper
     public static async Task DownloadFileAsync(
         HttpClient client, string url, string outputPath,
         Func<double, double, Task>? progressCallback, CancellationToken cancellationToken,
-        Func<HttpRequestMessage>? requestFactory = null)
+        Func<HttpRequestMessage>? requestFactory = null, Action? onFirstByte = null)
     {
         var partial = outputPath + ".partial";
         var target = new TransferTarget(
@@ -42,6 +43,13 @@ public static class DownloadStreamHelper
             partial,
             partial + ".checkpoint.json",
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url))));
+        var firstByteReported = 0;
+        Action? reportFirstByte = onFirstByte is null ? null
+            : () =>
+            {
+                if (Interlocked.Exchange(ref firstByteReported, 1) == 0)
+                    onFirstByte();
+            };
         for (var attempt = 0; attempt < MaxTransferAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -53,6 +61,7 @@ public static class DownloadStreamHelper
                 resume,
                 requestFactory,
                 progressCallback,
+                reportFirstByte,
                 cancellationToken,
                 attempt,
                 TimeSpan.FromMilliseconds(500 * (attempt + 1)));
@@ -169,7 +178,8 @@ public static class DownloadStreamHelper
                 throw new InvalidDataException("Audio server returned an empty file.");
             }
 
-            await WriteTransferAsync(response, attempt.Target, offset, total, validator, attempt.ProgressCallback, attempt.CancellationToken);
+            await WriteTransferAsync(response, attempt.Target, offset, total, validator,
+                attempt.ProgressCallback, attempt.CancellationToken, attempt.OnFirstByte);
             File.Move(attempt.Target.PartialPath, attempt.Target.OutputPath, overwrite: true);
             File.Delete(attempt.Target.CheckpointPath);
             return new TransferAttemptResult(true, null);
@@ -207,7 +217,8 @@ public static class DownloadStreamHelper
         long? total,
         string? validator,
         Func<double, double, Task>? progressCallback,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onFirstByte)
     {
         if (!string.IsNullOrWhiteSpace(validator) && total > 0)
         {
@@ -230,7 +241,7 @@ public static class DownloadStreamHelper
             true))
         {
             await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await CopyToAsyncWithProgress(input, file, total, progressCallback, cancellationToken, offset);
+            await CopyToAsyncWithProgress(input, file, total, progressCallback, cancellationToken, offset, onFirstByte);
             await file.FlushAsync(cancellationToken);
             if (file.Length <= 0 || (total.HasValue && file.Length != total.Value))
             {
@@ -252,7 +263,8 @@ public static class DownloadStreamHelper
         long? totalBytes,
         Func<double, double, Task>? progressCallback,
         CancellationToken cancellationToken,
-        long initialBytes = 0)
+        long initialBytes = 0,
+        Action? onFirstByte = null)
     {
         var buffer = new byte[81920];
         long readTotal = initialBytes;
@@ -271,6 +283,10 @@ public static class DownloadStreamHelper
                 break;
             }
 
+            if (readTotal == initialBytes)
+            {
+                onFirstByte?.Invoke();
+            }
             await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             readTotal += read;
             UpdateSpeed(progressState, read);

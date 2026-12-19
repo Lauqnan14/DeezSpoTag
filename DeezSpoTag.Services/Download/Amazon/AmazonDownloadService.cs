@@ -76,7 +76,10 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 ZarzSignedSessionContract.ResolveVerificationUrl,
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
-            () => _client, zarzSessions, zarzOptionsResolver);
+            () => _client, zarzSessions, zarzOptionsResolver,
+            (stage, elapsedMs, succeeded) => _logger.LogInformation(
+                "Amazon acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                stage, elapsedMs, succeeded));
     }
 
     public async Task<string> DownloadAsync(
@@ -776,8 +779,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     }
 
     private Task DownloadFileAsync(string url, string outputPath, Func<double, double, Task>? progressCallback, CancellationToken cancellationToken)
-        => DownloadStreamHelper.DownloadFileAsync(_client, url, outputPath, progressCallback, cancellationToken,
-            () => CreateGetRequestWithRandomUserAgent(url));
+    {
+        var started = Stopwatch.GetTimestamp();
+        return DownloadStreamHelper.DownloadFileAsync(_client, url, outputPath, progressCallback, cancellationToken,
+            () => CreateGetRequestWithRandomUserAgent(url),
+            () => _logger.LogInformation("Amazon acquisition audio-first-byte elapsedMs={ElapsedMs}",
+                (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+    }
 
     private static HttpRequestMessage CreateGetRequestWithRandomUserAgent(string url)
     {

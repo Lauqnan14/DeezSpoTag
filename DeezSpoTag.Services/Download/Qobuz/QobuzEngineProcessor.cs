@@ -149,21 +149,47 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         }
 
         var resolvedIsrc = IsrcValidator.IsValid(payload.Isrc) ? payload.Isrc : null;
-        var resolvedTrack = await ResolveAndPersistPreferredTrackAsync(next.QueueUuid, payload, resolvedIsrc, itemToken);
+        var idStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        QobuzTrackResolution? resolvedTrack;
+        try
+        {
+            resolvedTrack = await ResolveAndPersistPreferredTrackAsync(next.QueueUuid, payload, resolvedIsrc, itemToken);
+        }
+        catch
+        {
+            _logger.LogWarning("Qobuz acquisition id-handoff failed elapsedMs={ElapsedMs}",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(idStarted).TotalMilliseconds);
+            throw;
+        }
         if (resolvedTrack == null)
         {
+            _logger.LogWarning("Qobuz acquisition id-handoff unresolved elapsedMs={ElapsedMs}",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(idStarted).TotalMilliseconds);
             payload.ResolutionError = "identity_unresolved: Qobuz downloader requires a centrally approved Qobuz track ID.";
             await QueueHelperUtils.UpdatePayloadAsync(_queueRepository, next.QueueUuid, payload, cancellationToken: itemToken);
             throw new InvalidOperationException(payload.ResolutionError);
         }
+        _logger.LogInformation("Qobuz acquisition id-handoff elapsedMs={ElapsedMs}",
+            (long)System.Diagnostics.Stopwatch.GetElapsedTime(idStarted).TotalMilliseconds);
 
         var context = await BuildTrackContextAsync(payload, settings, itemToken);
         var request = BuildRequest(payload, settings, context);
         payload.QobuzRequestedQuality = request.Quality;
-        var resolvedQuality = await _qobuzDownloader.ResolveQualityAsync(
-            resolvedTrack.Track.Id,
-            request.Quality,
-            itemToken);
+        var qualityStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        QobuzQualityResolution? resolvedQuality;
+        try
+        {
+            resolvedQuality = await _qobuzDownloader.ResolveQualityAsync(
+                resolvedTrack.Track.Id, request.Quality, itemToken);
+        }
+        catch
+        {
+            _logger.LogWarning("Qobuz acquisition quality-resolution failed elapsedMs={ElapsedMs}",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(qualityStarted).TotalMilliseconds);
+            throw;
+        }
+        _logger.LogInformation("Qobuz acquisition quality-resolution elapsedMs={ElapsedMs}",
+            (long)System.Diagnostics.Stopwatch.GetElapsedTime(qualityStarted).TotalMilliseconds);
         var qualityDecision = await ApplyResolvedQualityDecisionAsync(
             next.QueueUuid,
             payload,

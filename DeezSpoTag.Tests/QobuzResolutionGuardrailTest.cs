@@ -15,7 +15,7 @@ public sealed class QobuzResolutionGuardrailTest
         var source = ReadSource("DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs");
 
         var resolveIndex = source.IndexOf(
-            "var resolvedTrack = await ResolveAndPersistPreferredTrackAsync",
+            "resolvedTrack = await ResolveAndPersistPreferredTrackAsync",
             StringComparison.Ordinal);
         var contextIndex = source.IndexOf(
             "var context = await BuildTrackContextAsync",
