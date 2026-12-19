@@ -28,7 +28,7 @@ public sealed class PlaylistProvisioningGuardrailTest
         // via the coordinator's async trigger -- the whole point is it happens before the HTTP
         // response, not on the coordinator's next cycle.
         var saveMethodStart = controllerSource.IndexOf(
-            "private async Task<object?> SaveSinglePreferenceAsync(",
+            "private async Task SaveSinglePreferenceAsync(",
             StringComparison.Ordinal);
         Assert.True(saveMethodStart >= 0, "SaveSinglePreferenceAsync method not found.");
         var saveMethodBody = ExtractMethod(controllerSource, saveMethodStart);

@@ -1213,7 +1213,9 @@ public sealed class WatchlistFrontendAuditRegressionTest
             """);
         await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = css });
         Assert.Equal("none", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationName"));
-        Assert.Equal("flex-end", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent"));
+        // Newer Chrome serializes flex-end as the logical flow-end; both name the same alignment here.
+        var justifyEnd = await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent");
+        Assert.Equal("flex-end", justifyEnd == "flow-end" ? "flex-end" : justifyEnd);
         await page.EvaluateAsync("""
             () => {
                 const row = document.getElementById('row');
@@ -1222,7 +1224,8 @@ public sealed class WatchlistFrontendAuditRegressionTest
             }
             """);
         Assert.Equal("playlistTargetSlide", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationName"));
-        Assert.Equal("flex-start", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent"));
+        var justifyStart = await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent");
+        Assert.Equal("flex-start", justifyStart == "flow-start" ? "flex-start" : justifyStart);
         await page.HoverAsync("#row");
         Assert.Equal("paused", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationPlayState"));
         await page.EmulateMediaAsync(new PageEmulateMediaOptions { ReducedMotion = ReducedMotion.Reduce });

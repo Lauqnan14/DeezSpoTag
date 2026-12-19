@@ -1100,7 +1100,8 @@ public sealed class SpotifyHomeFeedCacheLoadingTest
             => PrimeCacheAsync(key, song, DateTimeOffset.UtcNow);
 
         public Task PrimeExpiredCacheAsync(string key, string song)
-            => PrimeCacheAsync(key, song, DateTimeOffset.UtcNow.AddHours(-6));
+            // Older than the eight-hour freshness window (+15m grace) so stale-while-refresh paths engage.
+            => PrimeCacheAsync(key, song, DateTimeOffset.UtcNow.AddHours(-9));
 
         private Task PrimeCacheAsync(string key, string song, DateTimeOffset stamp)
         {

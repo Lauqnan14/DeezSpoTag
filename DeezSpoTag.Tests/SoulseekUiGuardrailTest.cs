@@ -2368,9 +2368,11 @@ public sealed class SoulseekUiGuardrailTest
         Assert.Contains("id=\"soulseek-settingsGroup\"", view, System.StringComparison.Ordinal);
 
         // Openable: sections are collapsed by default and shown by adding the active class, so a section that
-        // is not wired to that mechanism can never be seen.
-        Assert.Contains(".settings-content {", view, System.StringComparison.Ordinal);
-        Assert.Contains(".settings-content.active {", view, System.StringComparison.Ordinal);
+        // is not wired to that mechanism can never be seen. The rules live in the settings stylesheet
+        // the page loads, not inline in the view.
+        var settingsCss = ReadRepoFile("DeezSpoTag.Web", "wwwroot", "css", "settings.css");
+        Assert.Contains(".settings-content {", settingsCss, System.StringComparison.Ordinal);
+        Assert.Contains(".settings-content.active {", settingsCss, System.StringComparison.Ordinal);
 
         foreach (var field in new[]
                  {
