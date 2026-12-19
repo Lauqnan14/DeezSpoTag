@@ -55,7 +55,8 @@ public sealed class TidalDownloadApiController : ControllerBase
             authenticated = session.Authenticated,
             status = session.Status,
             expiresAtUtc = session.ExpiresAtUtc,
-            checkedAtUtc = session.CheckedAtUtc
+            checkedAtUtc = session.CheckedAtUtc,
+            downloadEntitlementConfirmedAtUtc = session.DownloadEntitlementConfirmedAtUtc
         });
     }
 

@@ -74,7 +74,8 @@ namespace DeezSpoTag.Web.Controllers.Api
                 authenticated = session.Authenticated,
                 status = session.Status,
                 expiresAtUtc = session.ExpiresAtUtc,
-                checkedAtUtc = session.CheckedAtUtc
+                checkedAtUtc = session.CheckedAtUtc,
+                downloadEntitlementConfirmedAtUtc = session.DownloadEntitlementConfirmedAtUtc
             });
         }
 

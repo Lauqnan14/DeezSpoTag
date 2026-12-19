@@ -994,6 +994,7 @@
 .public-api-provider-badge__label { color: var(--text-muted); }
 .public-api-provider-badge--enabled,
 .public-api-provider-badge--online,
+.public-api-provider-badge--available,
 .public-api-provider-badge--verified { color: var(--success-color, #00d084); }
 .public-api-provider-badge--checking,
 .public-api-provider-badge--degraded,
@@ -3808,7 +3809,7 @@ function createPublicApiProviderRow(config, provider, sessionValid, checking, mu
     badges.append(
         createPublicApiProviderBadge('configuration', enabled ? 'Enabled' : 'Disabled', enabled ? 'enabled' : 'disabled'),
         createPublicApiProviderBadge('health', formatPublicApiProviderHealth(healthStatus), healthStatus),
-        createPublicApiProviderBadge('session', enabled ? (sessionValid ? 'Verified' : 'Not verified') : 'Disabled', enabled ? (sessionValid ? 'verified' : 'unverified') : 'disabled')
+        createPublicApiProviderBadge('session', enabled ? (sessionValid ? 'Session available' : 'Not verified') : 'Disabled', enabled ? (sessionValid ? 'available' : 'unverified') : 'disabled')
     );
 
     const switchControl = document.createElement('label');
@@ -4067,9 +4068,12 @@ async function loadPublicDownloadSession(config) {
         const parsedExpiry = result?.expiresAtUtc ? Date.parse(result.expiresAtUtc) : NaN;
         state.sessionExpiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : null;
         const sessionState = result?.status;
+        const gatewayEntitlementConfirmed = authenticated && !!result?.downloadEntitlementConfirmedAtUtc;
         let message = `Public ${config.label} downloads require verification.`;
         if (authenticated) {
-            message = `Public ${config.label} downloads are verified.`;
+            message = gatewayEntitlementConfirmed
+                ? `Public ${config.label} downloads were last confirmed by the gateway at ${new Date(result.downloadEntitlementConfirmedAtUtc).toLocaleString()}.`
+                : `Public ${config.label} session is locally available; download access has not been confirmed by a ticket.`;
             if (state.sessionExpiresAtMs !== null) {
                 message += ` Expires ${new Date(state.sessionExpiresAtMs).toLocaleString()}.`;
             } else {
@@ -4493,7 +4497,7 @@ function waitForPublicDownloadGrant(verificationWindow, config, options = {}) {
                     // Popup may already be closed by the grant callback page.
                 }
                 await reloadPublicDownloadSession(config.platformId);
-                showToast(`Public ${config.label} downloads verified.`, 'success');
+                showToast(`Public ${config.label} session renewed; download access is confirmed when a ticket succeeds.`, 'success');
                 resolve();
             } catch (error) {
                 reject(error);

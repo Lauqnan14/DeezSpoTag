@@ -82,7 +82,7 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
         await coordinator.RegisterScopeAsync(
             new PublicApiDefinitionCatalog().Get("tidal").ToZarzOptions(), CancellationToken.None);
-        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
+        var issued = await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
             new ZarzSessionBootstrapResult(
                 new ZarzSignedSession
                 {
@@ -99,9 +99,15 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         var root = Serialize(status);
         Assert.True(root.GetProperty("authenticated").GetBoolean());
         Assert.Equal("verified", root.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("downloadEntitlementConfirmedAtUtc").ValueKind);
         Assert.Equal(Expires, root.GetProperty("expiresAtUtc").GetDateTimeOffset());
         Assert.True(root.GetProperty("checkedAtUtc").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-1));
         AssertNoSecrets(root);
+
+        await coordinator.ConfirmDownloadEntitlementAsync("tidal", issued, CancellationToken.None);
+        var confirmed = Serialize(await controller.GetPublicSession(CancellationToken.None));
+        Assert.True(confirmed.GetProperty("downloadEntitlementConfirmedAtUtc").GetDateTimeOffset()
+            > DateTimeOffset.UtcNow.AddMinutes(-1));
     }
 
     [Fact]
@@ -136,7 +142,7 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
     }
 
     private static ZarzSessionStatus Status()
-        => new(true, "verified", Expires, Checked);
+        => new(true, "verified", Expires, Checked, Checked);
 
     private static DownloadControllerServices Services()
         => new(null!, null!, null!, null!, null!, null!, null!, null!);
@@ -149,7 +155,8 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         Assert.Equal("verified", root.GetProperty("status").GetString());
         Assert.Equal(Expires, root.GetProperty("expiresAtUtc").GetDateTimeOffset());
         Assert.Equal(Checked, root.GetProperty("checkedAtUtc").GetDateTimeOffset());
-        Assert.Equal(4, root.EnumerateObject().Count());
+        Assert.Equal(Checked, root.GetProperty("downloadEntitlementConfirmedAtUtc").GetDateTimeOffset());
+        Assert.Equal(5, root.EnumerateObject().Count());
         AssertNoSecrets(root);
         Assert.False(string.IsNullOrWhiteSpace(provider));
     }

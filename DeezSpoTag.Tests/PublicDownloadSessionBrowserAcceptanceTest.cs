@@ -63,7 +63,8 @@ public sealed class PublicDownloadSessionBrowserAcceptanceTest
                                 authenticated: true,
                                 status: 'verified',
                                 expiresAtUtc: new Date(Date.now() + 1000).toISOString(),
-                                checkedAtUtc: new Date().toISOString()
+                                checkedAtUtc: new Date().toISOString(),
+                                downloadEntitlementConfirmedAtUtc: new Date().toISOString()
                             })
                         };
                     };
@@ -87,7 +88,7 @@ public sealed class PublicDownloadSessionBrowserAcceptanceTest
             var result = await page.EvaluateAsync<AcceptanceResult>(script);
 
             Assert.True(result.Calls >= 1, $"{name}: no status request was issued");
-            Assert.Contains("verified", result.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("confirmed by the gateway", result.Text, StringComparison.OrdinalIgnoreCase);
             Assert.True(result.ExpiresKnown, $"{name}: server expiry was not applied to the panel");
             Assert.True(result.Overflow <= 2, $"{name}: horizontal overflow of {result.Overflow}px");
             Assert.Equal(0, pageErrors);

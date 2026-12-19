@@ -663,7 +663,9 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"ticket_id":"fixture-ticket"}""") }
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") });
-        var client = ClientFor(provider, handler);
+        var timings = new List<(string Stage, long ElapsedMs, bool Succeeded)>();
+        var client = ClientFor(provider, handler,
+            recordTiming: (stage, elapsedMs, succeeded) => timings.Add((stage, elapsedMs, succeeded)));
         Seed(provider, new ZarzSignedSession
         {
             InstallId = "install-fixture",
@@ -673,11 +675,18 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         });
 
         var ticket = await client.RequestTicketAsync(resourceKey, CancellationToken.None);
+        var ticketStatus = await new ZarzSignedSessionCoordinator(
+            NullLogger<ZarzSignedSessionCoordinator>.Instance)
+            .GetStatusAsync(provider, CancellationToken.None);
+        Assert.NotNull(ticketStatus.DownloadEntitlementConfirmedAtUtc);
         using var descriptor = await client.SendSignedRequestAsync(
             HttpMethod.Post, path, Encoding.UTF8.GetBytes("{}"),
             new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, CancellationToken.None);
 
         Assert.Equal("fixture-ticket", ticket);
+        Assert.Contains(timings, timing => timing.Stage == "provider-session" && timing.Succeeded && timing.ElapsedMs >= 0);
+        Assert.Contains(timings, timing => timing.Stage == "ticket" && timing.Succeeded && timing.ElapsedMs >= 0);
+        Assert.Contains(timings, timing => timing.Stage == "download" && timing.Succeeded && timing.ElapsedMs >= 0);
         var ticketRequest = Assert.Single(handler.Requests.Where(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)));
         var ticketBody = JsonDocument.Parse(ticketRequest.Body).RootElement;
         Assert.Equal(prefix, ticketBody.GetProperty("provider").GetString());
@@ -691,6 +700,32 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.False(string.IsNullOrWhiteSpace(media.Headers["X-Zarz-Signature"]));
         Assert.Equal(appVersion, handler.Requests[0].Headers["X-Zarz-App-Version"]);
         Assert.Equal(name, OptionsFor(provider).ProviderName);
+    }
+
+    [Theory]
+    [MemberData(nameof(ProviderWireIdentities))]
+    public async Task UnusableTicketResponse_DoesNotRecordDownloadEntitlement(
+        string provider, string name, string appVersion, string path, string prefix, string resourceKey, string expectedHash)
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture",
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.RequestTicketAsync(resourceKey, CancellationToken.None));
+        var status = await new ZarzSignedSessionCoordinator(
+            NullLogger<ZarzSignedSessionCoordinator>.Instance)
+            .GetStatusAsync(provider, CancellationToken.None);
+        Assert.Null(status.DownloadEntitlementConfirmedAtUtc);
     }
 
     [Theory]
@@ -717,7 +752,9 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 ? new HttpResponseMessage(status) { Content = new StringContent(contractBody) }
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
-        var client = ClientFor(provider, handler);
+        var timings = new List<(string Stage, long ElapsedMs, bool Succeeded)>();
+        var client = ClientFor(provider, handler,
+            recordTiming: (stage, elapsedMs, succeeded) => timings.Add((stage, elapsedMs, succeeded)));
         Seed(provider, new ZarzSignedSession
         {
             InstallId = "install-fixture",
@@ -732,6 +769,8 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.Equal(1, bootstrapCalls);
         Assert.Equal(2, mediaCalls);
         Assert.Equal("session-new", handler.Requests.Last().Headers["X-Zarz-Session"]);
+        Assert.Contains(timings, timing => timing.Stage == "download" && !timing.Succeeded && timing.ElapsedMs >= 0);
+        Assert.Contains(timings, timing => timing.Stage == "download" && timing.Succeeded && timing.ElapsedMs >= 0);
     }
 
     [Theory]
@@ -1564,9 +1603,11 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     private ZarzSessionClient ClientFor(
         string provider,
         HttpMessageHandler handler,
-        Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null)
+        Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null,
+        Action<string, long, bool>? recordTiming = null)
         => new(OptionsFor(provider, exchange), () => new HttpClient(handler),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            recordTiming: recordTiming);
 
     private static ZarzSessionClientOptions OptionsFor(
         string provider,

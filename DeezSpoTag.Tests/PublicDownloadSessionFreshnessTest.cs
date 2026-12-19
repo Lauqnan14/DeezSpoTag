@@ -144,6 +144,8 @@ public sealed class PublicDownloadSessionFreshnessTest
 
           // A session expiring in one second must not wait the full 30-second cadence.
           await ctx.refreshPublicDownloadSession('qobuz','timer');
+          assert.match(status.textContent,/locally available; download access has not been confirmed/i);
+          assert.doesNotMatch(status.textContent,/downloads are verified/i);
           assert.equal(calls.length,1);
           assert.equal(state.sessionExpiresAtMs,now+1000);
           assert.equal(timers.size,1);
@@ -174,6 +176,9 @@ public sealed class PublicDownloadSessionFreshnessTest
           await ctx.refreshPublicDownloadSession('qobuz','manual');
           assert.match(status.textContent,/has not supplied an expiry time/i);
           assert.doesNotMatch(status.textContent,/never expires/i);
+          payload.downloadEntitlementConfirmedAtUtc=new RealDate(now).toISOString();
+          await ctx.refreshPublicDownloadSession('qobuz','manual');
+          assert.match(status.textContent,/last confirmed by the gateway/i);
           const delays=[...timers.values()].map(t=>t.delay);
           assert.ok(delays.includes(30000),'unknown expiry must use the 30s cadence');
 
@@ -361,7 +366,7 @@ public sealed class PublicDownloadSessionFreshnessTest
           if(state.sessionPromise) await state.sessionPromise;
           await new Promise(resolve=>setImmediate(resolve));
           assert.equal(calls,2,'no further read is queued after the trailing read');
-          assert.match(status.textContent,/verified/i,'the panel converges on the recovered state');
+          assert.match(status.textContent,/locally available/i,'the panel converges on the recovered local session state');
         })().catch(error=>{console.error(error);process.exitCode=1});
         """;
         var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
