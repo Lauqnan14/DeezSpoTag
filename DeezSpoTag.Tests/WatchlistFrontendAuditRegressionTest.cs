@@ -252,7 +252,7 @@ public sealed class WatchlistFrontendAuditRegressionTest
             StringComparison.Ordinal);
     }
 
-    // M2: every blocked-details request was caught into an empty array, so a failure rendered as
+    // M2: the blocklist request was caught into an empty array, so a failure rendered as
     // "No blocked items configured yet." and looked like a healthy empty state.
     [Fact]
     public async Task M2_BlockedTabFetchFailureRendersAnErrorNotEmptyState()
@@ -264,21 +264,15 @@ public sealed class WatchlistFrontendAuditRegressionTest
             document.getElementById = id => id === 'blockedWatchlistContainer' ? blockedContainer
                 : id === 'watchlist-content' || id === 'watchlist-blocked-content' ? pane : null;
 
-            for (const failing of ['/api/library/blocklist', '/api/library/playlists/blocked-track-details']) {
-                blockedContainer.dataset = {};
-                blockedContainer.innerHTML = '';
-                globalThis.fetchJson = async url => {
-                    if (url === failing) throw new Error('service down');
-                    if (url === '/api/library/blocklist') return [];
-                    if (url === '/api/library/playlists/blocked-track-details') return [];
-                    if (url === '/api/library/playlists/preferences') return [];
-                    throw new Error('Unexpected request ' + url);
-                };
-                await loadPlaylistBlockedRules();
-                assert.equal(blockedContainer.dataset.loadState, 'error', failing);
-                assert.ok(blockedContainer.innerHTML.includes('Failed to load blocked items'), blockedContainer.innerHTML);
-                assert.ok(!blockedContainer.innerHTML.includes('No blocked items configured'), blockedContainer.innerHTML);
-            }
+            globalThis.escapeHtml = text => String(text ?? '');
+            globalThis.fetchJson = async url => {
+                if (url === '/api/library/blocklist') throw new Error('service down');
+                throw new Error('Unexpected request ' + url);
+            };
+            await loadPlaylistBlockedRules();
+            assert.equal(blockedContainer.dataset.loadState, 'error');
+            assert.ok(blockedContainer.innerHTML.includes('Failed to load blocked items'), blockedContainer.innerHTML);
+            assert.ok(!blockedContainer.innerHTML.includes('No blocked items configured'), blockedContainer.innerHTML);
             """);
     }
 
@@ -984,6 +978,255 @@ public sealed class WatchlistFrontendAuditRegressionTest
             assert.ok(container.innerHTML.includes('role="menu"'), container.innerHTML);
             assert.ok(container.innerHTML.includes('role="menuitem"'), container.innerHTML);
             """);
+    }
+
+    // M17: the Blocked tab is the global blocklist. It must render the three sections,
+    // generated artwork, a global-block tag and an unblock action for every entry.
+    [Fact]
+    public async Task M17_BlockedTabRendersTheGlobalBlocklistWithArtworkAndThreeSections()
+    {
+        await RunWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.escapeHtml = text => String(text ?? '')
+                .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+                .replaceAll('"','&quot;').replaceAll("'",'&#39;');
+
+            const entries = normalizeBlocklistEntries([
+                { id: 3, field: 'album', value: 'Album One', enabled: true },
+                { id: 1, field: 'track', value: 'Song One', enabled: true },
+                { id: 2, field: 'artist', value: 'Artist One', enabled: true },
+                { id: 4, field: 'track', value: '  song   ONE ', enabled: true },
+                { id: 5, field: 'genre', value: 'Rock', enabled: true },
+                { id: 6, field: 'track', value: 'Disabled Song', enabled: false }
+            ]);
+            assert.deepEqual(entries.map(entry => entry.id).sort((a, b) => a - b), [1, 2, 3]);
+
+            const html = renderBlockedWatchlist(entries);
+            for (const field of ['track', 'artist', 'album']) {
+                assert.ok(html.includes(`data-blocked-section="${field}"`), field);
+            }
+            assert.ok(html.includes('Global block'), html);
+            assert.ok(html.includes('data-blocked-unblock="1"'), html);
+            assert.ok(html.includes('blocked-card-art'), html);
+            assert.ok(html.includes('>SO<'), 'track artwork uses value initials');
+            assert.ok(!html.includes('Disabled Song'), html);
+
+            const filtered = renderBlockedWatchlist(entries, { filter: 'artist', query: '' });
+            assert.ok(filtered.includes('Artist One'), filtered);
+            assert.ok(!filtered.includes('Song One'), filtered);
+            assert.ok(filtered.includes('No matches'), 'empty filtered sections explain the filter');
+
+            const container = { dataset: {}, innerHTML: '', querySelectorAll: () => [] };
+            const pane = { classList: { contains: () => true } };
+            document.getElementById = id => id === 'blockedWatchlistContainer' ? container
+                : id === 'watchlist-content' || id === 'watchlist-blocked-content' ? pane : null;
+            const calls = [];
+            globalThis.fetchJson = async url => {
+                calls.push(url);
+                return [
+                    { id: 11, field: 'artist', value: 'Blocked Artist', enabled: true },
+                    { id: 12, field: 'track', value: 'Blocked Song', enabled: true }
+                ];
+            };
+            await loadPlaylistBlockedRules();
+            assert.deepEqual(calls, ['/api/library/blocklist'], 'the tab reads the global blocklist only');
+            assert.equal(container.dataset.loadState, 'ready');
+            assert.ok(container.innerHTML.includes('Blocked Artist'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('Blocked Song'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('data-blocked-unblock="12"'), container.innerHTML);
+            """);
+    }
+
+    // M18: unblocking removes the global entry through the blocklist API and re-renders.
+    // A refused delete must keep the entry and re-enable its button.
+    [Fact]
+    public async Task M18_UnblockingDeletesTheGlobalEntryAndRendersTheRemoval()
+    {
+        await RunWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.escapeHtml = text => String(text ?? '');
+            const toasts = [];
+            globalThis.showToast = (message, isError) => toasts.push({ message, isError: Boolean(isError) });
+            blockedWatchlistEntries = normalizeBlocklistEntries([
+                { id: 7, field: 'track', value: 'Blocked Song', enabled: true },
+                { id: 8, field: 'artist', value: 'Blocked Artist', enabled: true }
+            ]);
+            const container = { dataset: {}, innerHTML: '', querySelectorAll: () => [] };
+            globalThis.document = { getElementById: id => id === 'blockedWatchlistContainer' ? container : null };
+
+            let request = null;
+            globalThis.fetchJson = async (url, options) => {
+                request = { url, method: options?.method };
+                return { removed: true };
+            };
+            const button = { disabled: false, dataset: { blockedUnblock: '7' } };
+            await unblockBlockedWatchlistEntry(button);
+            assert.deepEqual(request, { url: '/api/library/blocklist/7', method: 'DELETE' });
+            assert.deepEqual(blockedWatchlistEntries.map(entry => entry.id), [8]);
+            assert.ok(container.innerHTML.includes('Blocked Artist'), container.innerHTML);
+            assert.ok(!container.innerHTML.includes('Blocked Song'), container.innerHTML);
+            assert.equal(toasts.length, 1);
+            assert.equal(toasts[0].isError, false);
+
+            globalThis.fetchJson = async () => ({ removed: false });
+            const failingButton = { disabled: false, dataset: { blockedUnblock: '8' } };
+            await unblockBlockedWatchlistEntry(failingButton);
+            assert.deepEqual(blockedWatchlistEntries.map(entry => entry.id), [8]);
+            assert.equal(failingButton.disabled, false, 'a failed delete re-enables the button');
+            assert.equal(toasts[1].isError, true);
+            """);
+    }
+
+    // M19: the priority number shared the top row with the per-target counters, so three
+    // connected servers could not fit. It moves to the bottom-right of the Watchlist artwork;
+    // Meloday's "M" badge shares the base class and must stay at the top-left.
+    [Fact]
+    public async Task M19_PriorityBadgeMovesToBottomRightWithoutMovingTheMelodayBadge()
+    {
+        var css = ReadSource("DeezSpoTag.Web", "wwwroot", "css", "library.css");
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            ExecutablePath = "/usr/bin/google-chrome",
+            Headless = true,
+            Args = new[] { "--no-sandbox", "--disable-dev-shm-usage" }
+        });
+        await using var page = await browser.NewPageAsync();
+        await page.SetContentAsync("""
+            <div class="watchlist-playlist-card-v2">
+              <button class="watchlist-card-art" style="width:220px;height:120px;">
+                <div class="playlist-watchlist-priority-badge" id="priority">1</div>
+                <div class="playlist-watchlist-target-badges" id="targets">
+                  <span class="playlist-watchlist-target-badge">139/139</span>
+                  <span class="playlist-watchlist-target-badge">139/139</span>
+                  <span class="playlist-watchlist-target-badge">139/139</span>
+                  <span class="playlist-watchlist-target-badge">139/139</span>
+                </div>
+              </button>
+            </div>
+            <div class="watchlist-playlist-card-v2 meloday-playlist-card">
+              <button class="watchlist-card-art" style="width:220px;height:120px;">
+                <div class="playlist-watchlist-priority-badge meloday-playlist-badge" id="meloday">M</div>
+              </button>
+            </div>
+            """);
+        await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = css });
+        var result = await page.EvaluateAsync<float[]>("""
+            () => {
+                const art = document.querySelector('.watchlist-playlist-card-v2 .watchlist-card-art').getBoundingClientRect();
+                const priority = document.getElementById('priority').getBoundingClientRect();
+                const melodayArt = document.getElementById('meloday').closest('.watchlist-card-art').getBoundingClientRect();
+                const meloday = document.getElementById('meloday').getBoundingClientRect();
+                return [
+                    art.right - priority.right,
+                    art.bottom - priority.bottom,
+                    meloday.left - melodayArt.left,
+                    meloday.top - melodayArt.top,
+                    document.getElementById('targets').getBoundingClientRect().width
+                ];
+            }
+            """);
+        Assert.Equal(6f, result[0], 1);
+        Assert.Equal(6f, result[1], 1);
+        Assert.Equal(6f, result[2], 1);
+        Assert.Equal(6f, result[3], 1);
+        Assert.True(result[4] >= 200f, $"target counters must get the row width back, got row width {result[4]}px");
+    }
+
+    // M20: three server counters cannot fit the top row, so the row slides instead of being
+    // hidden or clipped. The slide distance is the real overflow; fitting rows stay static.
+    [Fact]
+    public async Task M20_TargetCounterRowSlidesOnlyWhenItOverflows()
+    {
+        await RunWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.escapeHtml = text => String(text ?? '');
+
+            playlistWatchlistConnectedTargets = new Set(['plex', 'jellyfin', 'navidrome']);
+            const html = renderPlaylistWatchlistTargetBadges({
+                targetSyncCounts: [
+                    { targetService: 'plex', syncedTrackCount: 500 },
+                    { targetService: 'jellyfin', syncedTrackCount: 500 },
+                    { targetService: 'navidrome', syncedTrackCount: 500 }
+                ]
+            }, 500);
+            assert.ok(html.includes('playlist-watchlist-target-track'), html);
+            assert.equal((html.match(/playlist-watchlist-target-badge"/g) || []).length, 3, html);
+
+            const makeRow = (clientWidth, scrollWidth) => {
+                const classes = new Set();
+                const style = new Map();
+                return {
+                    clientWidth,
+                    classList: {
+                        add: name => classes.add(name),
+                        remove: name => classes.delete(name),
+                        contains: name => classes.has(name)
+                    },
+                    style: {
+                        setProperty: (name, value) => style.set(name, value),
+                        getPropertyValue: name => style.get(name) || '',
+                        removeProperty: name => style.delete(name)
+                    },
+                    querySelector: selector => selector === '.playlist-watchlist-target-track'
+                        ? { scrollWidth }
+                        : null
+                };
+            };
+            const overflowing = makeRow(184, 222);
+            const fitting = makeRow(240, 222);
+            const container = {
+                querySelectorAll: selector => selector === '.playlist-watchlist-target-badges'
+                    ? [overflowing, fitting]
+                    : []
+            };
+            applyPlaylistWatchlistTargetBadgeOverflow(container);
+            assert.equal(overflowing.classList.contains('is-overflowing'), true);
+            assert.equal(overflowing.style.getPropertyValue('--target-slide-distance'), '-38px');
+            assert.equal(fitting.classList.contains('is-overflowing'), false);
+            assert.equal(fitting.style.getPropertyValue('--target-slide-distance'), '');
+            """);
+    }
+
+    // M21: sliding is a CSS animation gated on the overflow class, pauses on hover and
+    // respects reduced motion.
+    [Fact]
+    public async Task M21_OverflowingCounterTrackAnimatesPausesOnHoverAndRespectsReducedMotion()
+    {
+        var css = ReadSource("DeezSpoTag.Web", "wwwroot", "css", "library.css");
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            ExecutablePath = "/usr/bin/google-chrome",
+            Headless = true,
+            Args = new[] { "--no-sandbox", "--disable-dev-shm-usage" }
+        });
+        await using var page = await browser.NewPageAsync();
+        await page.SetContentAsync("""
+            <div class="playlist-watchlist-target-badges" id="row" style="position:relative;width:184px;">
+              <div class="playlist-watchlist-target-track" id="track">
+                <span class="playlist-watchlist-target-badge">500/500</span>
+                <span class="playlist-watchlist-target-badge">500/500</span>
+                <span class="playlist-watchlist-target-badge">500/500</span>
+              </div>
+            </div>
+            """);
+        await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = css });
+        Assert.Equal("none", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationName"));
+        Assert.Equal("flex-end", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent"));
+        await page.EvaluateAsync("""
+            () => {
+                const row = document.getElementById('row');
+                row.classList.add('is-overflowing');
+                row.style.setProperty('--target-slide-distance', '-38px');
+            }
+            """);
+        Assert.Equal("playlistTargetSlide", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationName"));
+        Assert.Equal("flex-start", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('row')).justifyContent"));
+        await page.HoverAsync("#row");
+        Assert.Equal("paused", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationPlayState"));
+        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ReducedMotion = ReducedMotion.Reduce });
+        Assert.Equal("none", await page.EvaluateAsync<string>("getComputedStyle(document.getElementById('track')).animationName"));
     }
 
     // L1: dynamic runtime values are escaped at construction, exactly once.

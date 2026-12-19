@@ -94,6 +94,7 @@
     color: inherit;
     padding: 0;
     text-align: left;
+    text-decoration: none;
     cursor: pointer;
 }
 .home-section-title--action:hover,
@@ -837,7 +838,6 @@ body[data-home-layout='categories'] #home-trending {
 }
 .home-trending-providers button[aria-pressed="true"] {
     color: #fff;
-    font-weight: 600;
 }
 .home-trending-providers button[aria-pressed="true"]::before {
     border-color: var(--primary-color);
@@ -858,14 +858,26 @@ body[data-home-layout='categories'] #home-trending {
     outline: 2px solid var(--primary-color);
     outline-offset: 2px;
 }
-@media (max-width: 600px) {
+/* Below this width the provider pills no longer fit beside the section title. Give
+   them the full row so the four platforms stay on one line instead of wrapping. */
+@media (max-width: 768px) {
     .home-trending-heading {
         flex-wrap: wrap;
     }
     .home-trending-providers {
-        flex-wrap: nowrap;
         width: 100%;
         margin-left: 0;
+    }
+    /* Spotify's title is a button while the other providers' is an anchor. The
+       app-wide 44px touch minimum only reaches the button, which would push the
+       provider row down 14px when switching away from Spotify. Pin both shapes. */
+    .home-trending-heading .home-section-title--action {
+        min-height: 44px;
+    }
+}
+@media (max-width: 600px) {
+    .home-trending-providers {
+        flex-wrap: nowrap;
         justify-content: space-between;
     }
     .home-trending-providers .home-filter-btn span {

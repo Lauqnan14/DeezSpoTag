@@ -2184,6 +2184,27 @@ body.app-modal-open {
     color: var(--text-muted, #8a94a6);
 }
 
+/* Platform tabs (Search results, Categories): the platform icon sits beside its name. */
+.platform-tab-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-width: 0;
+    white-space: nowrap;
+}
+
+.platform-tab-icon {
+    display: inline-block;
+    width: 16px;
+    height: 16px;
+    flex: none;
+    object-fit: contain;
+    font-size: 14px;
+    line-height: 1;
+    text-align: center;
+}
+
 /* Touch target minimum for interactive elements */
 @media (max-width: 768px) {
     button,

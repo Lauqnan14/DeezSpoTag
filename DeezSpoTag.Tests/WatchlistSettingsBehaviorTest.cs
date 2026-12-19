@@ -1185,7 +1185,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("queueStatusAvailable", runtimeLoad, StringComparison.Ordinal);
 
         var blockedLoad = ExtractMethodBody(watchlistScript, "async function loadPlaylistBlockedRulesCore");
-        Assert.Contains("/api/library/playlists/blocked-track-details", blockedLoad, StringComparison.Ordinal);
+        Assert.Contains("/api/library/blocklist", blockedLoad, StringComparison.Ordinal);
+        Assert.DoesNotContain("/api/library/playlists/blocked-track-details", blockedLoad, StringComparison.Ordinal);
         Assert.DoesNotContain("/ignore-details", blockedLoad, StringComparison.Ordinal);
     }
 
@@ -1238,9 +1239,9 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         var appSettingsSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "appsettings.json"));
         Assert.DoesNotContain("BackgroundAutomationPolicy.IsEnabled(_configuration, \"Watchlist\")", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("\"Watchlist\": { \"Enabled\"", appSettingsSource, StringComparison.Ordinal);
-        Assert.Contains("!persisted.WatchEnabled && settings.WatchEnabled", settingsControllerSource, StringComparison.Ordinal);
+        Assert.Contains("!previousSettings.WatchEnabled && settings.WatchEnabled", settingsControllerSource, StringComparison.Ordinal);
         Assert.Contains("StartEnabledWatchlistAsync", settingsControllerSource, StringComparison.Ordinal);
-        Assert.Contains("persisted.WatchEnabled && !settings.WatchEnabled", settingsControllerSource, StringComparison.Ordinal);
+        Assert.Contains("previousSettings.WatchEnabled && !settings.WatchEnabled", settingsControllerSource, StringComparison.Ordinal);
         Assert.Contains("DisableWatchlistAsync", settingsControllerSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResumePendingJobsAsync", settingsControllerSource, StringComparison.Ordinal);
     }

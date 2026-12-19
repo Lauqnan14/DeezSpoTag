@@ -91,6 +91,7 @@
                 <li class="nav-item">
                     <button class="nav-link" id="watchlist-blocked-tab" data-bs-toggle="tab" data-bs-target="#watchlist-blocked-content" type="button" role="tab" aria-controls="watchlist-blocked-content" aria-selected="false">
                         Blocked
+                        <span id="blockedWatchlistTabCount" class="watchlist-subtab-count" hidden>0</span>
                     </button>
                 </li>
             </ul>
@@ -141,8 +142,25 @@
                     <div class="media-tab-header">
                         <div>
                             <h2>Blocked Items</h2>
-                            <p>Review blocked tracks, artists, and albums.</p>
+                            <p>Every block is global: blocked tracks, artists, and albums apply to recommendations, watchlists, auto playlists and downloads.</p>
                         </div>
+                    </div>
+                    <div class="watchlist-filter-row blocked-items-filter-row">
+                        <div class="watchlist-search-group">
+                            <label class="soundtrack-search-wrapper" for="blockedWatchlistSearchInput">
+                                <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                                <input id="blockedWatchlistSearchInput" type="search" placeholder="Search blocked items..." autocomplete="off" aria-label="Search blocked items">
+                            </label>
+                        </div>
+                        <div class="watchlist-filter-track">
+                            <div class="soundtrack-pill-row watchlist-filter-chips" role="group" aria-label="Filter blocked items">
+                                <button type="button" class="soundtrack-pill watchlist-filter-button is-active" data-blocked-filter="all" aria-pressed="true">All</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-blocked-filter="track" aria-pressed="false">Tracks</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-blocked-filter="artist" aria-pressed="false">Artists</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-blocked-filter="album" aria-pressed="false">Albums</button>
+                            </div>
+                        </div>
+                        <span id="blockedWatchlistFilterCount" class="watchlist-filter-count" aria-live="polite"></span>
                     </div>
                     <div id="blockedWatchlistContainer" class="watchlist-blocked-grid"></div>
                 </div>

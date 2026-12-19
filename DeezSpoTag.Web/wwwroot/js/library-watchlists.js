@@ -627,6 +627,235 @@ function loadPlaylistBlockedRules() {
     return playlistBlockedLoadPromise;
 }
 
+// The Blocked tab is the global blocklist surface: every entry rendered here is a
+// global block that applies to recommendations, watchlists, auto playlists and downloads.
+let blockedWatchlistEntries = [];
+let blockedWatchlistFilter = 'all';
+let blockedWatchlistQuery = '';
+
+function normalizeBlocklistEntries(entries) {
+    const seen = new Set();
+    return (Array.isArray(entries) ? entries : [])
+        .map(entry => {
+            const id = Number(entry?.id);
+            const field = normalizeBlocklistField(entry?.field);
+            const value = String(entry?.value || '').trim().replace(/\s+/g, ' ');
+            if (!Number.isFinite(id) || id <= 0 || !field || !value || entry?.enabled === false) {
+                return null;
+            }
+            const key = `${field}\u001f${value.toLowerCase()}`;
+            if (seen.has(key)) {
+                return null;
+            }
+            seen.add(key);
+            return { id, field, value };
+        })
+        .filter(Boolean);
+}
+
+function groupBlocklistEntries(entries) {
+    const groups = { track: [], artist: [], album: [] };
+    (Array.isArray(entries) ? entries : []).forEach(entry => {
+        const field = normalizeBlocklistField(entry?.field);
+        if (groups[field]) {
+            groups[field].push(entry);
+        }
+    });
+    return groups;
+}
+
+function filterBlocklistEntries(entries, filter = 'all', query = '') {
+    const normalizedQuery = String(query || '').trim().toLowerCase();
+    return (Array.isArray(entries) ? entries : []).filter(entry => {
+        if (filter !== 'all' && entry.field !== filter) {
+            return false;
+        }
+        return !normalizedQuery
+            || `${entry.value} ${entry.field}`.toLowerCase().includes(normalizedQuery);
+    });
+}
+
+function getBlocklistEntryInitials(entry) {
+    const words = String(entry?.value || '').trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) {
+        return (words[0][0] + words[1][0]).toUpperCase();
+    }
+    return (String(entry?.value || '?').slice(0, 2) || '?').toUpperCase();
+}
+
+function getBlocklistEntryArtClass(entry) {
+    const key = `${entry?.field || ''}:${entry?.value || ''}`;
+    let hash = 0;
+    for (let index = 0; index < key.length; index += 1) {
+        hash = ((hash * 31) + key.charCodeAt(index)) >>> 0;
+    }
+    return `blocked-art--${(hash % 8) + 1}`;
+}
+
+function getBlocklistEntryHint(field) {
+    if (field === 'artist') {
+        return 'Applies to every release';
+    }
+    if (field === 'album') {
+        return 'Applies to every track';
+    }
+    return 'Excluded everywhere';
+}
+
+function renderBlocklistEntryCard(entry) {
+    const field = normalizeBlocklistField(entry.field);
+    const value = String(entry.value || '').trim();
+    const subtitle = field === 'artist'
+        ? 'Blocked artist · every release'
+        : field === 'album'
+            ? 'Blocked album · every track'
+            : 'Blocked track · every source';
+    return `<article class="blocked-card" data-blocked-card>
+        <div class="blocked-card-art ${getBlocklistEntryArtClass(entry)}" aria-hidden="true"><span>${escapeHtml(getBlocklistEntryInitials(entry))}</span></div>
+        <div class="blocked-card-main">
+            <div class="blocked-card-head">
+                <div class="blocked-card-title">${escapeHtml(value)}</div>
+                <button class="blocked-card-unblock" type="button" data-blocked-unblock="${escapeHtml(String(entry.id))}">
+                    <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
+                </button>
+            </div>
+            <div class="blocked-card-sub">${escapeHtml(subtitle)}</div>
+            <div class="blocked-card-meta">
+                <span class="blocked-card-tag"><i class="fa-solid fa-ban" aria-hidden="true"></i> Global block</span>
+                <span class="blocked-card-id">${escapeHtml(field)} · id ${escapeHtml(String(entry.id))}</span>
+            </div>
+        </div>
+    </article>`;
+}
+
+function renderBlockedWatchlistSection(field, title, entries, hasActiveFilter) {
+    const icon = field === 'artist' ? 'fa-microphone-lines' : field === 'album' ? 'fa-compact-disc' : 'fa-music';
+    const cards = entries.map(renderBlocklistEntryCard).join('');
+    const emptyTitle = hasActiveFilter ? 'No matches' : `No blocked ${title.toLowerCase()}`;
+    const emptySub = hasActiveFilter ? 'Try a different search or filter.' : `${title} you block will appear here.`;
+    return `<section class="blocked-section" data-blocked-section="${field}" aria-labelledby="blocked-section-${field}">
+        <header class="blocked-section-head">
+            <div class="blocked-section-title">
+                <span class="blocked-section-icon" aria-hidden="true"><i class="fa-solid ${icon}"></i></span>
+                <h3 id="blocked-section-${field}">${title}</h3>
+                <span class="blocked-section-count" data-blocked-section-count>${entries.length}</span>
+            </div>
+            <span class="blocked-section-hint">${getBlocklistEntryHint(field)}</span>
+        </header>
+        <div class="blocked-section-body">
+            ${cards}
+            <div class="blocked-empty" data-blocked-empty ${entries.length ? 'hidden' : ''}>
+                <span class="blocked-empty-icon" aria-hidden="true"><i class="fa-solid fa-check"></i></span>
+                <strong>${emptyTitle}</strong>
+                <span>${emptySub}</span>
+            </div>
+        </div>
+    </section>`;
+}
+
+function renderBlockedWatchlist(entries, options = {}) {
+    const filter = options.filter || 'all';
+    const query = options.query || '';
+    const hasActiveFilter = filter !== 'all' || Boolean(String(query).trim());
+    const groups = groupBlocklistEntries(filterBlocklistEntries(entries, filter, query));
+    return `<div class="blocked-items-layout">
+        ${renderBlockedWatchlistSection('track', 'Tracks', groups.track, hasActiveFilter)}
+        <div class="blocked-items-rail">
+            ${renderBlockedWatchlistSection('artist', 'Artists', groups.artist, hasActiveFilter)}
+            ${renderBlockedWatchlistSection('album', 'Albums', groups.album, hasActiveFilter)}
+        </div>
+    </div>`;
+}
+
+function updateBlockedWatchlistBadge() {
+    const badge = document.getElementById('blockedWatchlistTabCount');
+    if (!badge) {
+        return;
+    }
+    const total = blockedWatchlistEntries.length;
+    badge.textContent = String(total);
+    badge.hidden = total === 0;
+}
+
+function renderBlockedWatchlistInto(container) {
+    if (!container) {
+        return;
+    }
+    container.innerHTML = blockedWatchlistEntries.length
+        ? renderBlockedWatchlist(blockedWatchlistEntries, { filter: blockedWatchlistFilter, query: blockedWatchlistQuery })
+        : '<div class="watchlist-empty-state blocked-items-empty">No blocked items configured yet.</div>';
+    const count = document.getElementById('blockedWatchlistFilterCount');
+    if (count) {
+        const shown = filterBlocklistEntries(blockedWatchlistEntries, blockedWatchlistFilter, blockedWatchlistQuery).length;
+        count.textContent = shown === blockedWatchlistEntries.length
+            ? `${shown} blocked`
+            : `${shown} of ${blockedWatchlistEntries.length} shown`;
+    }
+    container.querySelectorAll('[data-blocked-unblock]').forEach(button => {
+        button.addEventListener('click', () => {
+            void unblockBlockedWatchlistEntry(button);
+        });
+    });
+}
+
+function applyBlockedWatchlistFilters() {
+    renderBlockedWatchlistInto(document.getElementById('blockedWatchlistContainer'));
+}
+
+async function unblockBlockedWatchlistEntry(button) {
+    const id = Number(button?.dataset?.blockedUnblock);
+    if (!Number.isFinite(id) || id <= 0) {
+        return;
+    }
+    const entry = blockedWatchlistEntries.find(item => item.id === id);
+    if (!entry) {
+        return;
+    }
+    button.disabled = true;
+    try {
+        const result = await fetchJson(`/api/library/blocklist/${encodeURIComponent(String(id))}`, { method: 'DELETE' });
+        if (!result || result.removed !== true) {
+            throw new Error('The blocklist entry was not removed.');
+        }
+        blockedWatchlistEntries = blockedWatchlistEntries.filter(item => item.id !== id);
+        renderBlockedWatchlistInto(document.getElementById('blockedWatchlistContainer'));
+        updateBlockedWatchlistBadge();
+        showToast(`Unblocked ${entry.value}.`);
+    } catch (error) {
+        button.disabled = false;
+        showToast(`Failed to unblock ${entry.value}: ${error?.message || 'Unknown error'}`, true);
+    }
+}
+
+function bindBlockedWatchlistFilters() {
+    if (typeof document.querySelectorAll !== 'function') {
+        return;
+    }
+    const searchInput = document.getElementById('blockedWatchlistSearchInput');
+    if (searchInput && searchInput.dataset.blockedFilterBound !== 'true') {
+        searchInput.dataset.blockedFilterBound = 'true';
+        searchInput.addEventListener('input', () => {
+            blockedWatchlistQuery = String(searchInput.value || '');
+            applyBlockedWatchlistFilters();
+        });
+    }
+    document.querySelectorAll('[data-blocked-filter]').forEach(button => {
+        if (button.dataset.blockedFilterBound === 'true') {
+            return;
+        }
+        button.dataset.blockedFilterBound = 'true';
+        button.addEventListener('click', () => {
+            blockedWatchlistFilter = button.dataset.blockedFilter || 'all';
+            document.querySelectorAll('[data-blocked-filter]').forEach(other => {
+                const active = other === button;
+                other.classList.toggle('is-active', active);
+                other.setAttribute('aria-pressed', String(active));
+            });
+            applyBlockedWatchlistFilters();
+        });
+    });
+}
+
 async function loadPlaylistBlockedRulesCore(signal) {
     const container = document.getElementById('blockedWatchlistContainer');
     if (!container) {
@@ -634,187 +863,12 @@ async function loadPlaylistBlockedRulesCore(signal) {
     }
     container.dataset.loadState = 'loading';
     try {
-        const [blocklistRaw, playlistPrefs, blockedRowsRaw] = await Promise.all([
-            fetchJson('/api/library/blocklist', { signal }),
-            hydratePlaylistPreferences().catch(error => ({ __loadError: error?.message || 'Playlist preferences unavailable' })),
-            fetchJson('/api/library/playlists/blocked-track-details', { signal })
-        ]);
+        const blocklistRaw = await fetchJson('/api/library/blocklist', { signal });
         if (signal.aborted) return;
 
-        const trackRows = (Array.isArray(blockedRowsRaw) ? blockedRowsRaw : [])
-            .map(entry => {
-                const trackSourceId = String(entry?.trackSourceId || '').trim();
-                if (!trackSourceId) {
-                    return null;
-                }
-                return {
-                    source: String(entry?.source || '').trim(),
-                    sourceId: String(entry?.sourceId || '').trim(),
-                    playlistName: String(entry?.playlistName || 'Playlist').trim(),
-                    trackSourceId,
-                    title: String(entry?.title || trackSourceId).trim(),
-                    artist: String(entry?.artist || '').trim(),
-                    album: String(entry?.album || '').trim(),
-                    isrc: String(entry?.isrc || '').trim()
-                };
-            })
-            .filter(Boolean);
-
-        const blocklistEntries = Array.isArray(blocklistRaw) ? blocklistRaw : [];
-        const uniqueByField = {
-            artist: new Set(),
-            album: new Set(),
-            track: new Set()
-        };
-        const globalArtists = [];
-        const globalAlbums = [];
-        const globalTracks = [];
-
-        blocklistEntries.forEach(entry => {
-            if (!entry || entry.enabled === false) {
-                return;
-            }
-
-            const field = normalizeBlocklistField(entry.field);
-            const value = String(entry.value || '').trim();
-            if (!field || !value) {
-                return;
-            }
-
-            const key = value.toLowerCase();
-            if (uniqueByField[field].has(key)) {
-                return;
-            }
-            uniqueByField[field].add(key);
-
-            if (field === 'artist') {
-                globalArtists.push(value);
-                return;
-            }
-            if (field === 'album') {
-                globalAlbums.push(value);
-                return;
-            }
-            globalTracks.push(value);
-        });
-
-        if (trackRows.length === 0 && globalArtists.length === 0 && globalAlbums.length === 0 && globalTracks.length === 0) {
-            container.innerHTML = '<div class="watchlist-empty-state">No blocked items configured yet.</div>';
-            container.dataset.stale = 'false';
-            container.dataset.loadState = 'ready';
-            return;
-        }
-
-        const trackItems = [
-            ...trackRows.map(row => ({
-                kind: 'playlist',
-                label: row.title,
-                detail: [row.artist, row.album].filter(Boolean).join(' • '),
-                context: `Playlist: ${row.playlistName} (${row.source})`,
-                source: row.source,
-                sourceId: row.sourceId,
-                playlistName: row.playlistName,
-                trackSourceId: row.trackSourceId,
-                isrc: row.isrc
-            })),
-            ...globalTracks.map(value => ({
-                kind: 'global',
-                label: value,
-                detail: '',
-                context: 'Source: global blocklist'
-            }))
-        ];
-
-        const dedupedTrackItems = [];
-        const seenTrackItems = new Set();
-        trackItems.forEach(item => {
-            const dedupeKey = [
-                String(item.kind || '').trim().toLowerCase(),
-                String(item.trackSourceId || '').trim().toLowerCase(),
-                String(item.isrc || '').trim().toLowerCase(),
-                String(item.label || '').trim().toLowerCase(),
-                String(item.detail || '').trim().toLowerCase(),
-                String(item.context || '').trim().toLowerCase()
-            ].join('\u001F');
-            if (seenTrackItems.has(dedupeKey)) {
-                return;
-            }
-            seenTrackItems.add(dedupeKey);
-            dedupedTrackItems.push(item);
-        });
-
-        const renderTrackItems = dedupedTrackItems.length
-            ? dedupedTrackItems.map(item => {
-                const identity = [item.trackSourceId ? `Track ID: ${item.trackSourceId}` : '', item.isrc ? `ISRC: ${item.isrc}` : '']
-                    .filter(Boolean)
-                    .join(' • ');
-                const manageButtons = item.kind === 'playlist'
-                    ? `<div class="watchlist-blocked-actions">
-                            <button class="btn btn-secondary action-btn btn-sm" type="button"
-                                data-blocked-open="${escapeHtml(item.sourceId)}"
-                                data-blocked-source="${escapeHtml(item.source)}">Open Playlist</button>
-                            <button class="btn btn-secondary action-btn btn-sm" type="button"
-                                data-blocked-manage="${escapeHtml(item.sourceId)}"
-                                data-blocked-source="${escapeHtml(item.source)}"
-                                data-blocked-name="${escapeHtml(item.playlistName)}">Manage</button>
-                        </div>`
-                    : '';
-                return `<div class="watchlist-blocked-item">
-                    <div class="watchlist-blocked-item-main">
-                        <div class="watchlist-blocked-item-title">${escapeHtml(item.label)}</div>
-                        ${item.detail ? `<div class="watchlist-blocked-item-meta">${escapeHtml(item.detail)}</div>` : ''}
-                        <div class="watchlist-blocked-item-meta">${escapeHtml(item.context)}</div>
-                        ${identity ? `<div class="watchlist-blocked-item-meta">${escapeHtml(identity)}</div>` : ''}
-                    </div>
-                    ${manageButtons}
-                </div>`;
-            }).join('')
-            : '<div class="watchlist-empty-state">No blocked tracks.</div>';
-
-        const renderValues = values => values.length
-            ? values.map(value => `<div class="watchlist-blocked-item"><div class="watchlist-blocked-item-main"><div class="watchlist-blocked-item-title">${escapeHtml(value)}</div></div></div>`).join('')
-            : '<div class="watchlist-empty-state">None.</div>';
-
-        container.innerHTML = `<div class="watchlist-blocked-sections">
-            <section class="watchlist-blocked-section">
-                <h3>Tracks</h3>
-                <div class="watchlist-blocked-list">${renderTrackItems}</div>
-            </section>
-            <section class="watchlist-blocked-section">
-                <h3>Artists</h3>
-                <div class="watchlist-blocked-list">${renderValues(globalArtists)}</div>
-            </section>
-            <section class="watchlist-blocked-section">
-                <h3>Albums</h3>
-                <div class="watchlist-blocked-list">${renderValues(globalAlbums)}</div>
-            </section>
-        </div>`;
-
-        container.querySelectorAll('[data-blocked-open]').forEach(button => {
-            button.addEventListener('click', () => {
-                const sourceId = button.dataset.blockedOpen;
-                const source = button.dataset.blockedSource || 'deezer';
-                navigateToPlaylistTracklist(source, sourceId);
-            });
-        });
-
-        container.querySelectorAll('[data-blocked-manage]').forEach(button => {
-            button.addEventListener('click', async () => {
-                const source = button.dataset.blockedSource;
-                const sourceId = button.dataset.blockedManage;
-                const playlistName = button.dataset.blockedName || 'Playlist';
-                if (!source || !sourceId) {
-                    return;
-                }
-                try {
-                    await openPlaylistSettingsPanel(source, sourceId, playlistName, playlistPrefs);
-                } catch (error) {
-                    showToast(`Playlist settings failed to load: ${error?.message || 'Unknown error'}`, true);
-                    return;
-                }
-                await refreshAfterSuccessfulAction(() => loadPlaylistBlockedRules(), 'blocked rules');
-            });
-        });
+        blockedWatchlistEntries = normalizeBlocklistEntries(blocklistRaw);
+        renderBlockedWatchlistInto(container);
+        updateBlockedWatchlistBadge();
         container.dataset.stale = 'false';
         container.dataset.loadState = 'ready';
     } catch (error) {
@@ -1975,7 +2029,29 @@ function renderPlaylistWatchlistTargetBadges(item, totalTrackCount) {
         }
     }
 
-    return chips.length ? `<div class="playlist-watchlist-target-badges">${chips.join('')}</div>` : '';
+    return chips.length
+        ? `<div class="playlist-watchlist-target-badges"><div class="playlist-watchlist-target-track">${chips.join('')}</div></div>`
+        : '';
+}
+
+function applyPlaylistWatchlistTargetBadgeOverflow(container) {
+    if (!container?.querySelectorAll) {
+        return;
+    }
+
+    container.querySelectorAll('.playlist-watchlist-target-badges').forEach(row => {
+        const track = row.querySelector('.playlist-watchlist-target-track');
+        if (!track) {
+            return;
+        }
+        row.classList.remove('is-overflowing');
+        row.style.removeProperty('--target-slide-distance');
+        const overflow = Number(track.scrollWidth || 0) - Number(row.clientWidth || 0);
+        if (overflow > 1) {
+            row.classList.add('is-overflowing');
+            row.style.setProperty('--target-slide-distance', `-${overflow}px`);
+        }
+    });
 }
 
 function renderPlaylistWatchlistSkeletonCards() {
@@ -3007,13 +3083,9 @@ async function loadPlaylistWatchlistCore(signal) {
             </div>`;
         }).join('') + manualUnavailableCard;
 
-        // Server counters are either fully visible in the single top-right row or hidden
-        // entirely — never clipped by the card edge.
-        container.querySelectorAll('.playlist-watchlist-target-badges').forEach(badges => {
-            if (badges.scrollWidth > badges.clientWidth + 1) {
-                badges.style.display = 'none';
-            }
-        });
+        // Three connected servers cannot always fit the counter row. Slide the row when it
+        // overflows instead of hiding it or clipping a badge; fitting rows stay static.
+        applyPlaylistWatchlistTargetBadgeOverflow(container);
 
         refreshPlaylistWatchlistSourceFilter(items);
         applyPlaylistWatchlistFilters();
@@ -3378,6 +3450,7 @@ function bindPlaylistWatchlistTabHydration() {
     });
 
     bindPlaylistWatchlistFilters();
+    bindBlockedWatchlistFilters();
     ensureActiveWatchlistSubTabLoaded();
 
     playlistPane.dataset.playlistHydrationBound = 'true';
