@@ -4,7 +4,7 @@ namespace DeezSpoTag.Web.Services.DiscoverySpotlight;
 
 /// <summary>
 /// Proactively refreshes the held Discovery Spotlight generation at its
-/// four-hour expiry (deferred to 06:00 during quiet hours) so a replacement
+/// eight-hour expiry (deferred to 06:00 during quiet hours) so a replacement
 /// set is ready before the next homepage request. The service itself owns
 /// all timing decisions; this loop only sleeps, clamped to short wake-ups
 /// so shutdown and settings changes are noticed promptly.

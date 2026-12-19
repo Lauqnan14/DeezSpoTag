@@ -88,16 +88,16 @@ public sealed class AppleBrowseTest
           await ctx.loadAppleHomeSections(1);assert.equal(calls.length,1);assert.equal(calls[0].options.cache,'no-store');
           assert.equal(calls[0].url,'/api/apple/browse/sections','Normal loading must use the existing server cache');
           assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',ctx),'Song 1');
-          assert.equal(timers.at(-1).delay,4*60*60*1000);
+          assert.equal(timers.at(-1).delay,8*60*60*1000);
           await ctx.refreshAppleHomeSectionsIfDue();assert.equal(calls.length,1,'A fresh feed must not be refetched');
-          now+=4*60*60*1000;let release;hold=new Promise(r=>release=r);
+          now+=8*60*60*1000;let release;hold=new Promise(r=>release=r);
           const first=ctx.refreshAppleHomeSectionsIfDue(),second=ctx.refreshAppleHomeSectionsIfDue();
           assert.equal(calls.length,2,'Concurrent refresh triggers share one request');release();await Promise.all([first,second]);hold=null;
-          assert(calls[1].url.includes('refresh=1'));assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',ctx),'Song 2');
-          ctx.document.hidden=true;now+=4*60*60*1000;await ctx.refreshAppleHomeSectionsIfDue();assert.equal(calls.length,2);
+          assert.equal(calls[1].url,'/api/apple/browse/sections','Scheduled refresh must read the server snapshot, not force refresh=1');assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',ctx),'Song 2');
+          ctx.document.hidden=true;now+=8*60*60*1000;await ctx.refreshAppleHomeSectionsIfDue();assert.equal(calls.length,2);
           ctx.document.hidden=false;await ctx.refreshAppleHomeSectionsIfDue();assert.equal(calls.length,3);
           await ctx.loadAppleHomeSections(1,true);assert(calls.at(-1).url.includes('refresh=1'));
-          const last=vm.runInContext('homeAppleSections[0].items[0].title',ctx);fail=true;now+=4*60*60*1000;
+          const last=vm.runInContext('homeAppleSections[0].items[0].title',ctx);fail=true;now+=8*60*60*1000;
           await ctx.refreshAppleHomeSectionsIfDue();assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',ctx),last);
           assert.equal(vm.runInContext('homeAppleStatus',ctx),'ready');assert(timers.at(-1).delay>=30000);
           const count=calls.length;await ctx.refreshAppleHomeSectionsIfDue();assert.equal(calls.length,count,'Do not spin after failure');
@@ -221,7 +221,7 @@ public sealed class AppleBrowseTest
           renderHomeItem:()=>{cards++;return 'card'},renderHomeSectionsWithLazyImages:()=>fullRenders++,
           observeLazyImages:()=>{},syncHomeTrendingPlaybackFromSession:()=>{},
           fetch:async()=>({ok:true,json:async()=>({success:true,sections:[{role:'new-this-week',title:'New this week',items:[{title:'Album'}]}]})})});
-        vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[{title:'Base'}],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify';const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;",ctx);
+        vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[{title:'Base'}],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify';const homeAppleRefresh={intervalMs:28800000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;",ctx);
         function load(name){const match=source.match(new RegExp('(?:async )?function '+name+'\\('));if(!match)return;const start=match.index,end=source.slice(start+match[0].length).search(/\n(?:async )?function /);vm.runInContext(source.slice(start,end<0?undefined:start+match[0].length+end),ctx)}
         for(const name of ['loadAppleHomeSections','scheduleAppleHomeRefresh','refreshAppleHomeSectionsIfDue','nextAppleHomeRefreshAt','refreshHomeProviderSections','renderAppleHomeRows','renderDeferredHomeRow','observeHomeDeferredRows','hydrateHomeDeferredRow','removeHomeProviderSections'])load(name);
         (async()=>{
@@ -667,7 +667,7 @@ public sealed class AppleBrowseTest
             assert.equal(parsedHtml,false);
             assert(elements['apple-status'].textContent.includes('Sign in'));
             ctx.setTimeout=()=>1;ctx.clearTimeout=()=>{};
-            vm.runInContext("const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};",ctx);
+            vm.runInContext("const homeAppleRefresh={intervalMs:28800000,loadedAt:0,retryAt:0,inFlight:null,timer:null};",ctx);
             vm.runInContext(home.slice(home.indexOf('async function loadAppleHomeSections('),home.indexOf('function renderHomeTrendingProviders(')),ctx);
             vm.runInContext("let homeLoadRequestSeq=7;homeLatestSections=[{title:'Latest Spotify enhancement'}];homeAppleStatus='loading';",ctx);
             ctx.fetch=async()=>({ok:true,json:async()=>({success:true,sections:[{role:'trending',items:[{source:'apple',type:'track',title:'Late Apple Song',id:'12'}]},{role:'videos',title:'Videos',items:[{source:'apple',type:'video',title:'Late Video',id:'13'}]}]})});
@@ -1221,7 +1221,7 @@ public sealed class AppleBrowseTest
         const load=(ctx,name)=>{const match=source.match(new RegExp('(?:async )?function '+name+'\\('));assert(match,name+' must exist');
           const start=match.index,end=source.slice(start+match[0].length).search(/\n(?:async )?function /);
           vm.runInContext(source.slice(start,end<0?undefined:start+match[0].length+end),ctx);};
-        const seed=ctx=>vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify',homeSpotifyStatus='loading',homeAudiomackCategories=[],homeAudiomackSections=[],homeAudiomackPlaylistsSections=[];const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;const homeCategoryStatus={};",ctx);
+        const seed=ctx=>vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify',homeSpotifyStatus='loading',homeAudiomackCategories=[],homeAudiomackSections=[],homeAudiomackPlaylistsSections=[];const homeAppleRefresh={intervalMs:28800000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;const homeCategoryStatus={};",ctx);
         const names=['loadHomeData','buildHomeRequestUrl','fetchHomeSections','loadAppleHomeSections','scheduleAppleHomeRefresh',
           'refreshAppleHomeSectionsIfDue','nextAppleHomeRefreshAt','mountAppleHomeSectionsWithoutBase','renderHomeTrendingSectionContent','refreshHomeProviderSections',
           'renderAppleHomeRows','renderAppleHomeTrending','renderHomeTrendingProviders','renderHomeTrendingHeading','renderDeferredHomeRow','removeHomeProviderSections','observeHomeDeferredRows'];
@@ -1264,18 +1264,18 @@ public sealed class AppleBrowseTest
           await third.ctx.loadAppleHomeSections(1);
           assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',third.ctx),'Kept Song');
           assert(third.container.innerHTML.includes('data-apple-role="new-this-week"'),'Apple rows must mount without the base feed');
-          now+=60000; // far from the four-hour deadline
+          now+=60000; // far from the eight-hour deadline
           third.ctx.fetch=async url=>{calls.push(url);return{ok:true,json:async()=>({success:true,sections:[]})}};
           await third.ctx.loadAppleHomeSections(1,true);
           assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',third.ctx),'Kept Song','An empty success must not clear loaded rows');
           assert.equal(vm.runInContext('homeAppleStatus',third.ctx),'ready');
-          assert(timers.at(-1).delay<=30000,'A rejected empty response must retry within 30 seconds even with the four-hour deadline far away');
+          assert(timers.at(-1).delay<=30000,'A rejected empty response must retry within 30 seconds even with the eight-hour deadline far away');
           now+=31000;calls=[];
           third.ctx.fetch=async url=>{calls.push(url);return{ok:true,json:async()=>({success:true,sections:[
             {role:'trending',title:'Trending Songs',items:[{source:'apple',type:'track',id:'11',title:'Recovered Song'}]},
             {role:'new-this-week',title:'New This Week',items:[{source:'apple',type:'album',id:'12',title:'Recovered Album'}]}]})}};
           await third.ctx.refreshAppleHomeSectionsIfDue();
-          assert(calls.some(url=>url.includes('refresh=1')),'The failure retry must run after its 30 second deadline');
+          assert(calls.some(url=>url==='/api/apple/browse/sections')&&!calls.some(url=>url.includes('refresh=1')),'The failure retry must read the server snapshot after its 30 second deadline');
           assert.equal(vm.runInContext('homeAppleSections[0].items[0].title',third.ctx),'Recovered Song','A successful retry must replace the retained rows');
 
           // Phase 4: stale completions and channel pages must not mount anything.
@@ -1371,6 +1371,155 @@ public sealed class AppleBrowseTest
         using var process = System.Diagnostics.Process.Start(start)!;
         var error = process.StandardError.ReadToEnd(); process.WaitForExit();
         Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void AppleCompletionReplacesMountedLoadingPlaceholderAfterProviderSwitching()
+    {
+        var root = new System.IO.DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !System.IO.File.Exists(System.IO.Path.Join(root.FullName, "DeezSpoTag.Web", "wwwroot", "js", "home-index.js"))) root = root.Parent;
+        Assert.NotNull(root);
+        var script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/wwwroot/js/home-index.js','utf8');
+        const matches=(part,sel)=>{
+          if(sel.startsWith('#'))return part.includes('id="'+sel.slice(1)+'"');
+          if(sel.startsWith('.'))return part.includes(sel.slice(1).split('.')[0].split(' ')[0]);
+          if(sel.startsWith('[')){const attr=sel.slice(1,-1).replace(/"/g,'');return part.replace(/"/g,'').includes(attr);}
+          return part.includes(sel);
+        };
+        const makeContainer=()=>{
+          let parts=['<div class="home-section" id="home-trending">Loading Apple Music Trending Songs...</div>'];
+          const node=index=>({dataset:{},style:{},remove:()=>{parts[index]=null},after(){},
+            get innerHTML(){return parts[index]},set innerHTML(value){parts[index]=String(value)},
+            get outerHTML(){return parts[index]},set outerHTML(value){parts[index]=String(value)},
+            querySelector:()=>null,querySelectorAll:()=>[]});
+          return{
+            get innerHTML(){return parts.filter(Boolean).join('')},
+            set innerHTML(value){parts=String(value).length?[String(value)]:[]},
+            insertAdjacentHTML:(position,markup)=>{if(!markup)return;if(position==='afterbegin')parts.unshift(markup);else parts.push(markup);},
+            querySelector:sel=>{const index=parts.findIndex(p=>p&&matches(p,sel));return index<0?null:node(index);},
+            querySelectorAll:sel=>parts.map((p,i)=>({p,i})).filter(({p})=>p&&matches(p,sel)).map(({i})=>node(i))};
+        };
+        const appleOk=()=>({ok:true,json:async()=>({success:true,sections:[
+          {role:'trending',title:'Trending Songs',items:[{source:'apple',type:'track',id:'1',title:'Apple Song'}]},
+          {role:'new-this-week',title:'New This Week',items:[{source:'apple',type:'album',id:'2',title:'Apple Album'}]}]})});
+        const build=()=>{
+          const container=makeContainer();
+          const ctx=vm.createContext({console,URLSearchParams,URL,Map,Set,Intl,Date,escapeHtml:String,prompt:()=>null,alert:()=>{},
+            location:{search:'',origin:'http://localhost'},
+            document:{hidden:false,addEventListener(){},body:{addEventListener(){}},
+              getElementById:id=>id==='home-sections'?container:id==='home-trending'?container.querySelector('#home-trending'):{addEventListener(){},placeholder:''},
+              querySelector:()=>null,querySelectorAll:()=>[]},
+            IntersectionObserver:class{observe(){}unobserve(){}disconnect(){}},
+            getComputedStyle:()=>({getPropertyValue:()=>''}),
+            localStorage:{getItem:()=>null,setItem(){}},setTimeout:()=>1,clearTimeout:()=>{},
+            fetch:async()=>appleOk(),
+            HomeViewHelpers:{showToast(){},setHomeTrendingPreviewButtonState(){},renderTopGenresItem:()=>'',
+              buildSpotifyBrowseClick:()=>'',buildHomeClick:()=>'',openSpotifyArtistFallback(){},openSpotifyArtist(){},
+              renderAppleBrowseItem:item=>`<div>apple-${item.title}</div>`,renderYouTubeBrowseItem:()=>'<div>yt</div>'}});
+          ctx.globalThis=ctx;
+          vm.runInContext(source,ctx);
+          vm.runInContext("homeLoadRequestSeq=1;homeLatestSections=[];homeAppleSections=[];homeAppleStatus='loading';homeTrendingProvider='apple';homeAppleRefresh.loadedAt=0;homeAppleRefresh.retryAt=0;homeAppleRefresh.inFlight=null;",ctx);
+          return {container,ctx};
+        };
+        (async()=>{
+          // The provider shell is already mounted with a loading placeholder (empty base feed),
+          // and Apple's response arrives afterwards.
+          const first=build();
+          await first.ctx.loadAppleHomeSections(1);
+          assert(first.container.innerHTML.includes('apple-Apple Song'),'A completion must replace the mounted loading placeholder');
+          assert(!first.container.innerHTML.includes('Loading Apple Music Trending Songs'));
+          assert(first.container.innerHTML.includes('data-apple-role="new-this-week"'));
+
+          // Reproduce switching away and back while the Apple request is still in flight.
+          const second=build();
+          let release;
+          second.ctx.fetch=()=>new Promise(resolve=>{release=()=>resolve(appleOk())});
+          const pending=second.ctx.loadAppleHomeSections(1,true);
+          second.ctx.selectHomeTrendingProvider('spotify');
+          second.ctx.selectHomeTrendingProvider('apple');
+          release();
+          await pending;
+          assert(second.container.innerHTML.includes('apple-Apple Song'),'Switching providers during loading must not strand the placeholder');
+          assert(!second.container.innerHTML.includes('Loading Apple Music Trending Songs'));
+        })().catch(error=>{console.error(error);process.exitCode=1});
+        """;
+        var start = new System.Diagnostics.ProcessStartInfo("node") { RedirectStandardError = true };
+        start.ArgumentList.Add("-e"); start.ArgumentList.Add(script); start.ArgumentList.Add(root!.FullName);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void BrowseRefreshSchedulesAreIndependentPerContentFamily()
+    {
+        var now = new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero);
+        var home = new DeezSpoTag.Web.Services.BrowseRefreshSchedule(TimeSpan.FromHours(8), TimeSpan.FromSeconds(30));
+        var categories = new DeezSpoTag.Web.Services.BrowseRefreshSchedule(TimeSpan.FromHours(24), TimeSpan.FromSeconds(30));
+        Assert.True(home.IsDue(now));
+        home.MarkSucceeded(now);
+        categories.MarkSucceeded(now);
+        Assert.False(home.IsDue(now.AddHours(7.99)));
+        Assert.True(home.IsDue(now.AddHours(8)));
+
+        // A category failure retries on its own deadline and never makes the homepage due.
+        home.MarkSucceeded(now.AddHours(8));
+        categories.MarkFailed(now.AddHours(8));
+        Assert.False(home.IsDue(now.AddHours(8).AddSeconds(1)));
+        Assert.Equal(TimeSpan.FromSeconds(29), categories.DelayUntil(now.AddHours(8).AddSeconds(1)));
+        Assert.True(categories.IsDue(now.AddHours(8).AddSeconds(30)));
+
+        // A storefront change can force the category strip without touching the homepage.
+        categories.DueNow();
+        Assert.True(categories.IsDue(now.AddHours(8)));
+        Assert.False(home.IsDue(now.AddHours(8)));
+    }
+
+    [Fact]
+    public void SharedBrowseValidationRejectsPayloadsWithoutMappedHomeContent()
+    {
+        using var home = JsonDocument.Parse("""
+        {"data":[{"data":{"sections":[
+          {"id":"trending","itemKind":"trackLockup","header":{"item":{"titleLink":{"title":"Trending Songs"}}},
+           "items":[{"title":"Song","contentDescriptor":{"kind":"song","url":"https://music.apple.com/ke/song/x/1","identifiers":{"storeAdamID":"1"}}}]}]}}]}
+        """);
+        Assert.True(AppleCatalogJsonHelper.HasUsableBrowseContent(home.RootElement, categoriesOnly: false, homeOnly: true));
+        Assert.True(AppleCatalogJsonHelper.HasUsableBrowseContent(home.RootElement, categoriesOnly: false, homeOnly: false));
+        Assert.False(AppleCatalogJsonHelper.HasUsableBrowseContent(home.RootElement, categoriesOnly: true, homeOnly: false));
+
+        using var empty = JsonDocument.Parse("""{"data":[{"data":{"sections":[]}}]}""");
+        Assert.False(AppleCatalogJsonHelper.HasUsableBrowseContent(empty.RootElement, categoriesOnly: false, homeOnly: true));
+
+        using var malformed = JsonDocument.Parse("{}");
+        Assert.False(AppleCatalogJsonHelper.HasUsableBrowseContent(malformed.RootElement, categoriesOnly: false, homeOnly: true));
+    }
+
+    [Fact]
+    public async Task HomeBrowseSnapshotRetainsLastValidatedPayloadForOneDay()
+    {
+        const string html = "<script id=\"serialized-server-data\">{\"data\":[{\"data\":{\"sections\":[{\"itemKind\":\"trackLockup\",\"header\":{\"item\":{\"titleLink\":{\"title\":\"Trending Songs\"}}},\"items\":[{\"title\":\"First song\",\"contentDescriptor\":{\"kind\":\"song\",\"url\":\"https://music.apple.com/ke/song/test/123\",\"identifiers\":{\"storeAdamID\":\"123\"}}}]}]}}]}</script>";
+        using var handler = new BrowseHandler { BrowseResponse = html };
+        using var client = new HttpClient(handler);
+        var cache = new RecordingMemoryCache();
+        var service = new AppleMusicCatalogService(new ClientFactory(client), null!, NullLogger<AppleMusicCatalogService>.Instance, cache);
+
+        using (await service.GetBrowsePageAsync("new", "ke", "en-US", CancellationToken.None)) { }
+        Assert.Equal(TimeSpan.FromHours(24), cache.Entries["apple:browse:ke:en-US:new"].Ttl);
+
+        // Non-homepage browse pages keep their short retention.
+        using (await service.GetBrowsePageAsync("room/123", "ke", "en-US", CancellationToken.None)) { }
+        Assert.Equal(TimeSpan.FromMinutes(15), cache.Entries["apple:browse:ke:en-US:room/123"].Ttl);
+        Assert.Equal(2, handler.Requests.Count);
+
+        // A failed refresh must leave the retained snapshot readable without upstream work.
+        handler.NextFailure = new HttpRequestException("upstream down");
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            service.GetBrowsePageAsync("new", "ke", "en-US", CancellationToken.None, refresh: true));
+        using var retained = await service.GetBrowsePageAsync("new", "ke", "en-US", CancellationToken.None);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.True(retained.RootElement.TryGetProperty("data", out _));
     }
 
     private static AppleMusicCatalogService CreateService(HttpClient client, IMemoryCache cache) =>

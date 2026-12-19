@@ -114,7 +114,10 @@ public sealed class AppleMusicCatalogService
                 if (IsUsable(current)) return JsonDocument.Parse(current);
                 _cache.Remove(cacheKey);
             }
-            return await GetCachedJsonAsync(cacheKey, path == "search" ? TimeSpan.FromHours(24) : path == "new" ? TimeSpan.FromHours(4) : TimeSpan.FromMinutes(15), async () =>
+            // Eight-hour freshness for the homepage is owned by the refresh callers (the browser
+            // schedule and AppleBrowseRefreshHostedService); the cache retains the last validated
+            // snapshot for a day so an upstream failure cannot remove usable content.
+            return await GetCachedJsonAsync(cacheKey, path == "search" ? TimeSpan.FromHours(24) : path == "new" ? TimeSpan.FromHours(24) : TimeSpan.FromMinutes(15), async () =>
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, $"https://music.apple.com/{storefront}/{path}?l={Uri.EscapeDataString(language)}");
                 request.Headers.TryAddWithoutValidation(UserAgentHeader, GetRandomUserAgent());

@@ -399,6 +399,63 @@ public sealed class YouTubeBrowseTest
     }
 
     [Fact]
+    public async Task HomepageSnapshotRetainsLastMappedPayloadForOneDay()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "yt-retention-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            typeof(DeezSpoTagSettingsService).GetField("_configFolder", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(settings, directory);
+            var file = Path.Combine(directory, "config.json");
+            File.WriteAllText(file, "{\"youTubeMusicCountry\":\"KE\",\"deezerLanguage\":\"sw\"}");
+            typeof(DeezSpoTagSettingsService).GetField("_settingsFilePath", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(settings, file);
+            using var handler = new Handler(); using var http = new HttpClient(handler);
+            var cache = new RecordingMemoryCache();
+            var controller = new YouTubeBrowseApiController(new YouTubeMusicSearchClient(http), settings, cache, NullLogger<YouTubeBrowseApiController>.Instance);
+
+            await controller.LoadAsync("sections", null, CancellationToken.None);
+            // Four-hour freshness is enforced by the refresh worker, not by cache expiry:
+            // the mapped homepage snapshot is retained for a day.
+            Assert.Equal(TimeSpan.FromHours(24), cache.Entries["youtube:browse:market-v5:KE:sw:sections:"].Ttl);
+
+            var requests = handler.Bodies.Count;
+            await controller.LoadAsync("sections", null, CancellationToken.None);
+            Assert.Equal(requests, handler.Bodies.Count);
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public async Task EmptySectionsRefreshDoesNotReplaceRetainedSnapshot()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "yt-empty-refresh-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            typeof(DeezSpoTagSettingsService).GetField("_configFolder", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(settings, directory);
+            var file = Path.Combine(directory, "config.json");
+            File.WriteAllText(file, "{\"youTubeMusicCountry\":\"KE\",\"deezerLanguage\":\"sw\"}");
+            typeof(DeezSpoTagSettingsService).GetField("_settingsFilePath", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(settings, file);
+            using var handler = new Handler(); using var http = new HttpClient(handler); using var cache = new MemoryCache(new MemoryCacheOptions());
+            var controller = new YouTubeBrowseApiController(new YouTubeMusicSearchClient(http), settings, cache, NullLogger<YouTubeBrowseApiController>.Instance);
+
+            var first = await controller.LoadAsync("sections", null, CancellationToken.None);
+            Assert.True(first["sections"]!.AsArray().Any(section => (section?["items"] as JsonArray)?.Count > 0));
+
+            handler.Empty = true;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.LoadAsync("sections", null, CancellationToken.None, refresh: true));
+
+            var requests = handler.Bodies.Count;
+            var retained = await controller.LoadAsync("sections", null, CancellationToken.None);
+            Assert.Equal(requests, handler.Bodies.Count);
+            Assert.True(retained["sections"]!.AsArray().Any(section => (section?["items"] as JsonArray)?.Count > 0));
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
     public async Task BackgroundWorker_WarmsHomepageAndCategoriesAndStops()
     {
         var directory=Path.Combine(Path.GetTempPath(),"yt-worker-test-"+Guid.NewGuid());Directory.CreateDirectory(directory);
@@ -588,11 +645,13 @@ public sealed class YouTubeBrowseTest
     private sealed class Handler : HttpMessageHandler
     {
         public List<Uri> RequestUris { get; } = [];
-        public List<string> Bodies {get;}=[]; public bool Fail; public bool WrongChart;
+        public List<string> Bodies {get;}=[]; public bool Fail; public bool WrongChart; public bool Empty;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellationToken) {
             RequestUris.Add(request.RequestUri!);
             Bodies.Add(await request.Content!.ReadAsStringAsync(cancellationToken));
-            var payload=JsonNode.Parse(Fixture)!;
+            var payload=Empty
+                ? JsonNode.Parse("{\"contents\":{\"sectionListRenderer\":{\"contents\":[]}}}")!
+                : JsonNode.Parse(Fixture)!;
             using var body=JsonDocument.Parse(Bodies[^1]);
             if(body.RootElement.GetProperty("browseId").GetString()=="FEmusic_charts") {
                 var country=WrongChart ? "NO" : body.RootElement.GetProperty("formData").GetProperty("selectedValues")[0].GetString();

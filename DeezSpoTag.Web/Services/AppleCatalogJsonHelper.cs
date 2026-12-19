@@ -74,6 +74,33 @@ public static class AppleCatalogJsonHelper
         return output;
     }
 
+    /// <summary>
+    /// True when a mapped browse payload still contains something the homepage or the
+    /// category strip can render. The foreground controller and the background refresh
+    /// share this check so neither can cache a structurally valid but useless response.
+    /// </summary>
+    public static bool HasUsableBrowseContent(JsonElement root, bool categoriesOnly, bool homeOnly)
+    {
+        JsonArray sections;
+        try
+        {
+            sections = MapBrowseSections(root, categoriesOnly);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (!homeOnly)
+        {
+            return sections.Any(section => (section?["items"] as JsonArray)?.Count > 0);
+        }
+
+        return sections.Any(section =>
+            !string.IsNullOrEmpty(section?["role"]?.GetValue<string>())
+            && (section["items"] as JsonArray)?.Count > 0);
+    }
+
     private static JsonObject? MapBrowseItem(JsonElement item, bool category)
     {
         var descriptor = BrowseProperty(item, "contentDescriptor");

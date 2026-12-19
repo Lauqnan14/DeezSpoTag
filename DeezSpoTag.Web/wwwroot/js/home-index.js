@@ -52,7 +52,7 @@ let homeYouTubeBrowseStatus = 'loading';
 let homeAppleSections = [];
 let homeAppleStatus = 'loading';
 const homeAppleRefresh = {
-    intervalMs: 4 * 60 * 60 * 1000,
+    intervalMs: 8 * 60 * 60 * 1000,
     loadedAt: 0,
     retryAt: 0,
     inFlight: null,
@@ -1541,7 +1541,8 @@ async function loadHomeData() {
             void loadHomeCategories('apple', requestId);
             void loadHomeCategories('ytmusic', requestId);
             void loadAudiomackHome(requestId);
-            // Use the catalog cache on opening; explicit and scheduled refreshes revalidate it.
+            // Use the server snapshot on opening; only an explicit page refresh revalidates it.
+            // Scheduled refreshes also read the snapshot: the server worker owns freshness.
             void loadAppleHomeSections(requestId, refreshEnabled);
             void loadYouTubeHomeTrending(requestId);
             void loadYouTubeHomeSections(requestId);
@@ -1826,11 +1827,13 @@ function refreshAppleHomeSectionsIfDue() {
         scheduleAppleHomeRefresh();
         return;
     }
-    return loadAppleHomeSections(homeLoadRequestSeq, true);
+    // Do not force refresh=1 here: AppleBrowseRefreshHostedService owns server-side
+    // freshness, and an ordinary read returns the retained snapshot immediately.
+    return loadAppleHomeSections(homeLoadRequestSeq, false);
 }
 
 // A failure retry (retryAt) always comes before the next scheduled refresh; without a
-// pending retry the ordinary four-hour deadline applies.
+// pending retry the ordinary eight-hour deadline applies.
 function nextAppleHomeRefreshAt() {
     const retryAt = homeAppleRefresh.retryAt || 0;
     if (retryAt) return retryAt;
@@ -1840,8 +1843,14 @@ function nextAppleHomeRefreshAt() {
 function mountAppleHomeSectionsWithoutBase() {
     const container = document.getElementById('home-sections');
     if (!container || new URLSearchParams(globalThis.location.search).get('channel')) return;
-    if (!container.querySelector('#home-trending')) {
-        container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending">${renderHomeTrendingHeading('<div class="home-section-title">Trending Songs</div>')}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div></div>`);
+    const trendingMarkup = `${renderHomeTrendingHeading('<div class="home-section-title">Trending Songs</div>')}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div>`;
+    const existingTrending = container.querySelector('#home-trending');
+    if (existingTrending) {
+        // The provider shell may already be mounted with a loading placeholder: Apple's
+        // completion must replace it instead of leaving the placeholder stranded.
+        existingTrending.innerHTML = trendingMarkup;
+    } else {
+        container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending">${trendingMarkup}</div>`);
     }
     removeHomeProviderSections(container, '.home-apple-section');
     const appleRows = renderAppleHomeRows();

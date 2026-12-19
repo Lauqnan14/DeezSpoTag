@@ -145,24 +145,6 @@ public sealed class AppleBrowseApiController(
     /// </summary>
     private static Func<JsonDocument, bool> BrowseContentValidation(bool categoriesOnly, bool homeOnly)
     {
-        return document =>
-        {
-            JsonArray sections;
-            try
-            {
-                sections = AppleCatalogJsonHelper.MapBrowseSections(document.RootElement, categoriesOnly);
-            }
-            catch (JsonException)
-            {
-                return false;
-            }
-            if (!homeOnly)
-            {
-                return sections.Any(section => (section?["items"] as JsonArray)?.Count > 0);
-            }
-            return sections.Any(section =>
-                !string.IsNullOrEmpty(section?["role"]?.GetValue<string>())
-                && (section["items"] as JsonArray)?.Count > 0);
-        };
+        return document => AppleCatalogJsonHelper.HasUsableBrowseContent(document.RootElement, categoriesOnly, homeOnly);
     }
 }

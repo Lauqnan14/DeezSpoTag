@@ -16,6 +16,7 @@ using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Web.Services.LinkMapping;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -442,24 +443,177 @@ public sealed class AudiomackBrowseTest
     }}
     """;
 
-    private static AudiomackBrowseApiController CreateController(FakeAudiomackBackend backend, string deezerCountry = "GH")
+    private static DeezSpoTagSettingsService CreateSettings(string deezerCountry = "GH")
     {
-        var client = new AudiomackApiClient(
-            backend,
-            new AudiomackWebCredentialsProvider(backend, NullLogger<AudiomackWebCredentialsProvider>.Instance),
-            NullLogger<AudiomackApiClient>.Instance);
         var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
         var directory = Path.Combine(Path.GetTempPath(), "audiomack-browse-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
         var file = Path.Combine(directory, "config.json");
         File.WriteAllText(file, "{\"deezerCountry\":\"" + deezerCountry + "\"}");
         typeof(DeezSpoTagSettingsService).GetField("_settingsFilePath", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(settings, file);
-        return new AudiomackBrowseApiController(
-            client,
-            settings,
-            new MemoryCache(new MemoryCacheOptions()),
+        return settings;
+    }
+
+    private static AudiomackApiClient CreateClient(FakeAudiomackBackend backend) =>
+        new(backend,
+            new AudiomackWebCredentialsProvider(backend, NullLogger<AudiomackWebCredentialsProvider>.Instance),
+            NullLogger<AudiomackApiClient>.Instance);
+
+    private static AudiomackBrowseApiController CreateController(
+        FakeAudiomackBackend backend,
+        string deezerCountry = "GH",
+        IMemoryCache? cache = null) =>
+        new(CreateClient(backend),
+            CreateSettings(deezerCountry),
+            cache ?? new MemoryCache(new MemoryCacheOptions()),
             new StubIdentityResolver(),
             NullLogger<AudiomackBrowseApiController>.Instance);
+
+    [Fact]
+    public async Task HomepageSnapshotsRetainLastChartForOneDay()
+    {
+        AudiomackHomeBrowseRegistry.Clear();
+        var backend = new FakeAudiomackBackend();
+        var cache = new RecordingMemoryCache();
+        var controller = CreateController(backend, cache: cache);
+
+        await controller.Trending(null, CancellationToken.None);
+        Assert.Equal(TimeSpan.FromHours(24), cache.Entries["audiomack:browse:trending:GH"].Ttl);
+        await controller.TopPlaylists(null, CancellationToken.None);
+        Assert.Equal(TimeSpan.FromHours(24), cache.Entries["audiomack:browse:playlists:GH"].Ttl);
+        await controller.Categories(null, CancellationToken.None);
+        Assert.Equal(TimeSpan.FromHours(24), cache.Entries["audiomack:browse:hubs:GH"].Ttl);
+
+        // A failed explicit refresh must keep the retained chart readable.
+        backend.Fail = true;
+        var failed = await controller.Trending(null, CancellationToken.None, refresh: true);
+        Assert.Equal(502, Assert.IsAssignableFrom<ObjectResult>(failed).StatusCode);
+        var afterFailure = backend.Requests;
+        var retained = ReadPayload(await controller.Trending(null, CancellationToken.None));
+        Assert.Equal(afterFailure, backend.Requests);
+        Assert.True(retained.GetProperty("success").GetBoolean());
+    }
+
+    [Fact]
+    public async Task BackgroundWorker_WarmsHomepageAndCategoriesAndStops()
+    {
+        AudiomackHomeBrowseRegistry.Clear();
+        var backend = new FakeAudiomackBackend();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var settings = CreateSettings();
+        using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton(settings)
+            .AddSingleton(CreateClient(backend))
+            .AddSingleton<IMemoryCache>(cache)
+            .AddSingleton<ITrackIdentityResolver>(new StubIdentityResolver())
+            .AddSingleton<Microsoft.Extensions.Logging.ILogger<AudiomackBrowseApiController>>(NullLogger<AudiomackBrowseApiController>.Instance)
+            .BuildServiceProvider();
+        using var worker = new AudiomackBrowseRefreshHostedService(
+            services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+            NullLogger<AudiomackBrowseRefreshHostedService>.Instance);
+
+        await worker.StartAsync(CancellationToken.None);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!cache.TryGetValue("audiomack:browse:trending:GH", out _)
+            || !cache.TryGetValue("audiomack:browse:playlists:GH", out _)
+            || !cache.TryGetValue("audiomack:browse:hubs:GH", out _))
+        {
+            await Task.Delay(10, limit.Token);
+        }
+        await worker.StopAsync(limit.Token);
+
+        var controller = CreateController(backend, cache: cache);
+        var before = backend.Requests;
+        await controller.Trending(null, CancellationToken.None);
+        await controller.TopPlaylists(null, CancellationToken.None);
+        await controller.Categories(null, CancellationToken.None);
+        Assert.Equal(before, backend.Requests);
+    }
+
+    [Fact]
+    public async Task EmptyChartRefreshDoesNotReplaceRetainedChart()
+    {
+        AudiomackHomeBrowseRegistry.Clear();
+        var backend = new FakeAudiomackBackend();
+        var cache = new RecordingMemoryCache();
+        var controller = CreateController(backend, cache: cache);
+        await controller.Trending(null, CancellationToken.None);
+
+        backend.EmptyCharts = true;
+        var failed = await controller.Trending(null, CancellationToken.None, refresh: true);
+        Assert.Equal(502, Assert.IsAssignableFrom<ObjectResult>(failed).StatusCode);
+
+        var state = Assert.Single(AudiomackHomeBrowseRegistry.Snapshot(), item => item.CountryCode == "GH");
+        var now = DateTimeOffset.UtcNow;
+        Assert.False(state.TrendingSchedule.IsDue(now));
+        Assert.True(state.TrendingSchedule.IsDue(now.AddMinutes(1).AddSeconds(5)));
+
+        var afterFailure = backend.Requests;
+        var retained = ReadPayload(await controller.Trending(null, CancellationToken.None));
+        Assert.Equal(afterFailure, backend.Requests);
+        Assert.Equal(3, retained.GetProperty("sections")[0].GetProperty("items").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task ConcurrentExplicitRefreshesShareOneUpstreamFetch()
+    {
+        AudiomackHomeBrowseRegistry.Clear();
+        var backend = new FakeAudiomackBackend();
+        var controller = CreateController(backend, cache: new RecordingMemoryCache());
+        await controller.Trending(null, CancellationToken.None);
+        Assert.Equal(1, backend.ChartSongRequests);
+
+        backend.HoldChartSongs = true;
+        backend.ChartStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.ChartRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = controller.Trending(null, CancellationToken.None, refresh: true);
+        var second = controller.Trending(null, CancellationToken.None, refresh: true);
+        await backend.ChartStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        Assert.Equal(2, backend.ChartSongRequests);
+        backend.ChartRelease.TrySetResult();
+        var results = await Task.WhenAll(first, second);
+        Assert.All(results, result => Assert.Equal(200, Assert.IsAssignableFrom<ObjectResult>(result).StatusCode));
+        Assert.Equal(2, backend.ChartSongRequests);
+    }
+
+    [Fact]
+    public async Task TrackedTimezoneMarketIsRefreshedByBackgroundWorker()
+    {
+        AudiomackHomeBrowseRegistry.Clear();
+        var backend = new FakeAudiomackBackend();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var controller = CreateController(backend, cache: cache);
+        await controller.Trending("Africa/Lagos", CancellationToken.None);
+
+        var tracked = Assert.Single(AudiomackHomeBrowseRegistry.Snapshot(), item => item.CountryCode == "NG");
+        var now = DateTimeOffset.UtcNow;
+        Assert.False(tracked.TrendingSchedule.IsDue(now));
+        Assert.True(tracked.PlaylistsSchedule.IsDue(now));
+        Assert.True(tracked.CategoriesSchedule.IsDue(now));
+
+        var settings = CreateSettings();
+        using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton(settings)
+            .AddSingleton(CreateClient(backend))
+            .AddSingleton<IMemoryCache>(cache)
+            .AddSingleton<ITrackIdentityResolver>(new StubIdentityResolver())
+            .AddSingleton<Microsoft.Extensions.Logging.ILogger<AudiomackBrowseApiController>>(NullLogger<AudiomackBrowseApiController>.Instance)
+            .BuildServiceProvider();
+        using var worker = new AudiomackBrowseRefreshHostedService(
+            services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+            NullLogger<AudiomackBrowseRefreshHostedService>.Instance);
+
+        await worker.StartAsync(CancellationToken.None);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!cache.TryGetValue("audiomack:browse:playlists:NG", out _)
+            || !cache.TryGetValue("audiomack:browse:hubs:NG", out _))
+        {
+            await Task.Delay(10, limit.Token);
+        }
+        await worker.StopAsync(limit.Token);
+        Assert.True(cache.TryGetValue("audiomack:browse:playlists:NG", out _));
+        Assert.True(cache.TryGetValue("audiomack:browse:hubs:NG", out _));
     }
 
     private static JsonElement ReadPayload(IActionResult result)
@@ -492,10 +646,20 @@ public sealed class AudiomackBrowseTest
     {
         private const string DiscoveryHtml = "<html><body><script>window.env={};</script></body></html>";
 
+        public int Requests { get; private set; }
+        public int ChartSongRequests { get; private set; }
+        public bool Fail { get; set; }
+        public bool EmptyCharts { get; set; }
+        public bool HoldChartSongs { get; set; }
+        public TaskCompletionSource ChartStarted { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ChartRelease { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public HttpClient CreateClient(string name) => new(new RoutingHandler(this));
 
-        private HttpResponseMessage Respond(HttpRequestMessage request)
+        private async Task<HttpResponseMessage> RespondAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Requests++;
+            if (Fail) return new HttpResponseMessage(HttpStatusCode.BadGateway);
             var uri = request.RequestUri!;
             if (uri.Host.Equals("audiomack.com", StringComparison.OrdinalIgnoreCase))
             {
@@ -538,6 +702,13 @@ public sealed class AudiomackBrowseTest
             }
             if (segments.Length >= 4 && segments[1].Equals("chart", StringComparison.OrdinalIgnoreCase))
             {
+                if (!segments[2].Equals("playlists", StringComparison.OrdinalIgnoreCase))
+                {
+                    ChartSongRequests++;
+                    ChartStarted.TrySetResult();
+                    if (HoldChartSongs) await ChartRelease.Task.WaitAsync(cancellationToken);
+                    if (EmptyCharts) return Text("""{"results":[],"count":0}""");
+                }
                 return Text(segments[2].Equals("playlists", StringComparison.OrdinalIgnoreCase) ? ChartPlaylistsJson : ChartSongsJson);
             }
 
@@ -577,7 +748,7 @@ public sealed class AudiomackBrowseTest
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return Task.FromResult(_owner.Respond(request));
+                return _owner.RespondAsync(request, cancellationToken);
             }
         }
     }

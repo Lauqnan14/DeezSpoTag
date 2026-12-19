@@ -16,6 +16,7 @@ namespace DeezSpoTag.Web.Controllers.Api;
 public sealed class YouTubeBrowseApiController(YouTubeMusicSearchClient client, DeezSpoTagSettingsService settingsService, IMemoryCache cache, ILogger<YouTubeBrowseApiController> logger, IWebHostEnvironment? environment = null) : ControllerBase
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> BrowseRefreshGates = new();
+    private static readonly TimeSpan BrowseRetention = TimeSpan.FromHours(24);
     [HttpGet("categories")]
     public Task<IActionResult> Categories(CancellationToken cancellationToken) => RespondAsync("categories", null, cancellationToken);
     [HttpGet("sections")]
@@ -135,7 +136,7 @@ public sealed class YouTubeBrowseApiController(YouTubeMusicSearchClient client, 
                 && (!refresh || !ReferenceEquals(current, observed))) return JsonDocument.Parse(current);
             using var charts = await client.BrowseAsync("FEmusic_charts", country, language, null, cancellationToken, selection);
             var json = charts.RootElement.GetRawText();
-            cache.Set(key, json, TimeSpan.FromHours(4));
+            cache.Set(key, json, TimeSpan.FromHours(8));
             return JsonDocument.Parse(json);
         }
         finally { gate.Release(); }
@@ -165,7 +166,18 @@ public sealed class YouTubeBrowseApiController(YouTubeMusicSearchClient client, 
                 if (tracks.Count > 0) trendingSections.Add(new JsonObject { ["title"] = trending["title"]!.DeepClone(), ["role"] = "trending", ["items"] = tracks });
             }
             var trendingPayload = new JsonObject { ["success"] = true, ["country"] = country, ["language"] = language, ["sections"] = trendingSections };
-            cache.Set(key, trendingPayload.DeepClone(), TimeSpan.FromHours(4));
+            if (!HasUsableHomePayload(trendingPayload, page))
+            {
+                // Never replace a retained chart with an empty mapping. With no retained
+                // snapshot, return the empty payload without caching it so the sections
+                // composition (which embeds this chart) can still succeed on its own rows.
+                if (cache.TryGetValue(key, out JsonObject? retained) && retained is not null)
+                {
+                    return (JsonObject)retained.DeepClone();
+                }
+                return trendingPayload;
+            }
+            cache.Set(key, trendingPayload.DeepClone(), BrowseRetention);
             return trendingPayload;
         }
         using var document = await client.BrowseAsync(page == "categories" ? "FEmusic_moods_and_genres" : page == "sections" ? "FEmusic_explore" : page, country, language, parameters, cancellationToken);
@@ -192,8 +204,25 @@ public sealed class YouTubeBrowseApiController(YouTubeMusicSearchClient client, 
         var categories = new JsonArray();
         if (page == "categories") foreach (var item in sections.SelectMany(s => (s?["items"] as JsonArray) ?? [])) categories.Add(item!.DeepClone());
         var payload = new JsonObject { ["success"] = true, ["country"] = country, ["language"] = language, ["sections"] = sections, ["categories"] = categories };
-        cache.Set(key, payload.DeepClone(), page == "categories" ? TimeSpan.FromHours(24) : TimeSpan.FromHours(4));
+        if (!HasUsableHomePayload(payload, page) && page is "sections" or "categories")
+        {
+            throw new InvalidOperationException("YouTube Music browse response did not contain usable content.");
+        }
+        // Eight-hour freshness for homepage rows is owned by YouTubeBrowseRefreshHostedService;
+        // their cache keeps the last mapped snapshot for a day so a failed upstream refresh
+        // cannot empty the page. Other browse pages keep their short request-driven retention.
+        cache.Set(key, payload.DeepClone(), page is "sections" or "trending" or "categories" ? BrowseRetention : TimeSpan.FromHours(4));
         return payload;
+    }
+
+    private static bool HasUsableHomePayload(JsonObject payload, string page)
+    {
+        if (page == "categories")
+        {
+            return (payload["categories"] as JsonArray)?.Count > 0;
+        }
+
+        return (payload["sections"] as JsonArray)?.Any(section => (section?["items"] as JsonArray)?.Count > 0) == true;
     }
 
     private string[] MarketRegions(string country)
@@ -266,7 +295,7 @@ public sealed class YouTubeBrowseApiController(YouTubeMusicSearchClient client, 
                 source.Category + " " + source.Shelf["title"] + " " + item["title"] + " " + item["subtitle"], country, regions) == tier))))
                 if (!globalIds.Contains(item["browseId"]?.GetValue<string>() ?? item["id"]?.GetValue<string>())) Add(item);
         }
-        if (playlists.Count > 0) cache.Set(key, playlists.DeepClone(), TimeSpan.FromHours(4));
+        if (playlists.Count > 0) cache.Set(key, playlists.DeepClone(), TimeSpan.FromHours(8));
         return playlists;
     }
 

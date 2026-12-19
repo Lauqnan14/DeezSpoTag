@@ -481,7 +481,7 @@
                     </div>
                     <div class="form-group">
                         <label for="spotifyHomeFeedAutoRefreshHours">Auto-refresh interval (hours)</label>
-                        <input type="number" id="spotifyHomeFeedAutoRefreshHours" min="2" max="24" value="2">
+                        <input type="number" id="spotifyHomeFeedAutoRefreshHours" min="2" max="24" value="8">
                     </div>
                 </div>
 
@@ -4413,7 +4413,7 @@ function loadSettings(settings) {
     document.querySelectorAll('.discovery-spotlight-category').forEach(input => {
         input.checked = discoveryCategories.some(category => String(category).toLowerCase() === input.dataset.category);
     });
-    setFieldValue('spotifyHomeFeedAutoRefreshHours', settings.spotifyHomeFeedAutoRefreshHours ?? 2);
+    setFieldValue('spotifyHomeFeedAutoRefreshHours', settings.spotifyHomeFeedAutoRefreshHours ?? 8);
     setFieldValue('spotifyBrowseCacheMinutes', settings.spotifyBrowseCacheMinutes ?? 30);
     setFieldValue('spotifyArtistMetadataFetchBatchSize', settings.spotifyArtistMetadataFetchBatchSize ?? 25);
     setFieldValue('multisource-tidalQuality', settings.tidalQuality);
@@ -4789,7 +4789,7 @@ function collectFormData() {
         discoverySpotlightAutoRotate: getChecked('discoverySpotlightAutoRotate', baseSettings.discoverySpotlightAutoRotate ?? true),
         discoverySpotlightRotationSeconds: Math.min(60, Math.max(5, getNumber('discoverySpotlightRotationSeconds', baseSettings.discoverySpotlightRotationSeconds ?? 15))),
         discoverySpotlightCategories: [...document.querySelectorAll('.discovery-spotlight-category:checked')].map(input => input.dataset.category),
-        spotifyHomeFeedAutoRefreshHours: getNumber('spotifyHomeFeedAutoRefreshHours', baseSettings.spotifyHomeFeedAutoRefreshHours ?? 2),
+        spotifyHomeFeedAutoRefreshHours: getNumber('spotifyHomeFeedAutoRefreshHours', baseSettings.spotifyHomeFeedAutoRefreshHours ?? 8),
         spotifyBrowseCacheMinutes: getNumber('spotifyBrowseCacheMinutes', baseSettings.spotifyBrowseCacheMinutes ?? 30),
         spotifyArtistMetadataFetchBatchSize: getNumber('spotifyArtistMetadataFetchBatchSize', baseSettings.spotifyArtistMetadataFetchBatchSize ?? 25),
         tidalQuality: getValue('multisource-tidalQuality', baseSettings.tidalQuality || 'HI_RES_LOSSLESS'),

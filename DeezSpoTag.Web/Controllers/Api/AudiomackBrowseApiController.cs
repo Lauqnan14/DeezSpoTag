@@ -28,20 +28,21 @@ public sealed class AudiomackBrowseApiController(
     ILogger<AudiomackBrowseApiController> logger) : ControllerBase
 {
     private static readonly TimeSpan BrowseCacheTtl = TimeSpan.FromMinutes(30);
+    // Homepage rows keep their last good snapshot for a day; the eight-hour freshness is
+    // owned by AudiomackBrowseRefreshHostedService so a failed upstream refresh cannot empty
+    // the homepage.
+    private static readonly TimeSpan HomeBrowseRetention = TimeSpan.FromHours(24);
     private static readonly TimeSpan TracklistCacheTtl = TimeSpan.FromMinutes(15);
     private static readonly Regex NumericIdRegex = new("^[0-9]+$", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> BrowseRefreshGates = new();
 
     [HttpGet("browse/trending")]
-    public async Task<IActionResult> Trending([FromQuery] string? timeZone, CancellationToken cancellationToken)
+    public async Task<IActionResult> Trending([FromQuery] string? timeZone, CancellationToken cancellationToken, [FromQuery] bool refresh = false)
     {
         var market = ResolveMarket(timeZone);
         try
         {
-            var songs = await GetOrCreateAsync(
-                $"audiomack:browse:trending:{market.CountryCode}",
-                BrowseCacheTtl,
-                ct => audiomackClient.GetChartSongsAsync(null, market.CountryCode, 20, ct),
-                cancellationToken).ConfigureAwait(false);
+            var songs = await LoadHomeTrendingAsync(market.CountryCode, cancellationToken, refresh).ConfigureAwait(false);
             return Ok(new
             {
                 success = true,
@@ -69,16 +70,12 @@ public sealed class AudiomackBrowseApiController(
     }
 
     [HttpGet("browse/playlists")]
-    public async Task<IActionResult> TopPlaylists([FromQuery] string? timeZone, CancellationToken cancellationToken)
+    public async Task<IActionResult> TopPlaylists([FromQuery] string? timeZone, CancellationToken cancellationToken, [FromQuery] bool refresh = false)
     {
         var market = ResolveMarket(timeZone);
         try
         {
-            var playlists = await GetOrCreateAsync(
-                $"audiomack:browse:playlists:{market.CountryCode}",
-                BrowseCacheTtl,
-                ct => audiomackClient.GetChartPlaylistsAsync(null, market.CountryCode, 12, ct),
-                cancellationToken).ConfigureAwait(false);
+            var playlists = await LoadHomePlaylistsAsync(market.CountryCode, cancellationToken, refresh).ConfigureAwait(false);
             return Ok(new
             {
                 success = true,
@@ -106,16 +103,12 @@ public sealed class AudiomackBrowseApiController(
     }
 
     [HttpGet("browse/categories")]
-    public async Task<IActionResult> Categories([FromQuery] string? timeZone, CancellationToken cancellationToken)
+    public async Task<IActionResult> Categories([FromQuery] string? timeZone, CancellationToken cancellationToken, [FromQuery] bool refresh = false)
     {
         var market = ResolveMarket(timeZone);
         try
         {
-            var hubs = await GetOrCreateAsync(
-                $"audiomack:browse:hubs:{market.CountryCode}",
-                BrowseCacheTtl,
-                ct => audiomackClient.GetBrowseHubsAsync(market.CountryCode, ct),
-                cancellationToken).ConfigureAwait(false);
+            var hubs = await LoadHomeCategoriesAsync(market.CountryCode, cancellationToken, refresh).ConfigureAwait(false);
             var categories = hubs.Select(hub => new
             {
                 id = hub.Id,
@@ -623,21 +616,138 @@ public sealed class AudiomackBrowseApiController(
         string key,
         TimeSpan ttl,
         Func<CancellationToken, Task<T>> factory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool refresh = false,
+        Func<T, bool>? validateResult = null,
+        Action? onFetched = null)
     {
-        if (cache.TryGetValue(key, out T? cached) && cached is not null)
+        bool IsUsable(T? value) => value is not null && (validateResult is null || validateResult(value));
+
+        cache.TryGetValue(key, out T? observed);
+        if (!refresh && IsUsable(observed))
         {
-            return cached;
+            return observed!;
         }
 
-        var created = await factory(cancellationToken).ConfigureAwait(false);
-        if (created is not null)
+        // One upstream fetch per cache key even when several tabs or the refresh worker
+        // arrive together. A failed refresh leaves the retained snapshot untouched.
+        var gate = BrowseRefreshGates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
+            // Another caller may already have refreshed while this one waited for the gate.
+            if (cache.TryGetValue(key, out T? current)
+                && IsUsable(current)
+                && (!refresh || !ReferenceEquals(current, observed)))
+            {
+                return current!;
+            }
+
+            if (current is not null && !IsUsable(current))
+            {
+                cache.Remove(key);
+            }
+
+            var created = await factory(cancellationToken).ConfigureAwait(false);
+            if (created is null || !IsUsable(created))
+            {
+                if (validateResult is not null)
+                {
+                    throw new InvalidOperationException("Audiomack browse response did not contain usable content.");
+                }
+                return created;
+            }
+
+            onFetched?.Invoke();
             cache.Set(key, created, new MemoryCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl });
+            return created;
         }
-
-        return created;
+        finally { gate.Release(); }
     }
+
+    private async Task<IReadOnlyList<AudiomackSongCandidate>> LoadHomeTrendingAsync(
+        string countryCode,
+        CancellationToken cancellationToken,
+        bool refresh)
+    {
+        var marketState = AudiomackHomeBrowseRegistry.Track(countryCode);
+        try
+        {
+            return await GetOrCreateAsync(
+                $"audiomack:browse:trending:{countryCode}",
+                HomeBrowseRetention,
+                ct => audiomackClient.GetChartSongsAsync(null, countryCode, 20, ct),
+                cancellationToken,
+                refresh,
+                songs => songs.Count > 0,
+                () => marketState.TrendingSchedule.MarkSucceeded(DateTimeOffset.UtcNow)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            marketState.TrendingSchedule.MarkFailed(DateTimeOffset.UtcNow);
+            throw;
+        }
+    }
+
+    private async Task<IReadOnlyList<AudiomackPlaylistCandidate>> LoadHomePlaylistsAsync(
+        string countryCode,
+        CancellationToken cancellationToken,
+        bool refresh)
+    {
+        var marketState = AudiomackHomeBrowseRegistry.Track(countryCode);
+        try
+        {
+            return await GetOrCreateAsync(
+                $"audiomack:browse:playlists:{countryCode}",
+                HomeBrowseRetention,
+                ct => audiomackClient.GetChartPlaylistsAsync(null, countryCode, 12, ct),
+                cancellationToken,
+                refresh,
+                playlists => playlists.Count > 0,
+                () => marketState.PlaylistsSchedule.MarkSucceeded(DateTimeOffset.UtcNow)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            marketState.PlaylistsSchedule.MarkFailed(DateTimeOffset.UtcNow);
+            throw;
+        }
+    }
+
+    private async Task<IReadOnlyList<AudiomackHubTile>> LoadHomeCategoriesAsync(
+        string countryCode,
+        CancellationToken cancellationToken,
+        bool refresh)
+    {
+        var marketState = AudiomackHomeBrowseRegistry.Track(countryCode);
+        try
+        {
+            return await GetOrCreateAsync(
+                $"audiomack:browse:hubs:{countryCode}",
+                HomeBrowseRetention,
+                ct => audiomackClient.GetBrowseHubsAsync(countryCode, ct),
+                cancellationToken,
+                refresh,
+                hubs => hubs.Count > 0,
+                () => marketState.CategoriesSchedule.MarkSucceeded(DateTimeOffset.UtcNow)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch
+        {
+            marketState.CategoriesSchedule.MarkFailed(DateTimeOffset.UtcNow);
+            throw;
+        }
+    }
+
+    internal async Task RefreshHomeTrendingAsync(string countryCode, CancellationToken cancellationToken)
+        => await LoadHomeTrendingAsync(countryCode, cancellationToken, refresh: true).ConfigureAwait(false);
+
+    internal async Task RefreshHomePlaylistsAsync(string countryCode, CancellationToken cancellationToken)
+        => await LoadHomePlaylistsAsync(countryCode, cancellationToken, refresh: true).ConfigureAwait(false);
+
+    internal async Task RefreshHomeCategoriesAsync(string countryCode, CancellationToken cancellationToken)
+        => await LoadHomeCategoriesAsync(countryCode, cancellationToken, refresh: true).ConfigureAwait(false);
 
     private static string? NormalizeQueryValue(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

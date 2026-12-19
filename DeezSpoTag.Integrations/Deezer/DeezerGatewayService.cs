@@ -52,9 +52,9 @@ public sealed class DeezerGatewayService : IDisposable
         return _clientProxy ?? throw new InvalidOperationException(SessionManagerNotSetMessage);
     }
 
-    private async Task<T> ApiCallAsync<T>(string method, object? args = null, Dictionary<string, object>? parameters = null) where T : class
+    private async Task<T> ApiCallAsync<T>(string method, object? args = null, Dictionary<string, object>? parameters = null, CancellationToken cancellationToken = default) where T : class
     {
-        return await RequireSessionManager().GatewayApiCallAsync<T>(method, args, parameters);
+        return await RequireSessionManager().GatewayApiCallAsync<T>(method, args, parameters, cancellationToken);
     }
 
     private string GetLanguage(string fallback = "en")
@@ -262,7 +262,7 @@ public sealed class DeezerGatewayService : IDisposable
         return await RequireClientProxy().GwSearchAsync(query, index, limit, suggest, artistSuggest, topTracks);
     }
 
-    public async Task<JObject> GetHomePageAsync(string language = "en")
+    public async Task<JObject> GetHomePageAsync(string language = "en", CancellationToken cancellationToken = default)
     {
         language = GetLanguage(language);
         var payload = BuildHomePageGatewayPayload("home", language);
@@ -273,10 +273,10 @@ public sealed class DeezerGatewayService : IDisposable
             ["gateway_input"] = gatewayInput
         };
 
-        return await ApiCallAsync<JObject>("page.get", new { }, parameters);
+        return await ApiCallAsync<JObject>("page.get", new { }, parameters, cancellationToken);
     }
 
-    public async Task<JObject> GetChannelPageAsync(string target, string language = "en")
+    public async Task<JObject> GetChannelPageAsync(string target, string language = "en", CancellationToken cancellationToken = default)
     {
         language = GetLanguage(language);
         var payload = BuildHomePageGatewayPayload(target, language);
@@ -287,7 +287,7 @@ public sealed class DeezerGatewayService : IDisposable
             ["gateway_input"] = gatewayInput
         };
 
-        return await ApiCallAsync<JObject>("page.get", new { }, parameters);
+        return await ApiCallAsync<JObject>("page.get", new { }, parameters, cancellationToken);
     }
 
     private static object BuildHomePageGatewayPayload(string page, string language)

@@ -100,7 +100,14 @@ namespace DeezSpoTag.Web.Controllers
         private static readonly TimeSpan TracklistCacheFallbackWindow = TimeSpan.FromDays(7);
         private static readonly object HomeCacheLock = new();
         private static readonly Dictionary<string, (DateTimeOffset Stamp, object Payload)> HomeCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly TimeSpan HomeCacheTtl = TimeSpan.FromMinutes(20);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> HomeRefreshGates = new(StringComparer.OrdinalIgnoreCase);
+        // Eight-hour freshness is owned by HomeCacheRefreshHostedService; the cache keeps the
+        // last good payload for a day so a failed refresh cannot empty the homepage.
+        private static readonly TimeSpan HomeCacheFreshFor = TimeSpan.FromHours(8);
+        private static readonly TimeSpan HomeCacheTtl = TimeSpan.FromHours(24);
+        private static readonly TimeSpan HomeChannelCacheTtl = TimeSpan.FromMinutes(20);
+
+        internal static HomeCacheRefreshRegistry HomeRefreshRegistry { get; } = new();
         private static readonly string[] PersonalHomeSectionKeywords =
         {
             "playlists you love",
@@ -811,41 +818,117 @@ namespace DeezSpoTag.Web.Controllers
         }
 
         [HttpGet("home")]
-        public async Task<IActionResult> GetHome([FromQuery] string? channel = null, [FromQuery] string? raw = null, [FromQuery] string? refresh = null, [FromQuery] string? timeZone = null)
+        public Task<IActionResult> GetHome([FromQuery] string? channel = null, [FromQuery] string? raw = null, [FromQuery] string? refresh = null, [FromQuery] string? timeZone = null)
+            => GetHomeCore(channel, IsTruthyQueryFlag(raw), IsTruthyQueryFlag(refresh), timeZone,
+                ResolveHomeCacheScope(), HttpContext.RequestAborted);
+
+        /// <summary>
+        /// Shared by the HTTP endpoint and the background refresh worker so both paths use
+        /// one cache contract. The scope is explicit because a background refresh has no User
+        /// or connection to derive it from.
+        /// </summary>
+        private async Task<IActionResult> GetHomeCore(
+            string? channel,
+            bool rawEnabled,
+            bool refreshEnabled,
+            string? timeZone,
+            string cacheScope,
+            CancellationToken cancellationToken,
+            bool trackScope = true)
         {
+            channel = NormalizeHomeChannel(channel);
+            var cacheKey = GetHomeCacheKey(channel, cacheScope, timeZone);
+            if (trackScope && !rawEnabled && string.IsNullOrWhiteSpace(channel))
+            {
+                // Recently used scopes stay warm every eight hours, even with no page open.
+                HomeRefreshRegistry.Touch(new HomeCacheRefreshRequest(cacheKey, timeZone, cacheScope));
+            }
+
             try
             {
-                var rawEnabled = IsTruthyQueryFlag(raw);
-                var refreshEnabled = IsTruthyQueryFlag(refresh);
-                channel = NormalizeHomeChannel(channel);
-                var cacheScope = ResolveHomeCacheScope();
-                var cacheKey = GetHomeCacheKey(channel, cacheScope, timeZone);
                 var allowCache = HomeCacheEnabled;
-
                 var cachedResult = ResolveHomeCacheResult(cacheKey, allowCache, rawEnabled, refreshEnabled, channel);
                 if (cachedResult != null)
                 {
                     return Ok(cachedResult);
                 }
 
-                var deezerLanguage = ResolveDeezerLanguage();
-                var page = await FetchHomePageAsync(channel, deezerLanguage);
-
-                if (rawEnabled)
+                var hasObserved = TryGetHomeCacheEntry(cacheKey, out var observedStamp, out var observedPayload);
+                var gate = HomeRefreshGates.GetOrAdd(cacheKey, _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(cancellationToken);
+                try
                 {
-                    return Content(page.ToString(Newtonsoft.Json.Formatting.None), ApplicationJsonContentType);
-                }
+                    // Another request may have filled the cache while this one waited.
+                    if (!refreshEnabled)
+                    {
+                        var afterWait = ResolveHomeCacheResult(cacheKey, allowCache, rawEnabled, refreshEnabled: false, channel);
+                        if (afterWait != null)
+                        {
+                            return Ok(afterWait);
+                        }
+                    }
+                    else if (TryGetHomeCacheEntry(cacheKey, out var currentStamp, out var currentPayload)
+                        && (!hasObserved || currentStamp != observedStamp || !ReferenceEquals(currentPayload, observedPayload))
+                        && TryGetHomeCachePayload(cacheKey, channel, out var refreshedPayload))
+                    {
+                        // An overlapping refresh already replaced the snapshot this caller saw.
+                        return Ok(refreshedPayload);
+                    }
 
-                var result = await MapHomePageAsync(page, HttpContext.RequestAborted);
-                StoreHomeCacheResult(cacheKey, allowCache, result);
-                return Ok(result);
+                    var deezerLanguage = ResolveDeezerLanguage();
+                    var page = await FetchHomePageAsync(channel, deezerLanguage, cancellationToken);
+
+                    if (rawEnabled)
+                    {
+                        return Content(page.ToString(Newtonsoft.Json.Formatting.None), ApplicationJsonContentType);
+                    }
+
+                    var result = await MapHomePageAsync(page, cancellationToken);
+                    if (string.IsNullOrWhiteSpace(channel) && ExtractHomeSections(result).Count == 0)
+                    {
+                        // Do not let an empty upstream mapping replace the last good homepage.
+                        throw new InvalidOperationException("Deezer home response did not contain usable content.");
+                    }
+                    StoreHomeCacheResult(cacheKey, allowCache, result);
+                    return Ok(result);
+                }
+                finally { gate.Release(); }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Error fetching home data");
-                return Ok(BuildHomeSectionsResponse());
+                // A failed refresh must return the retained snapshot instead of replacing it.
+                return TryGetHomeCachePayload(cacheKey, channel, out var retained)
+                    ? Ok(retained)
+                    : Ok(BuildHomeSectionsResponse());
             }
         }
+
+        /// <summary>Background entry point: revalidates one tracked homepage scope.</summary>
+        internal Task<IActionResult> RefreshHomeCacheAsync(HomeCacheRefreshRequest request, CancellationToken cancellationToken)
+            => GetHomeCore(channel: null, rawEnabled: false, refreshEnabled: true, request.TimeZone, request.CacheScope, cancellationToken, trackScope: false);
+
+        // Only the main homepage gets the one-day retention and background refresh;
+        // channel pages keep their short request-driven cache.
+        private static TimeSpan HomeCacheTtlFor(string? channel) =>
+            string.IsNullOrWhiteSpace(channel) ? HomeCacheTtl : HomeChannelCacheTtl;
+
+        internal static bool TryGetHomeCacheAge(string cacheKey, out TimeSpan age)
+        {
+            lock (HomeCacheLock)
+            {
+                if (HomeCache.TryGetValue(cacheKey, out var cached)
+                    && DateTimeOffset.UtcNow - cached.Stamp <= HomeCacheTtl)
+                {
+                    age = DateTimeOffset.UtcNow - cached.Stamp;
+                    return true;
+                }
+            }
+            age = default;
+            return false;
+        }
+
+        internal static TimeSpan HomeFreshFor => HomeCacheFreshFor;
 
         private static bool IsTruthyQueryFlag(string? value) =>
             string.Equals(value, "1", StringComparison.OrdinalIgnoreCase)
@@ -932,25 +1015,17 @@ namespace DeezSpoTag.Web.Controllers
             bool refreshEnabled,
             string? channel)
         {
-            if (rawEnabled || !allowCache)
+            if (rawEnabled || !allowCache || refreshEnabled)
             {
-                return null;
-            }
-
-            if (refreshEnabled)
-            {
-                lock (HomeCacheLock)
-                {
-                    HomeCache.Remove(cacheKey);
-                }
-
+                // Explicit refresh bypasses the snapshot without deleting it, so a failed
+                // refresh still leaves the last good payload available.
                 return null;
             }
 
             lock (HomeCacheLock)
             {
                 if (HomeCache.TryGetValue(cacheKey, out var cached)
-                    && DateTimeOffset.UtcNow - cached.Stamp <= HomeCacheTtl)
+                    && DateTimeOffset.UtcNow - cached.Stamp <= HomeCacheTtlFor(channel))
                 {
                     if (string.IsNullOrWhiteSpace(channel) &&
                         HomeResponseContainsSpotifySection(cached.Payload) &&
@@ -965,6 +1040,37 @@ namespace DeezSpoTag.Web.Controllers
             }
 
             return null;
+        }
+
+        private static bool TryGetHomeCacheEntry(string cacheKey, out DateTimeOffset stamp, out object payload)
+        {
+            lock (HomeCacheLock)
+            {
+                if (HomeCache.TryGetValue(cacheKey, out var cached))
+                {
+                    stamp = cached.Stamp;
+                    payload = cached.Payload;
+                    return true;
+                }
+            }
+            stamp = default;
+            payload = null!;
+            return false;
+        }
+
+        private static bool TryGetHomeCachePayload(string cacheKey, string? channel, out object payload)
+        {
+            lock (HomeCacheLock)
+            {
+                if (HomeCache.TryGetValue(cacheKey, out var cached)
+                    && DateTimeOffset.UtcNow - cached.Stamp <= HomeCacheTtlFor(channel))
+                {
+                    payload = cached.Payload;
+                    return true;
+                }
+            }
+            payload = null!;
+            return false;
         }
 
         private static bool HomeResponseContainsSection(object value, string title)
@@ -987,10 +1093,10 @@ namespace DeezSpoTag.Web.Controllers
                 : settings.DeezerLanguage.Trim();
         }
 
-        private Task<JObject> FetchHomePageAsync(string? channel, string deezerLanguage) =>
+        private Task<JObject> FetchHomePageAsync(string? channel, string deezerLanguage, CancellationToken cancellationToken = default) =>
             string.IsNullOrWhiteSpace(channel)
-                ? _deezerGatewayService.GetHomePageAsync(deezerLanguage)
-                : _deezerGatewayService.GetChannelPageAsync(channel.Trim(), deezerLanguage);
+                ? _deezerGatewayService.GetHomePageAsync(deezerLanguage, cancellationToken)
+                : _deezerGatewayService.GetChannelPageAsync(channel.Trim(), deezerLanguage, cancellationToken);
 
         private static void StoreHomeCacheResult(string cacheKey, bool allowCache, object result)
         {

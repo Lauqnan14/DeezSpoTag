@@ -32,7 +32,7 @@ public sealed class DiscoverySpotlightService
     // re-serves this cache until it expires. Between midnight and 06:00
     // local time the hero does not update at all: the last cached generation
     // keeps being served and no rebuild is scheduled.
-    internal static readonly TimeSpan CacheTtl = TimeSpan.FromHours(4);
+    internal static readonly TimeSpan CacheTtl = TimeSpan.FromHours(8);
     internal static readonly TimeOnly QuietHoursStart = new(0, 0);
     internal static readonly TimeOnly QuietHoursEnd = new(6, 0);
     private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(30);

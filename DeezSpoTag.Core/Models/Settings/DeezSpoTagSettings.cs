@@ -273,7 +273,7 @@ public class DeezSpoTagSettings
     public string SpotifyPlaylistTrackSource { get; set; } = "pathfinder";
     public bool SpotifyHomeFeedCacheEnabled { get; set; } = true;
     public bool SpotifyHomeFeedAutoRefreshEnabled { get; set; } = true;
-    public int SpotifyHomeFeedAutoRefreshHours { get; set; } = 2;
+    public int SpotifyHomeFeedAutoRefreshHours { get; set; } = 8;
     public int SpotifyBrowseCacheMinutes { get; set; } = 30;
 
     // Discovery Spotlight (homepage hero). Soundtrack eligibility is NOT

@@ -1845,6 +1845,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Apple.AppleMusicCatalogService>();
         services.AddHostedService<DeezSpoTag.Web.Services.AppleBrowseRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.YouTubeBrowseRefreshHostedService>();
+        services.AddHostedService<DeezSpoTag.Web.Services.Audiomack.AudiomackBrowseRefreshHostedService>();
+        services.AddHostedService<DeezSpoTag.Web.Services.HomeCacheRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoverySpotlightRefreshHostedService>();
         // PublicSessionRefreshHostedService (background public-API session keep-alive) is
         // deliberately not registered: silent renewal kept the local session file alive

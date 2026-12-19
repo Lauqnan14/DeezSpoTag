@@ -171,9 +171,9 @@ public sealed class DiscoverySpotlightServiceTest
     }
 
     [Fact]
-    public void HeroCandidatesShareOneFourHourCachePeriod()
+    public void HeroCandidatesShareOneEightHourCachePeriod()
     {
-        Assert.Equal(TimeSpan.FromHours(4), DiscoverySpotlightService.CacheTtl);
+        Assert.Equal(TimeSpan.FromHours(8), DiscoverySpotlightService.CacheTtl);
     }
 
     [Fact]

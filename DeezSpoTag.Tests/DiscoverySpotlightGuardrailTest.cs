@@ -1403,7 +1403,7 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.Contains("SelectDailyPlaylistStation", service, StringComparison.Ordinal);
         Assert.Contains("today's complete playlist", service, StringComparison.Ordinal);
         Assert.Contains("Open today's playlist", service, StringComparison.Ordinal);
-        Assert.Contains("TimeSpan.FromHours(4)", service, StringComparison.Ordinal);
+        Assert.Contains("TimeSpan.FromHours(8)", service, StringComparison.Ordinal);
         Assert.Contains("IsQuietHours", service, StringComparison.Ordinal);
         Assert.Contains("Random.Shared.Next()", service, StringComparison.Ordinal);
         Assert.Contains("rotationSeed", service, StringComparison.Ordinal);
