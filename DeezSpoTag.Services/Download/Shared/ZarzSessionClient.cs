@@ -532,15 +532,10 @@ public sealed class ZarzSessionClient
             options.ChallengePath,
             installId,
             publicAppBaseUrl);
-        // Upstream Mornye bootstrap only treats the response as a session when it
-        // carries credentials AND an expiry string (Bootstrap::Session). A credential
-        // pair without expiry would be stored as never-refresh-due (NeedsRefreshAt
-        // requires an expiry) and then die server-side at its real TTL as
-        // SESSION_INVALID in the middle of a download batch. Require the expiry
-        // string exactly like the exchange path; otherwise fall through to the
-        // challenge path without persisting those credentials.
-        var hasBootstrapSession = response.IsSuccessStatusCode && record.IsUsable
-            && !string.IsNullOrWhiteSpace(payload?.ExpiresAt);
+        // Pre-acb190bae session policy: issued credentials with an omitted expiry
+        // have an unknown deadline. Preserve them without inventing a local TTL;
+        // a known expiry and definitive gateway rejections remain authoritative.
+        var hasBootstrapSession = response.IsSuccessStatusCode && record.IsUsable;
         // Background callers have no trusted web origin. An ID-only challenge is still
         // a valid verification requirement, not a malformed bootstrap. Save only the
         // install identity; interactive verification will mint a callback-bound URL.
@@ -617,22 +612,14 @@ public sealed class ZarzSessionClient
             throw new InvalidOperationException(BuildFailure($"{options.ProviderName} session refresh", response, body));
         }
         var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        // A refresh without a parseable expiry must not be saved as a successful renewal:
-        // falling back to the current (near-term) expiry would keep the session
-        // refresh-due forever and then let it lapse mid-batch. Fail the refresh instead;
-        // the coordinator keeps the still-usable session for this tick and retries.
-        var refreshedExpiry = ParseExpiry(refreshed?.ExpiresAt);
-        if (refreshedExpiry is null)
-        {
-            throw new InvalidOperationException($"{options.ProviderName} session refresh did not return an expiry.");
-        }
-
+        // Pre-acb190bae on-demand refresh: an omitted replacement expiry retains
+        // the saved deadline while any returned credentials are still applied.
         return new ZarzSignedSession
         {
             InstallId = current.InstallId,
             SessionId = string.IsNullOrWhiteSpace(refreshed?.SessionId) ? current.SessionId : refreshed.SessionId,
             SessionSecret = string.IsNullOrWhiteSpace(refreshed?.SessionSecret) ? current.SessionSecret : refreshed.SessionSecret,
-            ExpiresAt = refreshedExpiry
+            ExpiresAt = ParseExpiry(refreshed?.ExpiresAt) ?? current.ExpiresAt
         };
     }
 

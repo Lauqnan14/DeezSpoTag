@@ -389,11 +389,10 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
     [Theory]
     [MemberData(nameof(Providers))]
-    public async Task RefreshResponseWithoutExpiry_IsRejectedInsteadOfKeepingStaleExpiry(string provider)
+    public async Task RefreshResponseWithoutExpiry_RetainsSavedExpiryAndAcceptsReturnedCredentials(string provider)
     {
-        // A refresh that returns credentials without a parseable expiry must fail rather
-        // than be saved as a renewal carrying the old near-term expiry (which would stay
-        // refresh-due forever and then lapse mid-batch anyway).
+        // Requested pre-acb190bae contract: a successful response can rotate the
+        // credentials without replacing the saved expiration boundary.
         Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
         var coordinator = NewCoordinator();
         await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
@@ -404,10 +403,13 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             coordinator);
         var current = ReadSession(provider)!;
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            client.RefreshSessionAsync(current.Copy(), CancellationToken.None));
+        var refreshed = await client.RefreshSessionAsync(current.Copy(), CancellationToken.None);
 
-        Assert.Contains("did not return an expiry", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(current.ExpiresAt, refreshed.ExpiresAt);
+        Assert.Equal(current.InstallId, refreshed.InstallId);
+        Assert.Equal("session-refreshed", refreshed.SessionId);
+        Assert.Equal("secret-refreshed", refreshed.SessionSecret);
+        Assert.Equal(current.SessionId, ReadSession(provider)!.SessionId);
         Assert.Equal(1, handler.Calls);
     }
 

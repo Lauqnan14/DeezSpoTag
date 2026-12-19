@@ -19,20 +19,26 @@ namespace DeezSpoTag.Tests;
 public sealed class ZarzBootstrapRetryTest
 {
     [Theory]
-    [InlineData(HttpStatusCode.OK)]
-    [InlineData(HttpStatusCode.PreconditionRequired)]
-    public async Task Bootstrap_BackgroundChallengeWithoutCallback_IsNotAMissingChallenge(HttpStatusCode status)
+    [InlineData(HttpStatusCode.OK, false)]
+    [InlineData(HttpStatusCode.PreconditionRequired, false)]
+    [InlineData(HttpStatusCode.OK, true)]
+    [InlineData(HttpStatusCode.PreconditionRequired, true)]
+    public async Task Bootstrap_BackgroundChallengeWithoutCallback_PreservesHistoricalSuccessfulCredentials(
+        HttpStatusCode status, bool hasCredentials)
     {
+        var credentials = hasCredentials ? ",\"session_id\":\"fixture-id\",\"session_secret\":\"fixture-secret\"" : "";
         var handler = new QueueHandler(Json(
-            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"private-challenge","session_id":"untrusted-id","session_secret":"private-secret"}""",
+            $$"""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"private-challenge"{{credentials}}}""",
             status));
         var result = await CreateClient(handler).BootstrapSessionAsync(
             new ZarzSignedSession { InstallId = "existing-install" }, null, CancellationToken.None);
 
-        Assert.False(result.Session.IsUsable);
+        var accepted = status == HttpStatusCode.OK && hasCredentials;
+        Assert.Equal(accepted, result.Session.IsUsable);
         Assert.Equal("existing-install", result.Session.InstallId);
-        Assert.Empty(result.Session.SessionId);
-        Assert.Empty(result.Session.SessionSecret);
+        Assert.Equal(accepted ? "fixture-id" : "", result.Session.SessionId);
+        Assert.Equal(accepted ? "fixture-secret" : "", result.Session.SessionSecret);
+        Assert.Null(result.Session.ExpiresAt);
         Assert.Null(result.VerificationUrl);
         Assert.Equal(1, handler.Calls);
     }
@@ -124,23 +130,26 @@ public sealed class ZarzBootstrapRetryTest
     }
 
     [Fact]
-    public async Task Bootstrap_CredentialsWithoutExpiryAndNoChallenge_ThrowsInsteadOfAcceptingNeverRefreshDueSession()
+    public async Task Bootstrap_CredentialsWithoutExpiryAndNoChallenge_PreservesUnknownExpiry()
     {
-        // Upstream Mornye bootstrap requires id+secret+expiry for a session. Accepting
-        // a no-expiry credential pair stores a session that never becomes refresh-due
-        // and dies server-side at its real TTL during a later download batch.
+        // Restore the pre-acb190bae contract: omitted expiry is unknown, not an
+        // invented local expiration or a reason to discard issued credentials.
         var handler = new QueueHandler(
             Json("""{"session_id":"session-noexpiry","session_secret":"secret-noexpiry"}"""));
         var client = CreateClient(handler);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            client.BootstrapSessionAsync(null, "https://app.example", CancellationToken.None));
+        var result = await client.BootstrapSessionAsync(null, "https://app.example", CancellationToken.None);
 
-        Assert.Contains("did not return a verification challenge", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("session-noexpiry", result.Session.SessionId);
+        Assert.Equal("secret-noexpiry", result.Session.SessionSecret);
+        Assert.True(result.Session.IsUsable);
+        Assert.Null(result.Session.ExpiresAt);
+        Assert.Null(result.VerificationUrl);
+        Assert.Equal(1, handler.Calls);
     }
 
     [Fact]
-    public async Task Bootstrap_CredentialsWithoutExpiryWithChallenge_ReturnsChallengeWithoutCredentials()
+    public async Task Bootstrap_CredentialsWithoutExpiryWithChallenge_PreservesIssuedCredentialsAndChallenge()
     {
         var handler = new QueueHandler(
             Json("""{"session_id":"session-noexpiry","session_secret":"secret-noexpiry","challenge_id":"chl_fixture"}"""));
@@ -151,8 +160,10 @@ public sealed class ZarzBootstrapRetryTest
 
         Assert.NotNull(result.VerificationUrl);
         Assert.Contains("/challenge?id=chl_fixture", result.VerificationUrl, StringComparison.Ordinal);
-        Assert.Equal(string.Empty, result.Session.SessionId);
-        Assert.Equal(string.Empty, result.Session.SessionSecret);
+        Assert.Equal("session-noexpiry", result.Session.SessionId);
+        Assert.Equal("secret-noexpiry", result.Session.SessionSecret);
+        Assert.True(result.Session.IsUsable);
+        Assert.Null(result.Session.ExpiresAt);
         Assert.False(string.IsNullOrWhiteSpace(result.Session.InstallId));
     }
 

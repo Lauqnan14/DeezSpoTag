@@ -511,6 +511,78 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     private static string ExpiryIn(TimeSpan fromNow)
         => DateTimeOffset.UtcNow.Add(fromNow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
 
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task OnDemandRefresh_WithoutReplacementExpiry_PreservesBoundaryAndRotatesCredentials(string provider)
+    {
+        foreach (var body in new[]
+        {
+            "{}",
+            """{"session_id":"session-rotated","session_secret":"secret-rotated"}""",
+            """{"session_id":"session-rotated","session_secret":"secret-rotated","expires_at":"unknown"}"""
+        })
+        {
+            var current = new ZarzSignedSession
+            {
+                InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+                ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+            };
+            Seed(provider, current);
+            var handler = new RecordingHandler(request =>
+                request.RequestUri!.AbsolutePath == "/v2/session/refresh"
+                    ? SessionJson(body)
+                    : throw new InvalidOperationException("Refresh must use the saved session without bootstrapping."));
+            var client = ClientFor(provider, handler);
+
+            var refreshed = await client.RefreshSessionAsync(current.Copy(), CancellationToken.None);
+
+            Assert.Equal(current.ExpiresAt, refreshed.ExpiresAt);
+            Assert.Equal(current.InstallId, refreshed.InstallId);
+            Assert.Equal(body == "{}" ? SessionId : "session-rotated", refreshed.SessionId);
+            Assert.Equal(body == "{}" ? Secret : "secret-rotated", refreshed.SessionSecret);
+            Assert.Single(handler.Requests);
+            Assert.Equal(SessionId, ReadSession(provider)!.SessionId);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task OnDemandSession_UnknownBootstrapExpiry_ServesThreeFilesAcrossReopen(string provider)
+    {
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/v2/bootstrap" => SessionJson("""{"session_id":"session-noexpiry","session_secret":"secret-noexpiry"}"""),
+            "/v2/tickets" => SessionJson("""{"ticket_id":"fixture-ticket"}"""),
+            var path when path == "/v2" + OptionsFor(provider).DownloadPath => SessionJson("""{"success":true}"""),
+            _ => throw new InvalidOperationException("Unexpected request during on-demand session batch.")
+        });
+
+        for (var file = 0; file < 3; file++)
+        {
+            // A new coordinator/client reads the durable session for each file.
+            var client = ClientFor(provider, handler);
+            var ticket = await client.RequestTicketAsync("12345", CancellationToken.None);
+            using var descriptor = await client.SendSignedRequestAsync(
+                HttpMethod.Post, OptionsFor(provider).DownloadPath, Encoding.UTF8.GetBytes("{}"),
+                new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, CancellationToken.None);
+            Assert.Equal(HttpStatusCode.OK, descriptor.StatusCode);
+            var status = await client.GetStatusAsync(CancellationToken.None);
+            Assert.True(status.Authenticated);
+            Assert.Equal("verified", status.Status);
+            Assert.Null(status.ExpiresAtUtc);
+        }
+
+        Assert.Single(handler.Requests.Where(request => request.Path.StartsWith("/v2/bootstrap", StringComparison.Ordinal)));
+        Assert.Equal(3, handler.Requests.Count(request => request.Path == "/v2/tickets"));
+        Assert.Equal(3, handler.Requests.Count(request => request.Path == "/v2" + OptionsFor(provider).DownloadPath));
+        Assert.DoesNotContain(handler.Requests, request => request.Path.Contains("/session/refresh", StringComparison.Ordinal));
+        var stored = Assert.IsType<ZarzSignedSession>(ReadSession(provider));
+        Assert.Equal("session-noexpiry", stored.SessionId);
+        Assert.Equal("secret-noexpiry", stored.SessionSecret);
+        Assert.Null(stored.ExpiresAt);
+        Assert.True(stored.IsUsable);
+    }
+
     [Fact]
     public async Task RefreshSessionIfDue_NoStoredSession_ReturnsFalseWithoutRequests()
     {
