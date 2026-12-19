@@ -352,6 +352,9 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     {
         EngineAudioPostDownloadHelper.ClearPrefetchState(queueUuid);
         _logger.LogError(ex, "Error during Deezer download of {UUID}", queueUuid);
+        // Persisted and displayed failure text must never carry transport secrets. The
+        // builder keeps ordinary semantic messages unchanged.
+        var failureDetail = FallbackFailureClassifier.BuildAcquisitionFailureDetail(ex);
         var conclusiveAnswerRecorded = false;
         if (payload is not null
             && ex is DeezSpoTag.Core.Exceptions.DownloadException deezerFailure
@@ -379,7 +382,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             && ex is not DeliveredAudioQualityBelowPlanStepException)
         {
             FallbackAttemptRecorder.RecordCurrent(new(
-                payload, FailedStatus, FallbackFailureClassifier.Classify(ex), ex.Message)
+                payload, FailedStatus, FallbackFailureClassifier.Classify(ex), failureDetail)
             {
                 FailureStage = FallbackFailureClassifier.AcquisitionStage,
                 ValidatedIdentity = EngineAudioPostDownloadHelper.ResolveValidatedAudioIdentity(payload, EngineName),
@@ -406,11 +409,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             if (conclusiveAnswerRecorded && payload is not null && !isEpisodePayload)
             {
                 await FinalizeConclusiveStepAnswerAsync(
-                    queueUuid, payload, ex.Message, conclusiveAnswerRecorded, cancellationToken);
+                    queueUuid, payload, failureDetail, conclusiveAnswerRecorded, cancellationToken);
             }
             else if (!isEpisodePayload && payload is not null
                 && string.Equals(
-                    EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(payload, queueUuid, ex.Message, _logger),
+                    EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(payload, queueUuid, failureDetail, _logger),
                     "unavailable", StringComparison.OrdinalIgnoreCase))
             {
                 // Every enabled saved step conclusively answered (for example a
@@ -420,11 +423,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 // engines. Without this a conclusive Deezer answer was misreported
                 // as a generic failed download with a fresh retry budget.
                 await FinalizeConclusiveStepAnswerAsync(
-                    queueUuid, payload, ex.Message, answerRecorded: false, cancellationToken);
+                    queueUuid, payload, failureDetail, answerRecorded: false, cancellationToken);
             }
             else
             {
-                await FailQueueAsync(queueUuid, ex.Message, notify: true, cancellationToken);
+                await FailQueueAsync(queueUuid, failureDetail, notify: true, cancellationToken);
                 if (!isEpisodePayload)
                 {
                     await ScheduleTerminalRetryAsync(queueUuid, payload, ex, cancellationToken);
@@ -446,6 +449,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         Exception ex,
         CancellationToken cancellationToken)
     {
+        var failureDetail = FallbackFailureClassifier.BuildAcquisitionFailureDetail(ex);
         if (payload != null
             && FallbackFailureClassifier.TryGetDeferredRetryUntil(
                 payload.FallbackPlan,
@@ -455,7 +459,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 DateTimeOffset.UtcNow,
                 out var deferredUntilUtc))
         {
-            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, deferredUntilUtc, cancellationToken);
+            await _retryScheduler.DeferRetryAsync(queueUuid, failureDetail, deferredUntilUtc, cancellationToken);
             return;
         }
 
@@ -463,11 +467,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             && FallbackFailureClassifier.GetDeferredUntilUtc(ex) is { } until
             && until > DateTimeOffset.UtcNow)
         {
-            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, until, cancellationToken);
+            await _retryScheduler.DeferRetryAsync(queueUuid, failureDetail, until, cancellationToken);
             return;
         }
 
-        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
+        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, failureDetail,
             payload == null
                 ? FallbackFailureClassifier.MinimumRetryDelay(ex)
                 : FallbackFailureClassifier.GetPlanMinimumRetryDelay(

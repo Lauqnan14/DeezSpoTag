@@ -117,6 +117,7 @@ public sealed class ZarzSignedSessionCoordinator
                         record.BlockedReason = null;
                         record.VerificationUrl = null;
                         record.ChallengeCreatedAtUtc = null;
+                        record.DownloadEntitlementConfirmedAtUtc = null;
                         record.ScopeFingerprint = fingerprint;
                         record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
                         await SaveAndPublishNoLockAsync(provider, previous, record, cancellationToken);
@@ -140,6 +141,7 @@ public sealed class ZarzSignedSessionCoordinator
                     record.BlockedReason = null;
                     record.VerificationUrl = null;
                     record.ChallengeCreatedAtUtc = null;
+                    record.DownloadEntitlementConfirmedAtUtc = null;
                     record.ScopeFingerprint = fingerprint;
                     await SaveAndPublishNoLockAsync(provider, previous, record, cancellationToken);
                 }
@@ -213,7 +215,10 @@ public sealed class ZarzSignedSessionCoordinator
                         ? "expired"
                         : "verified";
             return new ZarzSessionStatus(
-                session?.IsUsableAt(now) == true, status, session?.ExpiresAt, now);
+                session?.IsUsableAt(now) == true, status, session?.ExpiresAt, now,
+                session?.IsUsableAt(now) == true && !IsScopeMismatch(normalized, session)
+                    ? session.DownloadEntitlementConfirmedAtUtc
+                    : null);
         }
         finally
         {
@@ -244,6 +249,40 @@ public sealed class ZarzSignedSessionCoordinator
     /// </summary>
     public async Task<bool> HasGatewayConfirmedSessionAsync(string provider, CancellationToken cancellationToken)
         => await GetLastGatewayConfirmedAtUtcAsync(provider, cancellationToken) is not null;
+
+    /// <summary>
+    /// Records a successful download ticket only for the generation that signed it.
+    /// The gate serializes writers only within this process. Separate processes sharing the
+    /// session file are not serialized, so this load-modify-save can race another process's
+    /// invalidation exactly like every other writer of that file; the in-process generation
+    /// fence still discards stale confirmations.
+    /// </summary>
+    public async Task ConfirmDownloadEntitlementAsync(
+        string provider, ZarzSignedSession requestSession, CancellationToken cancellationToken)
+    {
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            var current = await LoadNoLockAsync(normalized, cancellationToken);
+            if (current is null || !current.IsUsableAt(Now)
+                || IsScopeMismatch(normalized, current) || !SameGeneration(current, requestSession)
+                || current.InvalidationVersion != requestSession.InvalidationVersion
+                || current.GatewayConfirmedAtUtc != requestSession.GatewayConfirmedAtUtc)
+            {
+                return;
+            }
+
+            var previous = current.Copy();
+            current.DownloadEntitlementConfirmedAtUtc = Now;
+            await SaveAndPublishNoLockAsync(normalized, previous, current, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 
     /// <summary>The durable gateway-confirmation instant for the currently saved session, if any.</summary>
     public async Task<DateTimeOffset?> GetLastGatewayConfirmedAtUtcAsync(string provider, CancellationToken cancellationToken)
@@ -447,6 +486,7 @@ public sealed class ZarzSignedSessionCoordinator
                 refreshed.BlockedGeneration = null;
                 refreshed.BlockedReason = null;
                 refreshed.GatewayConfirmedAtUtc = Now;
+                refreshed.DownloadEntitlementConfirmedAtUtc = null;
                 refreshed.VerificationUrl = null;
                 refreshed.ChallengeCreatedAtUtc = null;
                 await SaveAndPublishNoLockAsync(provider, latest ?? observed, refreshed, CancellationToken.None);
@@ -844,6 +884,7 @@ public sealed class ZarzSignedSessionCoordinator
                 exchanged.BlockedGeneration = null;
                 exchanged.BlockedReason = null;
                 exchanged.GatewayConfirmedAtUtc = Now;
+                exchanged.DownloadEntitlementConfirmedAtUtc = null;
                 exchanged.VerificationUrl = null;
                 exchanged.ChallengeCreatedAtUtc = null;
                 exchanged.CompletedGrantHash = grantHash;
@@ -938,6 +979,7 @@ public sealed class ZarzSignedSessionCoordinator
                 current.BlockedGeneration = null;
                 current.BlockedReason = null;
                 current.GatewayConfirmedAtUtc = null;
+                current.DownloadEntitlementConfirmedAtUtc = null;
                 current.VerificationUrl = null;
                 current.ChallengeCreatedAtUtc = null;
             }
@@ -945,6 +987,7 @@ public sealed class ZarzSignedSessionCoordinator
             {
                 current.BlockedGeneration = current.Generation;
                 current.BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification;
+                current.DownloadEntitlementConfirmedAtUtc = null;
             }
             current.InvalidationVersion = state.InvalidationVersion;
 
@@ -1113,6 +1156,7 @@ public sealed class ZarzSignedSessionCoordinator
 
     private ZarzSignedSession NormalizeReplacement(ZarzSignedSession? current, ZarzSignedSession replacement)
     {
+        replacement.DownloadEntitlementConfirmedAtUtc = null;
         replacement.InstallId = string.IsNullOrWhiteSpace(replacement.InstallId)
             ? current?.InstallId ?? string.Empty
             : replacement.InstallId;
@@ -1242,6 +1286,9 @@ public sealed class ZarzSignedSession
     [JsonPropertyName("gateway_confirmed_at_utc")]
     public DateTimeOffset? GatewayConfirmedAtUtc { get; set; }
 
+    [JsonPropertyName("download_entitlement_confirmed_at_utc")]
+    public DateTimeOffset? DownloadEntitlementConfirmedAtUtc { get; set; }
+
     [JsonPropertyName("verification_url")]
     public string? VerificationUrl { get; set; }
 
@@ -1296,7 +1343,8 @@ public sealed record ZarzSessionStatus(
     bool Authenticated,
     string Status,
     DateTimeOffset? ExpiresAtUtc,
-    DateTimeOffset CheckedAtUtc);
+    DateTimeOffset CheckedAtUtc,
+    DateTimeOffset? DownloadEntitlementConfirmedAtUtc = null);
 
 public sealed record ZarzSessionStateChangedEventArgs(string Provider, bool IsUsable, bool VerificationRequired);
 
@@ -1606,11 +1654,9 @@ public static class ZarzSignedSessionContract
         string? publicAppBaseUrl = null)
     {
         // Prefer challenge_id so DeezSpoTag controls the same-origin HTTPS callback.
-        if (!string.IsNullOrWhiteSpace(challengeId))
+        if (!string.IsNullOrWhiteSpace(challengeId) && !string.IsNullOrWhiteSpace(publicAppBaseUrl))
         {
-            return string.IsNullOrWhiteSpace(publicAppBaseUrl)
-                ? string.Empty
-                : BuildChallengeUrl(baseUrl, challengePath, challengeId.Trim(), state, publicAppBaseUrl);
+            return BuildChallengeUrl(baseUrl, challengePath, challengeId.Trim(), state, publicAppBaseUrl);
         }
 
         if (!string.IsNullOrWhiteSpace(authUrl))

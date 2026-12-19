@@ -48,6 +48,79 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     private readonly string _root = Path.Join(Path.GetTempPath(), "fallback-provider-" + Path.GetRandomFileName());
+
+    [Fact]
+    public async Task WrappedAcquisitionBudgetTimeout_RecordsCausalDetailThroughQueuePersistence()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 1; _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        payload.FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "direct_url")];
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            async (uuid, _, p, ct) =>
+            {
+                await _repository.UpdatePayloadAsync(uuid, JsonSerializer.Serialize(p), ct);
+                return false;
+            }, p => p.ToQueuePayload(), "tidal", NullLogger.Instance);
+        var failure = new InvalidOperationException("All enabled Tidal download providers failed to return a usable manifest.",
+            new TimeoutException("Stream resolution budget exhausted."));
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+        var row = (await _repository.GetByUuidAsync(payload.Id))!;
+        var replay = JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!;
+        var attempt = Assert.Single(replay.FallbackHistory);
+        Assert.Equal(FallbackFailureClassifier.ProviderTimeout, attempt.ErrorClass);
+        Assert.Equal(FallbackFailureClassifier.AcquisitionStage, attempt.FailureStage);
+        Assert.Contains("Stream resolution budget exhausted.", attempt.Detail);
+        Assert.Contains("Stream resolution budget exhausted.", row.Error);
+        Assert.DoesNotContain("usable manifest", attempt.Detail);
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(1, row.RetryAttemptCount);
+    }
+
+    [Fact]
+    public void WrappedParserBudget_RemainsInternalInsteadOfProviderTimeout()
+    {
+        var failure = new InvalidOperationException("Tidal manifest failed",
+            new System.Text.RegularExpressions.RegexMatchTimeoutException("manifest", ".*", TimeSpan.FromMilliseconds(1)));
+        Assert.Equal(FallbackFailureClassifier.InternalParserFailure, FallbackFailureClassifier.Classify(failure));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AcquisitionDiagnostics_DoNotPersistUntrustedTimeoutProse_AndKeepResolutionSummary(bool summary)
+    {
+        var payload = BuildPayload();
+        payload.FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "direct_url")];
+        payload.ResolutionError = summary ? "Tidal (LOSSLESS) timed out." : "";
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            async (uuid, _, p, ct) =>
+            {
+                await _repository.UpdatePayloadAsync(uuid, JsonSerializer.Serialize(p), ct);
+                return false;
+            }, p => p.ToQueuePayload(), "tidal", NullLogger.Instance);
+        var failure = new InvalidOperationException("wrapper",
+            new InvalidOperationException("manifest wrapper",
+                new TimeoutException("https://cdn.invalid/secret?token=do-not-persist")));
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+        var row = (await _repository.GetByUuidAsync(payload.Id))!;
+        var attempt = Assert.Single(JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!.FallbackHistory);
+        Assert.Equal(FallbackFailureClassifier.ProviderTimeout, attempt.ErrorClass);
+        Assert.DoesNotContain("do-not-persist", attempt.Detail);
+        Assert.DoesNotContain("budget exhausted", attempt.Detail);
+        Assert.Equal(summary ? payload.ResolutionError : attempt.Detail, row.Error);
+    }
     private readonly TestConfigRootScope _configScope;
     private readonly DownloadQueueRepository _repository;
     private readonly DeezSpoTagSettingsService _settings;

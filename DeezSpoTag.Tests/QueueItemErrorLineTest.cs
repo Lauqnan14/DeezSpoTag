@@ -34,6 +34,26 @@ public sealed class QueueItemErrorLineTest
     /// </summary>
     private const int MaxLineLength = 60;
 
+    [Fact]
+    public void AcquisitionExhaustionSummary_PreservesKnownBudgetAndHttpStatusWithoutRawProviderText()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "direct_url"), new("step-1", "deezer", "9", [], "direct_url")],
+            FallbackHistory =
+            [
+                new("step-0", "failed", FallbackFailureClassifier.ProviderTimeout, "Stream resolution budget exhausted.",
+                    FailureStage: FallbackFailureClassifier.AcquisitionStage),
+                new("step-1", "failed", FallbackFailureClassifier.ProviderTransient, "HTTP 503: PROVIDER_UNAVAILABLE",
+                    FailureStage: FallbackFailureClassifier.AcquisitionStage, HttpStatusCode: 503)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, [payload, "tidal"])!;
+        Assert.Contains("stream resolution budget exhausted", line);
+        Assert.Contains("HTTP 503", line);
+    }
+
     public static IEnumerable<object[]> EveryFailureClass()
     {
         // The whole vocabulary, not the classes seen in one failure: a message that is short for the common

@@ -1080,6 +1080,35 @@ public sealed class TrackIdentityTrustTest
     /// Positive provenance control: an ISRC established by an accepted first-pass result (the
     /// Qobuz match) triggers exactly one second pass that queries Tidal with that ISRC.
     /// </summary>
+    [Theory]
+    [InlineData("https://www.deezer.com/track/1263531492")]
+    [InlineData(null)]
+    public async Task MatrixAttemptsEveryEnabledPlatformFromTheAvailableSeed(string? seedUrl)
+    {
+        // A queue item can carry a Deezer id/URL while the page was Qobuz. The saved id is a
+        // seed, not a reason to stop resolving the other enabled platforms - and with no seed
+        // at all the enabled targets must still be attempted.
+        var harness = new NonYouTubeIsrcHarness(new FakeQobuzMetadataService(null));
+        var session = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance, () => null, () => new DeezerRecoveryHandler());
+        var deezerClient = new DeezerClient(NullLogger<DeezerClient>.Instance, session);
+        var auth = new AuthenticatedDeezerService(
+            NullLogger<AuthenticatedDeezerService>.Instance, deezerClient, new StubLoginStorage());
+        var resolver = new TrackIdentityResolver(
+            null!, null!, harness.TidalService, harness.QobuzResolver, harness.AmazonService,
+            null!, auth, deezerClient, null, NullLogger<TrackIdentityResolver>.Instance);
+        var request = new TrackIdentityResolutionRequest(
+            "deezer", seedUrl,
+            "Lady of Neptune", "Tory Lanez", null, "CA5KR2138596", 180000,
+            TargetPlatforms: ["deezer", "qobuz", "tidal", "amazon"]);
+
+        await resolver.ResolveAsync(request, CancellationToken.None);
+
+        Assert.NotEmpty(harness.TidalIsrcArgs);
+        Assert.True(harness.AmazonSearchCalls > 0, "Amazon Music was never attempted from the Deezer seed.");
+        Assert.True(harness.QobuzResolveCalls > 0, "Qobuz was never attempted from the Deezer seed.");
+    }
+
     [Fact]
     public void SavedSpotifyIdentityIsUsedWhenSourceUrlBelongsToAnotherProvider()
     {
@@ -1159,9 +1188,158 @@ public sealed class TrackIdentityTrustTest
     }
 
     /// <summary>
-    /// An operational Qobuz failure (403/timeout) is origin-wide: the next file checked by the
-    /// same resolver must replay the cached rejection instead of re-issuing the catalog
-    /// searches, while the other platforms still resolve normally.
+    /// A failed lookup cannot lend its recording-specific coverage to another recording.
+    /// </summary>
+    [Fact]
+    public async Task QobuzOperationalCooldownDoesNotSuppressAnotherRecording()
+    {
+        var harness = new NonYouTubeIsrcHarness(qobuz: new FakeQobuzMetadataService(
+            null, failure: new HttpRequestException("403 Forbidden", null, System.Net.HttpStatusCode.Forbidden)));
+        var resolver = harness.CreateResolver();
+        var request = NonYouTubeRequest(isrc: AmazonIsrc, targets: ["qobuz"]);
+        await resolver.ResolveAsync(request, CancellationToken.None);
+        var firstCalls = harness.QobuzResolveCalls;
+
+        var other = await resolver.ResolveAsync(request with
+        {
+            Isrc = QobuzIsrc, Title = "Another Recording"
+        }, CancellationToken.None);
+
+        Assert.True(harness.QobuzResolveCalls > firstCalls);
+        var candidate = Assert.Single(other.Candidates, c => c.Platform == "qobuz");
+        Assert.DoesNotContain(candidate.LookupEvidence!, route => route.DeferredBeforeRequest);
+        Assert.Equal(EngineLookupStatus.Failed, candidate.LookupStatus);
+    }
+
+    [Theory]
+    [InlineData(null, 180000, "recording-evidence-missing", false)]
+    [InlineData(AmazonIsrc, null, "recording-evidence-missing", false)]
+    [InlineData(null, null, "recording-evidence-missing", false)]
+    [InlineData("invalid-isrc", 180000, "recording-evidence-missing", false)]
+    [InlineData(AmazonIsrc, 180000, null, true)]
+    public async Task AmazonYouTubeStrictVerificationPreservesEvidence(
+        string? candidateIsrc, int? candidateDuration, string? reason, bool accepted)
+    {
+        // The native search card carries duration in its clock text, not a durationMs field.
+        var json = AmazonSearchJson.Replace("\"isrc\":\"USABC1234567\"",
+            "\"isrc\":" + JsonSerializer.Serialize(candidateIsrc)
+            + (candidateDuration is null ? string.Empty : ",\"secondaryText3\":\"3:00\""));
+        var harness = new NonYouTubeIsrcHarness(amazonSearchJson: json);
+        var resolver = harness.CreateResolver();
+        var stateType = typeof(TrackIdentityResolver).GetNestedType("IdentityState", BindingFlags.NonPublic)!;
+        var state = stateType.GetMethod("FromRequest")!.Invoke(null,
+            [NonYouTubeRequest(isrc: AmazonIsrc) with { SourcePlatform = "ytmusic", DurationMs = 180000 }])!;
+        var candidates = new List<PlatformIdentityCandidate>();
+
+        await (Task)typeof(TrackIdentityResolver).GetMethod("ResolveAmazonAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(resolver, [state, candidates, CancellationToken.None])!;
+
+        var candidate = Assert.Single(candidates);
+        Assert.Equal(accepted, candidate.Accepted);
+        Assert.Equal(reason, candidate.Reason);
+        Assert.Equal(accepted ? EngineLookupStatus.Resolved : EngineLookupStatus.Failed, candidate.LookupStatus);
+        Assert.NotEmpty(candidate.LookupEvidence!);
+        Assert.Contains(candidate.LookupEvidence!, route => route.RouteKey == "amazon:catalog-search"
+            && route.Candidates?.Any(verdict => verdict.ProviderId == "B011234567") == true);
+        if (!accepted)
+        {
+            Assert.Null(stateType.GetProperty("AmazonId")!.GetValue(state));
+            Assert.Contains(candidate.LookupEvidence!.SelectMany(route => route.Candidates ?? []),
+                verdict => verdict.ProviderId == "B011234567"
+                    && verdict.Disposition == LookupCandidateDisposition.Unresolved);
+            Assert.Equal(FallbackFailureClassifier.IdentityUnresolved, candidate.FailureClass);
+        }
+    }
+
+    [Fact]
+    public async Task QobuzRecordingCooldownEscalatesAndResetsAfterRecovery()
+    {
+        var provider = new FakeQobuzMetadataService(null,
+            failure: new HttpRequestException("503 Unavailable"));
+        var resolver = new NonYouTubeIsrcHarness(provider).CreateResolver();
+        var request = NonYouTubeRequest(isrc: AmazonIsrc, targets: ["qobuz"]);
+        void Expire()
+        {
+            var cache = (System.Collections.IDictionary)typeof(TrackIdentityResolver)
+                .GetField("_qobuzOperationalFailures", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(resolver)!;
+            var entry = Assert.Single(cache.Values.Cast<object>());
+            entry.GetType().GetField("UntilUtc")!.SetValue(entry, DateTimeOffset.UtcNow.AddSeconds(-1));
+        }
+        async Task AssertDelay(int minutes)
+        {
+            var before = DateTimeOffset.UtcNow;
+            var result = await resolver.ResolveAsync(request, CancellationToken.None);
+            Assert.False(Assert.Single(result.Candidates).Accepted);
+            var calls = provider.ResolveCalls;
+            var replay = await resolver.ResolveAsync(request, CancellationToken.None);
+            var retry = Assert.Single(replay.Candidates).LookupEvidence!
+                .Where(route => route.DeferredBeforeRequest).Max(route => route.RetryAfterUtc);
+            Assert.NotNull(retry);
+            Assert.InRange(retry!.Value, before.AddMinutes(minutes), DateTimeOffset.UtcNow.AddMinutes(minutes));
+            Assert.Equal(calls, provider.ResolveCalls);
+        }
+
+        await AssertDelay(15);
+        Expire();
+        await AssertDelay(60);
+        Expire();
+        await AssertDelay(240);
+        Expire();
+        provider.Track = QobuzTrack(AmazonIsrc);
+        provider.LookupFailure = null;
+        Assert.NotNull((await resolver.ResolveAsync(request, CancellationToken.None)).QobuzId);
+        provider.Track = null;
+        provider.LookupFailure = new HttpRequestException("503 Unavailable");
+        await AssertDelay(15);
+    }
+
+    [Fact]
+    public async Task AmazonYouTubeContradictoryRecordingRemainsRejectedWithNativeVerdict()
+    {
+        var json = AmazonSearchJson.Replace(AmazonIsrc, QobuzIsrc)
+            .Replace("\"isrc\":", "\"secondaryText3\":\"3:00\",\"isrc\":");
+        var resolver = new NonYouTubeIsrcHarness(amazonSearchJson: json).CreateResolver();
+        var stateType = typeof(TrackIdentityResolver).GetNestedType("IdentityState", BindingFlags.NonPublic)!;
+        var state = stateType.GetMethod("FromRequest")!.Invoke(null,
+            [NonYouTubeRequest(isrc: AmazonIsrc) with { SourcePlatform = "ytmusic", DurationMs = 180000 }])!;
+        var candidates = new List<PlatformIdentityCandidate>();
+        await (Task)typeof(TrackIdentityResolver).GetMethod("ResolveAmazonAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(resolver, [state, candidates, CancellationToken.None])!;
+
+        var candidate = Assert.Single(candidates);
+        Assert.False(candidate.Accepted);
+        Assert.Null(stateType.GetProperty("AmazonId")!.GetValue(state));
+        Assert.Contains(candidate.LookupEvidence!.SelectMany(route => route.Candidates ?? []),
+            verdict => verdict.ProviderId == "B011234567"
+                && verdict.Disposition == LookupCandidateDisposition.DefinitivelyDifferent
+                && verdict.Reason == "isrc_mismatch");
+    }
+
+    [Fact]
+    public async Task QobuzDeadlineRetainsTypedTimeoutEvidenceOnInitialFailureAndReplay()
+    {
+        var harness = new NonYouTubeIsrcHarness(qobuz: new FakeQobuzMetadataService(
+            null, failure: new OperationCanceledException("Fixture provider deadline")));
+        var resolver = harness.CreateResolver();
+        var request = NonYouTubeRequest(isrc: AmazonIsrc, targets: ["qobuz"]);
+        var first = await resolver.ResolveAsync(request, CancellationToken.None);
+        var second = await resolver.ResolveAsync(request, CancellationToken.None);
+        foreach (var result in new[] { first, second })
+        {
+            var candidate = Assert.Single(result.Candidates, c => c.Platform == "qobuz");
+            Assert.False(candidate.Accepted);
+            Assert.Equal(EngineLookupStatus.Failed, candidate.LookupStatus);
+            Assert.Equal(FallbackFailureClassifier.ProviderTimeout, candidate.FailureClass);
+            Assert.Contains(candidate.LookupEvidence!, route =>
+                route.FailureClass == FallbackFailureClassifier.ProviderTimeout && !route.Completed);
+        }
+        Assert.DoesNotContain(Assert.Single(first.Candidates).LookupEvidence!, route => route.DeferredBeforeRequest);
+        Assert.Contains(Assert.Single(second.Candidates).LookupEvidence!, route => route.DeferredBeforeRequest);
+    }
+
+    /// <summary>
+    /// Equivalent recording retries retain the operational safeguard, while other platforms
+    /// still resolve normally.
     /// </summary>
     [Fact]
     public async Task QobuzOperationalFailureIsNotResearchedForTheNextFile()
@@ -1193,14 +1371,16 @@ public sealed class TrackIdentityTrustTest
     private sealed class NonYouTubeIsrcHarness
     {
         private readonly TidalRecoveryHandler _tidalHandler;
-        private readonly AmazonRecoveryHandler _amazonHandler = new(AmazonSearchJson);
+        private readonly AmazonRecoveryHandler _amazonHandler;
         private readonly FakeQobuzMetadataService? _qobuz;
 
         public NonYouTubeIsrcHarness(
             FakeQobuzMetadataService? qobuz = null,
             bool failTidalIsrcLookup = false,
-            System.Net.HttpStatusCode? tidalIsrcStatus = null)
+            System.Net.HttpStatusCode? tidalIsrcStatus = null,
+            string? amazonSearchJson = null)
         {
+            _amazonHandler = new AmazonRecoveryHandler(amazonSearchJson ?? AmazonSearchJson);
             _tidalHandler = new TidalRecoveryHandler(failTidalIsrcLookup, tidalIsrcStatus);
             _qobuz = qobuz;
             TidalService = new TidalDownloadService(
@@ -1311,20 +1491,29 @@ public sealed class TrackIdentityTrustTest
         IReadOnlyList<LookupRouteEvidence>? typedEvidence = null,
         Exception? failure = null) : IQobuzMetadataService
     {
+        private DeezSpoTag.Core.Models.Qobuz.QobuzTrack? _track = track;
+
+        public DeezSpoTag.Core.Models.Qobuz.QobuzTrack? Track
+        {
+            get => _track;
+            set => _track = value;
+        }
+
         public int ResolveCalls { get; private set; }
+        public Exception? LookupFailure { get; set; } = failure;
 
         public Task<DeezSpoTag.Core.Models.Qobuz.QobuzTrack?> FindTrackByISRC(string isrc, CancellationToken ct)
         {
             ResolveCalls++;
-            return Task.FromResult(track);
+            return Task.FromResult(Track);
         }
 
         public Task<CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>> FindTrackByIsrcLookupAsync(
             string isrc, CancellationToken ct)
         {
             ResolveCalls++;
-            return failure is not null
-                ? Task.FromException<CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>>(failure)
+            return LookupFailure is not null
+                ? Task.FromException<CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>>(LookupFailure)
                 : Task.FromResult(new CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>(
                     track, typedEvidence ?? Array.Empty<LookupRouteEvidence>()));
         }
@@ -1336,9 +1525,9 @@ public sealed class TrackIdentityTrustTest
             => Task.FromResult<DeezSpoTag.Core.Models.Qobuz.QobuzArtist?>(null);
 
         public Task<List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>> SearchTracks(string query, CancellationToken ct)
-            => Task.FromResult(track is null
+            => Task.FromResult(Track is null
                 ? new List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>()
-                : new List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack> { track });
+                : new List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack> { Track });
 
         public Task<List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>> SearchAlbumTracks(string query, CancellationToken ct)
             => Task.FromResult(new List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>());
@@ -1362,7 +1551,7 @@ public sealed class TrackIdentityTrustTest
             => Task.FromResult(new List<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>());
 
         public Task<DeezSpoTag.Core.Models.Qobuz.QobuzTrack?> GetTrack(int trackId, CancellationToken ct)
-            => Task.FromResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack?>(track);
+            => Task.FromResult(Track);
     }
 
     private sealed class DeezerRecoveryHandler : HttpMessageHandler

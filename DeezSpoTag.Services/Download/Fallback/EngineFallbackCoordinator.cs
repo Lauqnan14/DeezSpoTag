@@ -1235,6 +1235,18 @@ public sealed class EngineFallbackCoordinator
     private static string DescribeLastAttempt(FallbackAttempt attempt)
     {
         var reason = (attempt.ErrorClass ?? attempt.Status ?? string.Empty).Trim().ToLowerInvariant();
+        if (attempt.FailureStage == FallbackFailureClassifier.AcquisitionStage)
+        {
+            if (reason == FallbackFailureClassifier.ProviderTimeout
+                && attempt.Detail == "Stream resolution budget exhausted.")
+            {
+                return "timed out (stream resolution budget exhausted).";
+            }
+            if (reason == FallbackFailureClassifier.ProviderTransient && attempt.HttpStatusCode == 503)
+            {
+                return "was temporarily unavailable (HTTP 503).";
+            }
+        }
         return reason switch
         {
             FallbackFailureClassifier.ProviderTransient

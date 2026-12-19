@@ -50,17 +50,20 @@ public sealed class ZarzSessionClient
     private readonly Func<ZarzSessionClientOptions>? _resolveOptions;
     private readonly Func<HttpClient> _clientFactory;
     private readonly ZarzSignedSessionCoordinator _sessions;
+    private readonly Action<string, long, bool>? _recordTiming;
 
     public ZarzSessionClient(
         ZarzSessionClientOptions options,
         Func<HttpClient> clientFactory,
         ZarzSignedSessionCoordinator sessions,
-        Func<ZarzSessionClientOptions>? resolveOptions = null)
+        Func<ZarzSessionClientOptions>? resolveOptions = null,
+        Action<string, long, bool>? recordTiming = null)
     {
         _options = options;
         _resolveOptions = resolveOptions;
         _clientFactory = clientFactory;
         _sessions = sessions;
+        _recordTiming = recordTiming;
     }
 
     /// <summary>Constructor options (the compile-time fallback). Live operations use <see cref="CurrentOptions"/>.</summary>
@@ -245,7 +248,9 @@ public sealed class ZarzSessionClient
             provider = options.ResourcePrefix,
             resource_hash = BuildResourceHash(options.ResourcePrefix, resourceKey)
         });
-        using var response = await SendSignedRequestAsync(HttpMethod.Post, options.TicketPath, payload, null, cancellationToken);
+        ZarzSignedSession? signedSession = null;
+        using var response = await SendSignedRequestAsync(HttpMethod.Post, options.TicketPath, payload, null,
+            cancellationToken, onSigned: session => signedSession = session);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
@@ -264,9 +269,25 @@ public sealed class ZarzSessionClient
         }
         var ticket = JsonSerializer.Deserialize<ZarzTicketResponse>(body, SerializerOptions);
         var value = !string.IsNullOrWhiteSpace(ticket?.TicketId) ? ticket.TicketId : ticket?.Ticket;
-        return !string.IsNullOrWhiteSpace(value)
-            ? value
-            : throw new InvalidOperationException($"{options.ProviderName} ticket provider did not return a ticket.");
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new InvalidOperationException($"{options.ProviderName} ticket provider did not return a ticket.");
+        }
+        if (signedSession is not null)
+        {
+            // Entitlement is durable bookkeeping for a ticket the gateway already issued: a
+            // cancelled request or an unwritable session file must never turn that success into
+            // a failure. The generation fence discards a stale confirmation on the next read.
+            try
+            {
+                await _sessions.ConfirmDownloadEntitlementAsync(
+                    options.Source, signedSession, CancellationToken.None);
+            }
+            catch (IOException)
+            {
+            }
+        }
+        return value;
     }
 
     public Task<HttpResponseMessage> SendSignedRequestAsync(
@@ -276,8 +297,10 @@ public sealed class ZarzSessionClient
         IReadOnlyDictionary<string, string>? headers,
         CancellationToken cancellationToken,
         bool allowSessionRetry = true,
-        bool allowSessionRefresh = true)
-        => SendSignedRequestAsync(CurrentOptions, method, path, body, headers, cancellationToken, allowSessionRetry, allowSessionRefresh);
+        bool allowSessionRefresh = true,
+        Action<ZarzSignedSession>? onSigned = null)
+        => SendSignedRequestAsync(CurrentOptions, method, path, body, headers, cancellationToken,
+            allowSessionRetry, allowSessionRefresh, onSigned);
 
     private async Task<HttpResponseMessage> SendSignedRequestAsync(
         ZarzSessionClientOptions options,
@@ -287,7 +310,8 @@ public sealed class ZarzSessionClient
         IReadOnlyDictionary<string, string>? headers,
         CancellationToken cancellationToken,
         bool allowSessionRetry = true,
-        bool allowSessionRefresh = true)
+        bool allowSessionRefresh = true,
+        Action<ZarzSignedSession>? onSigned = null)
     {
         await EnsureScopeAsync(options, cancellationToken);
         var sessionRetried = false;
@@ -297,11 +321,24 @@ public sealed class ZarzSessionClient
             : path == options.RefreshPath ? "refresh" : "download";
         for (var providerRetry = 0; ; providerRetry++)
         {
-            var session = await _sessions.EnsureSessionAsync(
-                options.Source,
-                (current, token) => BootstrapSessionAsync(current, publicAppBaseUrl: null, token, options),
-                allowSessionRefresh ? (current, token) => RefreshSessionAsync(current, token, options) : null,
-                cancellationToken);
+            var sessionStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            ZarzSignedSession session;
+            var sessionResolved = false;
+            try
+            {
+                session = await _sessions.EnsureSessionAsync(
+                    options.Source,
+                    (current, token) => BootstrapSessionAsync(current, publicAppBaseUrl: null, token, options),
+                    allowSessionRefresh ? (current, token) => RefreshSessionAsync(current, token, options) : null,
+                    cancellationToken);
+                sessionResolved = true;
+            }
+            finally
+            {
+                _recordTiming?.Invoke("provider-session",
+                    (long)System.Diagnostics.Stopwatch.GetElapsedTime(sessionStarted).TotalMilliseconds,
+                    sessionResolved);
+            }
             var credentialKey = CredentialKey(session);
             var uri = BuildUri(options, path);
             var timestamp = DateTimeOffset.UtcNow;
@@ -333,9 +370,25 @@ public sealed class ZarzSessionClient
                 }
             }
 
-            var response = await _clientFactory().SendAsync(request, cancellationToken);
+            var requestStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            HttpResponseMessage response;
+            try
+            {
+                response = await _clientFactory().SendAsync(request, cancellationToken);
+            }
+            catch
+            {
+                _recordTiming?.Invoke(stage,
+                    (long)System.Diagnostics.Stopwatch.GetElapsedTime(requestStarted).TotalMilliseconds,
+                    false);
+                throw;
+            }
+            _recordTiming?.Invoke(stage,
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(requestStarted).TotalMilliseconds,
+                response.IsSuccessStatusCode);
             if (response.IsSuccessStatusCode)
             {
+                onSigned?.Invoke(session);
                 return response;
             }
 
@@ -448,7 +501,10 @@ public sealed class ZarzSessionClient
         }
         using var bootstrapResponse = response ?? throw new InvalidOperationException($"{options.ProviderName} session bootstrap failed.");
         response = bootstrapResponse;
-        if (!response.IsSuccessStatusCode)
+        var verificationRequired = ZarzSignedSessionCoordinator.Classify(
+            response.StatusCode, ZarzSignedSessionCoordinator.ParseContract(body))
+            == ZarzResponseDisposition.VerificationRequired;
+        if (!response.IsSuccessStatusCode && !verificationRequired)
         {
             var rateLimit = ZarzSessionRateLimitException.TryCreate(
                 $"{options.ProviderName} session bootstrap", response.StatusCode, body, response);
@@ -481,9 +537,14 @@ public sealed class ZarzSessionClient
         // SESSION_INVALID in the middle of a download batch. Require the expiry
         // string exactly like the exchange path; otherwise fall through to the
         // challenge path without persisting those credentials.
-        var hasBootstrapSession = record.IsUsable
+        var hasBootstrapSession = response.IsSuccessStatusCode && record.IsUsable
             && !string.IsNullOrWhiteSpace(payload?.ExpiresAt);
-        if (!hasBootstrapSession && string.IsNullOrWhiteSpace(verificationUrl))
+        // Background callers have no trusted web origin. An ID-only challenge is still
+        // a valid verification requirement, not a malformed bootstrap. Save only the
+        // install identity; interactive verification will mint a callback-bound URL.
+        var hasBackgroundChallenge = !string.IsNullOrWhiteSpace(payload?.ChallengeId)
+            && string.IsNullOrWhiteSpace(publicAppBaseUrl);
+        if (!hasBootstrapSession && string.IsNullOrWhiteSpace(verificationUrl) && !hasBackgroundChallenge)
         {
             // Sanitized shape flags only: no token, secret, challenge URL or raw body is exposed.
             throw new InvalidOperationException(
@@ -491,7 +552,7 @@ public sealed class ZarzSessionClient
                 $"(status={(int)response.StatusCode}, " +
                 $"sessionId={body.Contains("session_id", StringComparison.OrdinalIgnoreCase)}, " +
                 $"secret={body.Contains("session_secret", StringComparison.OrdinalIgnoreCase)}, " +
-                $"challenge={body.Contains("challenge_id", StringComparison.OrdinalIgnoreCase) || body.Contains("auth_url", StringComparison.OrdinalIgnoreCase)}).");
+                $"challenge={body.Contains("challenge_id", StringComparison.OrdinalIgnoreCase) || body.Contains("auth_url", StringComparison.OrdinalIgnoreCase) || body.Contains("challenge_url", StringComparison.OrdinalIgnoreCase)}).");
         }
         if (!hasBootstrapSession)
         {

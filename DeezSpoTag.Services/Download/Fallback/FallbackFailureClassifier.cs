@@ -652,6 +652,65 @@ public static class FallbackFailureClassifier
         return null;
     }
 
+    /// <summary>
+    /// Queue-safe acquisition diagnosis. Typed transport failures use controlled wording,
+    /// never raw response bodies, signed URLs, headers or arbitrary provider prose.
+    /// Non-transport failures retain their existing semantic messages (for example dedupe).
+    /// </summary>
+    public static string BuildAcquisitionFailureDetail(Exception exception)
+    {
+        if (exception is AggregateException aggregate)
+        {
+            return DeezSpoTag.Core.Security.LogSanitizer.OneLine(string.Join("; ",
+                aggregate.Flatten().InnerExceptions.Select(BuildAcquisitionFailureDetail).Distinct()), 512);
+        }
+
+        // A wrapper may prepend prose to its cause's message. Find the typed transport or
+        // timeout cause anywhere in the chain instead of trusting the outermost type.
+        if (FindInChain<HttpRequestException>(exception) is not null)
+        {
+            var status = GetHttpStatusCode(exception);
+            var code = GetZarzErrorContract(exception)?.Code;
+            // Only protocol vocabulary is safe to publish; an unknown code can itself
+            // contain credentials. The complete typed contract remains separate evidence.
+            var safeCode = code is "PROVIDER_UNAVAILABLE" or "RATE_LIMITED" or "VERIFY_REQUIRED"
+                or "REQUEST_AUTH_INVALID" or "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE"
+                or "TRACK_NOT_AVAILABLE" or "QUALITY_UNAVAILABLE" ? code : null;
+            return "Provider request failed"
+                + (status.HasValue ? $" with HTTP {status.Value}" : "")
+                + (safeCode is not null ? $": {safeCode}" : "") + ".";
+        }
+
+        if (FindInChain<RegexMatchTimeoutException>(exception) is not null)
+        {
+            return "Provider response parsing exceeded its time budget.";
+        }
+
+        if (FindInChain<Exception>(exception,
+                static cause => cause is TimeoutException or TaskCanceledException) is { } timeout)
+        {
+            return timeout is TimeoutException && timeout.Message == "Stream resolution budget exhausted."
+                ? "Stream resolution budget exhausted."
+                : "Provider operation timed out.";
+        }
+
+        return DeezSpoTag.Core.Security.LogSanitizer.OneLine(exception.Message, 512);
+    }
+
+    private static T? FindInChain<T>(Exception exception, Func<Exception, bool>? predicate = null)
+        where T : Exception
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is T match && (predicate is null || predicate(current)))
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
     private static IEnumerable<Exception> GetExceptionChildren(Exception exception)
     {
         if (exception is AggregateException aggregate)
@@ -1000,6 +1059,16 @@ public static class FallbackFailureClassifier
 
     private static string ClassifySingle(Exception exception)
     {
+        // Compatibility with persisted/legacy acquisition wrappers: generic manifest prose
+        // must not hide a typed timeout or local parser failure. Do not unwrap custom
+        // domain exceptions or HTTP failures carrying their own status/contract.
+        if (exception.GetType() == typeof(InvalidOperationException)
+            && exception.InnerException is { } wrapped
+            && (wrapped is TimeoutException or RegexMatchTimeoutException
+                || wrapped.GetType() == typeof(InvalidOperationException)))
+        {
+            return Classify(wrapped);
+        }
         if (exception.InnerException is HttpRequestException httpFailure)
         {
             var cause = Classify(httpFailure);

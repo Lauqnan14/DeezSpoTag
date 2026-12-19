@@ -60,6 +60,135 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task BackgroundChallengeWithoutCallback_PreservesManualVerificationRecovery(string provider)
+    {
+        using var handler = new VerificationRecoveryHandler();
+        using var http = new HttpClient(handler);
+        var coordinator = NewCoordinator();
+        var client = new ZarzSessionClient(Options(provider), () => http, coordinator);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.RequestTicketAsync("fixture-track", CancellationToken.None));
+        Assert.Contains("verification", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("did not return", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("private-challenge", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-secret", failure.Message, StringComparison.Ordinal);
+        var pending = ReadSession(provider)!;
+        Assert.False(pending.IsUsable);
+        Assert.Null(pending.VerificationUrl);
+        Assert.False(string.IsNullOrWhiteSpace(pending.InstallId));
+        Assert.Equal(1, handler.Calls);
+
+        var url = await client.BeginVerificationAsync(CancellationToken.None, "https://app.example");
+        Assert.Contains("/challenge?id=private-challenge", url, StringComparison.Ordinal);
+        Assert.Contains("state%3D" + pending.InstallId, url, StringComparison.Ordinal);
+        Assert.Equal(pending.InstallId, ReadSession(provider)!.InstallId);
+        await client.CompleteVerificationAsync("fixture-grant", CancellationToken.None);
+        Assert.True(await client.HasUsableSessionAsync(CancellationToken.None));
+        Assert.Equal(3, handler.Calls);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TicketEntitlementIsDurableAndBoundToTheAcceptedGeneration(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var signed = ReadSession(provider)!;
+        Assert.Null((await coordinator.GetStatusAsync(provider, CancellationToken.None))
+            .DownloadEntitlementConfirmedAtUtc);
+
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, signed, CancellationToken.None);
+        Assert.Equal(_clock.UtcNow, (await NewCoordinator().GetStatusAsync(provider, CancellationToken.None))
+            .DownloadEntitlementConfirmedAtUtc);
+
+        await coordinator.ProcessResponseAsync(provider, signed, HttpStatusCode.PreconditionRequired,
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""",
+            CancellationToken.None);
+        Assert.Null((await coordinator.GetStatusAsync(provider, CancellationToken.None))
+            .DownloadEntitlementConfirmedAtUtc);
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, signed, CancellationToken.None);
+        Assert.Null(ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ExpiredSessionDoesNotExposeTicketEntitlement(string provider)
+    {
+        var expired = UsableSession(_clock.UtcNow.AddMinutes(-1));
+        expired.DownloadEntitlementConfirmedAtUtc = _clock.UtcNow.AddMinutes(-30);
+        Seed(provider, expired);
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+
+        var status = await coordinator.GetStatusAsync(provider, CancellationToken.None);
+        Assert.False(status.Authenticated);
+        Assert.Null(status.DownloadEntitlementConfirmedAtUtc);
+        // A ticket signed by a generation that can no longer be used is not recorded.
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, expired, CancellationToken.None);
+        Assert.Equal(_clock.UtcNow.AddMinutes(-30), ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshDoesNotInheritTicketEntitlement(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(20)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var oldGeneration = ReadSession(provider)!;
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, oldGeneration, CancellationToken.None);
+
+        var renewed = await coordinator.EnsureSessionAsync(provider,
+            (_, _) => throw new InvalidOperationException("usable session must not bootstrap"),
+            (current, _) => Task.FromResult(new ZarzSignedSession
+            {
+                InstallId = current.InstallId,
+                SessionId = "refreshed-session",
+                SessionSecret = "refreshed-secret",
+                ExpiresAt = _clock.UtcNow.AddHours(3)
+            }), CancellationToken.None);
+
+        Assert.True(renewed.IsUsableAt(_clock.UtcNow));
+        Assert.Null((await coordinator.GetStatusAsync(provider, CancellationToken.None))
+            .DownloadEntitlementConfirmedAtUtc);
+        Assert.Null(ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, oldGeneration, CancellationToken.None);
+        Assert.Null(ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshWithUnchangedCredentialsStillInvalidatesPriorTicketEntitlement(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(20)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var oldGeneration = ReadSession(provider)!;
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, oldGeneration, CancellationToken.None);
+
+        var renewed = await coordinator.EnsureSessionAsync(provider,
+            (_, _) => throw new InvalidOperationException("usable session must not bootstrap"),
+            (current, _) => Task.FromResult(new ZarzSignedSession
+            {
+                InstallId = current.InstallId,
+                SessionId = current.SessionId,
+                SessionSecret = current.SessionSecret,
+                ExpiresAt = _clock.UtcNow.AddHours(3)
+            }), CancellationToken.None);
+
+        // Same credentials keep the generation, so only the gateway-confirmation fence can
+        // reject the snapshot captured before the refresh.
+        Assert.Equal(oldGeneration.Generation, renewed.Generation);
+        Assert.NotNull(renewed.GatewayConfirmedAtUtc);
+        Assert.Null(ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+        await coordinator.ConfirmDownloadEntitlementAsync(provider, oldGeneration, CancellationToken.None);
+        Assert.Null(ReadSession(provider)!.DownloadEntitlementConfirmedAtUtc);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task RefreshRejectedAfterInvalidation_DoesNotReturnOldUsableCredentials(string provider)
     {
         var observed = UsableSession(_clock.UtcNow.AddMinutes(30));
@@ -120,6 +249,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var status = await coordinator.GetStatusAsync(provider, CancellationToken.None);
         Assert.True(status.Authenticated);
         Assert.Equal("verified", status.Status);
+        Assert.Null(status.DownloadEntitlementConfirmedAtUtc);
     }
 
     [Theory]
@@ -716,5 +846,24 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         public DateTimeOffset UtcNow { get; } = utcNow;
 
         public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    private sealed class VerificationRecoveryHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            var exchange = request.RequestUri!.AbsolutePath.EndsWith("/session/exchange", StringComparison.Ordinal);
+            Assert.True(exchange || request.RequestUri.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal));
+            return Task.FromResult(new HttpResponseMessage(
+                exchange ? HttpStatusCode.OK : HttpStatusCode.PreconditionRequired)
+            {
+                Content = new StringContent(exchange
+                    ? """{"session_id":"session-verified","session_secret":"secret-verified","expires_at":"2099-01-01T00:00:00Z"}"""
+                    : """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"private-challenge","session_secret":"private-secret"}""")
+            });
+        }
     }
 }

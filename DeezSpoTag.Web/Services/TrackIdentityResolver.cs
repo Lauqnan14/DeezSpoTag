@@ -50,25 +50,23 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     private static readonly TimeSpan SoundCloudResolveTimeout = TimeSpan.FromSeconds(15);
     private static readonly MemoryCache AppleIdentityCache = new(new MemoryCacheOptions { SizeLimit = 512 });
 
-    // One bounded operational-failure memory for the Qobuz catalogue. Downloads are
-    // processed one file at a time and every attempt re-runs this matrix, so an origin-wide
-    // Qobuz outage (403 edge denial, throttling, or a lookup that hangs to the timeout)
-    // otherwise costs every queued file the same multi-route catalog searches plus the
-    // resolve timeout before the step with a known identity can run. A conclusive negative
-    // is recording-specific and is never cached here; only thrown/timeout failures are, and
-    // the cached evidence is replayed so later attempts classify the skip identically.
-    //
-    // The cooldown escalates with consecutive failures (15 → 60 → 240 minutes): a fixed short
-    // window re-fired the same doomed search every five minutes for days, which is how the
-    // egress IP's reputation burned down to a hard block. A success resets the streak.
-    // The escalation ladder below defines the delay; the field is kept only for the
-    // reset-on-success semantics and no longer read as a fixed window.
-    private static readonly TimeSpan QobuzOperationalFailureCooldown = TimeSpan.FromMinutes(15);
+    // Operational failures belong to the recording lookup, not the singleton resolver.
+    // Keep the 15 → 60 → 240 minute safeguards for equivalent retries without borrowing
+    // another recording's route coverage. Provider-wide cooldowns remain in the transport.
     private readonly object _qobuzOperationalFailureGate = new();
-    private DateTimeOffset _qobuzOperationalFailureUntilUtc;
-    private string? _qobuzOperationalFailureReason;
-    private IReadOnlyList<LookupRouteEvidence>? _qobuzOperationalFailureEvidence;
-    private int _qobuzOperationalFailureStreak;
+    private readonly Dictionary<(TrackMatchSource Source, bool Strict, string? Query), QobuzOperationalFailure>
+        _qobuzOperationalFailures = new();
+
+    private sealed class QobuzOperationalFailure
+    {
+        public DateTimeOffset UntilUtc;
+        public string? Reason;
+        public IReadOnlyList<LookupRouteEvidence>? Evidence;
+        public int _qobuzOperationalFailureStreak;
+    }
+
+    private static (TrackMatchSource Source, bool Strict, string? Query) QobuzFailureKey(IdentityState state)
+        => (ToMatchSource(state), state.IsYouTubeSource, state.ConversionQuery);
 
     private readonly ISpotifyIdResolver _spotifyIdResolver;
     private readonly SpotifyMetadataService _spotifyMetadataService;
@@ -1648,16 +1646,25 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     }
 
     private void RecordQobuzOperationalFailure(
+        IdentityState state,
         string reason,
         IReadOnlyList<LookupRouteEvidence>? evidence)
     {
         lock (_qobuzOperationalFailureGate)
         {
-            _qobuzOperationalFailureStreak++;
-            _qobuzOperationalFailureUntilUtc = DateTimeOffset.UtcNow.Add(
-                QobuzOperationalBackoffDelay(_qobuzOperationalFailureStreak));
-            _qobuzOperationalFailureReason = reason;
-            _qobuzOperationalFailureEvidence = evidence is { Count: > 0 } ? evidence.ToList() : null;
+            var key = QobuzFailureKey(state);
+            if (!_qobuzOperationalFailures.TryGetValue(key, out var failure))
+            {
+                // Bound memory in the singleton; discard the oldest retry window first.
+                if (_qobuzOperationalFailures.Count >= 512)
+                    _qobuzOperationalFailures.Remove(_qobuzOperationalFailures.MinBy(pair => pair.Value.UntilUtc).Key);
+                _qobuzOperationalFailures[key] = failure = new QobuzOperationalFailure();
+            }
+            failure._qobuzOperationalFailureStreak++;
+            failure.UntilUtc = DateTimeOffset.UtcNow.Add(
+                QobuzOperationalBackoffDelay(failure._qobuzOperationalFailureStreak));
+            failure.Reason = reason;
+            failure.Evidence = evidence is { Count: > 0 } ? evidence.ToList() : null;
         }
     }
 
@@ -1677,10 +1684,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         var cachedFailureUntilUtc = default(DateTimeOffset);
         lock (_qobuzOperationalFailureGate)
         {
-            var coolingDown = DateTimeOffset.UtcNow < _qobuzOperationalFailureUntilUtc;
-            cachedFailureReason = coolingDown ? _qobuzOperationalFailureReason : null;
-            cachedFailureEvidence = coolingDown ? _qobuzOperationalFailureEvidence : null;
-            cachedFailureUntilUtc = _qobuzOperationalFailureUntilUtc;
+            _qobuzOperationalFailures.TryGetValue(QobuzFailureKey(state), out var failure);
+            var coolingDown = failure is not null && DateTimeOffset.UtcNow < failure.UntilUtc;
+            cachedFailureReason = coolingDown ? failure!.Reason : null;
+            cachedFailureEvidence = coolingDown ? failure!.Evidence : null;
+            cachedFailureUntilUtc = failure?.UntilUtc ?? default;
         }
         if (cachedFailureReason is not null)
         {
@@ -1736,7 +1744,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             {
                 var failureReason =
                     $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.Failure.Message)}";
-                RecordQobuzOperationalFailure(failureReason, qobuzLookupEvidence);
+                RecordQobuzOperationalFailure(state, failureReason, qobuzLookupEvidence);
                 candidates.Add(RejectedWithEvidence(Qobuz, failureReason, qobuzLookupEvidence));
                 return;
             }
@@ -1753,8 +1761,13 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 "Qobuz identity diagnostic: elapsed={ElapsedMs}ms inheritedCancel={Inherited} routes={Routes} requiredBudget={Budget}s",
                 qobuzWatch.ElapsedMilliseconds, cancellationToken.IsCancellationRequested,
                 accumulatedQobuzEvidence.Count, RequiredCatalogResolveTimeout.TotalSeconds);
-            RecordQobuzOperationalFailure("qobuz-timeout", accumulatedQobuzEvidence);
-            candidates.Add(RejectedWithEvidence(Qobuz, "qobuz-timeout", accumulatedQobuzEvidence));
+            // Completed sibling routes cannot prove absence when the overall lookup expired.
+            // Keep their evidence and add the deadline as its own incomplete required route.
+            var timeoutEvidence = accumulatedQobuzEvidence.ToList();
+            timeoutEvidence.Add(new LookupRouteEvidence("qobuz:identity-timeout", true, false, false,
+                FallbackFailureClassifier.ProviderTimeout, Detail: "Qobuz identity lookup timed out"));
+            RecordQobuzOperationalFailure(state, "qobuz-timeout", timeoutEvidence);
+            candidates.Add(RejectedWithEvidence(Qobuz, "qobuz-timeout", timeoutEvidence));
             return;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1764,7 +1777,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             // "qobuz-error" erased a 401/403 outage and made it look like an absence.
             var genericFailureReason =
                 $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}";
-            RecordQobuzOperationalFailure(genericFailureReason, accumulatedQobuzEvidence);
+            RecordQobuzOperationalFailure(state, genericFailureReason, accumulatedQobuzEvidence);
             candidates.Add(Rejected(Qobuz, genericFailureReason));
             return;
         }
@@ -1783,12 +1796,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         // outage starts a fresh escalation instead of inheriting the old streak.
         lock (_qobuzOperationalFailureGate)
         {
-            if (_qobuzOperationalFailureUntilUtc != default)
+            var key = QobuzFailureKey(state);
+            if (_qobuzOperationalFailures.TryGetValue(key, out var failure))
             {
-                _qobuzOperationalFailureUntilUtc = default;
-                _qobuzOperationalFailureReason = null;
-                _qobuzOperationalFailureEvidence = null;
-                _qobuzOperationalFailureStreak = 0;
+                failure._qobuzOperationalFailureStreak = 0;
+                _qobuzOperationalFailures.Remove(key);
             }
         }
         state.Isrc ??= resolved.Track.ISRC;
@@ -2012,9 +2024,42 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             return;
         }
 
-        if (state.IsYouTubeSource && (!string.Equals(TrackCandidateValidator.NormalizeIsrc(resolved.Isrc), TrackCandidateValidator.NormalizeIsrc(state.Isrc), StringComparison.Ordinal)
-            || !TrackCandidateValidator.Validate(new(state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs), new(resolved.Id, resolved.Isrc, resolved.Title, resolved.Artist, resolved.Album, resolved.DurationMs), new(RequireCandidateDurationWhenSourceHasDuration: true)).Accepted))
-        { candidates.Add(Rejected(Amazon, "recording-verification-failed")); return; }
+        if (state.IsYouTubeSource)
+        {
+            var source = ToMatchSource(state);
+            var match = new TrackMatchCandidate(resolved.Id, resolved.Isrc, resolved.Title,
+                resolved.Artist, resolved.Album, resolved.DurationMs);
+            var sourceIsrc = TrackCandidateValidator.NormalizeIsrc(source.Isrc);
+            var candidateIsrc = TrackCandidateValidator.NormalizeIsrc(match.Isrc);
+            var isrcContradiction = !string.Equals(candidateIsrc, sourceIsrc, StringComparison.Ordinal);
+            // A missing candidate ISRC (when the source has one) or a required candidate
+            // duration is absent evidence, not proof of a different recording. When the
+            // source itself has no ISRC, retain the previous metadata-validation path.
+            var missingEvidence =
+                (!string.IsNullOrEmpty(sourceIsrc) && string.IsNullOrEmpty(candidateIsrc))
+                || (source.DurationMs is > 0 && match.DurationMs is not > 0);
+            var validation = missingEvidence
+                ? new TrackCandidateValidationResult(false, "missing_recording_evidence", 0)
+                : TrackCandidateValidator.Validate(source, match,
+                    new(RequireCandidateDurationWhenSourceHasDuration: true));
+            if (isrcContradiction && validation.Accepted)
+            {
+                validation = new TrackCandidateValidationResult(false, "isrc_mismatch", 0);
+            }
+            if (isrcContradiction || !validation.Accepted)
+            {
+                var disposition = FallbackFailureClassifier.ClassifyCandidateRejection(
+                    source, match, validation, !missingEvidence);
+                var unresolved = disposition == LookupCandidateDisposition.Unresolved;
+                var evidence = amazonLookupEvidence?.ToList() ?? [];
+                evidence.Add(new LookupRouteEvidence("amazon:recording-verification", true, true, true,
+                    unresolved ? FallbackFailureClassifier.IdentityUnresolved : null,
+                    Candidates: [new("amazon:recording-verification", resolved.Id, disposition, validation.Reason)]));
+                candidates.Add(RejectedWithEvidence(Amazon,
+                    unresolved ? "recording-evidence-missing" : "recording-verification-failed", evidence));
+                return;
+            }
+        }
         state.SetMatchedMetadata(resolved.Title, resolved.Artist, resolved.Album, resolved.Isrc, resolved.DurationMs);
         state.AmazonId = resolved.Id;
         state.AmazonUrl = resolved.Url;

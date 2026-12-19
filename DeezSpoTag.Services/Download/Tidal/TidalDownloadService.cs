@@ -165,7 +165,10 @@ public sealed class TidalDownloadService
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
             () => _client,
-            _zarzSessions, zarzOptionsResolver);
+            _zarzSessions, zarzOptionsResolver,
+            (stage, elapsedMs, succeeded) => _logger.LogInformation(
+                "Tidal acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                stage, elapsedMs, succeeded));
     }
 
     public async Task<string> DownloadAsync(
@@ -2195,7 +2198,14 @@ public sealed class TidalDownloadService
 
     private async Task DownloadFileAsync(string url, string outputPath, Func<double, double, Task>? progressCallback, CancellationToken cancellationToken)
     {
-        try { await DownloadStreamHelper.DownloadFileAsync(_client, url, outputPath, progressCallback, cancellationToken); }
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            await DownloadStreamHelper.DownloadFileAsync(_client, url, outputPath, progressCallback,
+                cancellationToken, onFirstByte: () => _logger.LogInformation(
+                    "Tidal acquisition audio-first-byte elapsedMs={ElapsedMs}",
+                    (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+        }
         catch (InvalidDataException ex) when (ex.Message == "Audio server returned an empty file.")
         {
             throw new InvalidDataException("Tidal audio asset download produced a zero-byte file.", ex);
@@ -2379,6 +2389,8 @@ public sealed class TidalDownloadService
             .ToArray();
         var completed = 0;
         var merged = false;
+        var firstSegmentByteReported = 0;
+        var segmentStarted = Stopwatch.GetTimestamp();
         using var progressGate = new SemaphoreSlim(1, 1);
 
         try
@@ -2399,7 +2411,13 @@ public sealed class TidalDownloadService
                 {
                     if (!IOFile.Exists(segmentPaths[index]) || new FileInfo(segmentPaths[index]).Length == 0)
                         await DownloadSegmentToFileWithRetryAsync(
-                            segmentUrls[index], segmentPaths[index], token);
+                            segmentUrls[index], segmentPaths[index], token,
+                            () =>
+                            {
+                                if (Interlocked.Exchange(ref firstSegmentByteReported, 1) == 0)
+                                    _logger.LogInformation("Tidal acquisition audio-first-byte elapsedMs={ElapsedMs}",
+                                        (long)Stopwatch.GetElapsedTime(segmentStarted).TotalMilliseconds);
+                            });
 
                     var finished = Interlocked.Increment(ref completed);
                     if (progressCallback == null)
@@ -2442,8 +2460,9 @@ public sealed class TidalDownloadService
     }
 
     private Task DownloadSegmentToFileWithRetryAsync(
-        string url, string segmentPath, CancellationToken cancellationToken)
-        => DownloadStreamHelper.DownloadFileAsync(_client, url, segmentPath, null, cancellationToken);
+        string url, string segmentPath, CancellationToken cancellationToken, Action? onFirstByte = null)
+        => DownloadStreamHelper.DownloadFileAsync(_client, url, segmentPath, null, cancellationToken,
+            onFirstByte: onFirstByte);
 
     private static Task MergeSegmentsInOrderAsync(
         IReadOnlyList<string> segmentPaths,
@@ -3287,6 +3306,13 @@ public sealed class TidalDownloadService
                     trackId,
                     DeezSpoTag.Core.Security.LogSanitizer.OneLine(quality));
             }
+        }
+
+        // Provider health/retry metadata has already been recorded. Preserve the actual
+        // acquisition failure type; a budget timeout is not an empty manifest response.
+        if (lastFailure is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(lastFailure).Throw();
         }
 
         throw new InvalidOperationException(

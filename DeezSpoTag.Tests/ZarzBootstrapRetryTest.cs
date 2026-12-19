@@ -18,6 +18,80 @@ namespace DeezSpoTag.Tests;
 /// </summary>
 public sealed class ZarzBootstrapRetryTest
 {
+    [Theory]
+    [InlineData(HttpStatusCode.OK)]
+    [InlineData(HttpStatusCode.PreconditionRequired)]
+    public async Task Bootstrap_BackgroundChallengeWithoutCallback_IsNotAMissingChallenge(HttpStatusCode status)
+    {
+        var handler = new QueueHandler(Json(
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"private-challenge","session_id":"untrusted-id","session_secret":"private-secret"}""",
+            status));
+        var result = await CreateClient(handler).BootstrapSessionAsync(
+            new ZarzSignedSession { InstallId = "existing-install" }, null, CancellationToken.None);
+
+        Assert.False(result.Session.IsUsable);
+        Assert.Equal("existing-install", result.Session.InstallId);
+        Assert.Empty(result.Session.SessionId);
+        Assert.Empty(result.Session.SessionSecret);
+        Assert.Null(result.VerificationUrl);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("auth_url")]
+    [InlineData("challenge_url")]
+    public async Task Bootstrap_BackgroundUsesExplicitChallengeUrlWhenIdAlsoPresent(string urlField)
+    {
+        var handler = new QueueHandler(Json(
+            $$"""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"chl_fixture","{{urlField}}":"https://auth.example/challenge"}""",
+            HttpStatusCode.PreconditionRequired));
+        var result = await CreateClient(handler).BootstrapSessionAsync(null, null, CancellationToken.None);
+
+        Assert.Equal("https://auth.example/challenge", result.VerificationUrl);
+        Assert.False(result.Session.IsUsable);
+    }
+
+    [Fact]
+    public async Task Bootstrap_VerificationResponseNeverAcceptsCredentialFieldsAsVerified()
+    {
+        var handler = new QueueHandler(Json(
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"chl_fixture","session_id":"untrusted-id","session_secret":"private-secret","expires_at":"2099-01-01T00:00:00Z"}""",
+            HttpStatusCode.PreconditionRequired));
+        var result = await CreateClient(handler).BootstrapSessionAsync(null, null, CancellationToken.None);
+
+        Assert.False(result.Session.IsUsable);
+        Assert.Empty(result.Session.SessionSecret);
+        Assert.Null(result.VerificationUrl);
+    }
+
+    [Fact]
+    public async Task Bootstrap_VerificationResponseWithoutChallenge_FailsWithSanitizedShape()
+    {
+        var handler = new QueueHandler(Json(
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","session_secret":"private-secret"}""",
+            HttpStatusCode.PreconditionRequired));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CreateClient(handler).BootstrapSessionAsync(null, null, CancellationToken.None));
+
+        Assert.Contains("did not return a verification challenge", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-secret", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bootstrap_InteractiveRecoveryUsesAppCallbackInsteadOfExplicitUrl()
+    {
+        var handler = new QueueHandler(Json(
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"chl_fixture","auth_url":"https://other.example/mobile-callback"}""",
+            HttpStatusCode.PreconditionRequired));
+        var result = await CreateClient(handler).BootstrapSessionAsync(
+            new ZarzSignedSession { InstallId = "existing-install" }, "https://app.example", CancellationToken.None);
+
+        Assert.Contains("/challenge?id=chl_fixture", result.VerificationUrl, StringComparison.Ordinal);
+        Assert.Contains("cb=https%3A%2F%2Fapp.example%2Fapi%2Fpublic-download%2Fsession-grant", result.VerificationUrl, StringComparison.Ordinal);
+        Assert.DoesNotContain("other.example", result.VerificationUrl, StringComparison.Ordinal);
+        Assert.Contains("state%3Dexisting-install", result.VerificationUrl, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Bootstrap_RetriesTransient503_ThenSucceeds()
     {

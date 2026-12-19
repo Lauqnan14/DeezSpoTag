@@ -3805,7 +3805,7 @@ public static partial class EngineAudioPostDownloadHelper
                 payload,
                 FailedStatus,
                 FallbackFailureClassifier.Classify(exception),
-                exception.Message)
+                FallbackFailureClassifier.BuildAcquisitionFailureDetail(exception))
             {
                 FailureStage = FallbackFailureClassifier.AcquisitionStage,
                 ValidatedIdentity = ResolveValidatedAudioIdentity(payload, stepEngine),
@@ -3841,7 +3841,7 @@ public static partial class EngineAudioPostDownloadHelper
         await CancelPrefetchAndWaitAsync(queueUuid, PrefetchCancelDrainTimeout, CancellationToken.None);
         var failureMessage = !string.IsNullOrWhiteSpace(payload?.ResolutionError)
             ? payload.ResolutionError
-            : exception.Message;
+            : FallbackFailureClassifier.BuildAcquisitionFailureDetail(exception);
         var terminalStatus = ResolveTerminalDownloadStatus(payload, queueUuid, failureMessage, context.Logger);
         var finalDestinationDedupeBlock = IsFinalDestinationDedupeBlock(failureMessage);
         if (finalDestinationDedupeBlock

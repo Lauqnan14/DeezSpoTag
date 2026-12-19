@@ -700,6 +700,53 @@ public sealed class TidalStereoQualitySeparationTest
         return service;
     }
 
+    [Fact]
+    public async Task AcquisitionBudgetTimeout_PreservesTypedCauseInsteadOfNoManifest()
+    {
+        var root = Path.Join(Path.GetTempPath(), "tidal-budget-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var config = new TestConfigRootScope(root);
+        try
+        {
+            var timeout = new TimeoutException("Stream resolution budget exhausted.");
+            using var client = new HttpClient(new ManifestRefreshHandler(request =>
+                request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"ticket":"fixture"}""") }
+                    : throw timeout));
+            var service = await CreateSignedDownloadServiceAsync(client, new UnauthenticatedTidalAccessTokenProvider());
+            var failure = await Assert.ThrowsAsync<TimeoutException>(() => service.DownloadAsync(
+                new TidalDownloadRequest { TidalId = "812345678989", Quality = "LOSSLESS", OutputDir = root },
+                false, null, null, CancellationToken.None));
+            Assert.Same(timeout, failure);
+            Assert.Equal(FallbackFailureClassifier.ProviderTimeout, FallbackFailureClassifier.Classify(failure));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task AcquisitionCallerCancellation_IsNotChangedToTimeoutOrNoManifest()
+    {
+        var root = Path.Join(Path.GetTempPath(), "tidal-cancel-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var config = new TestConfigRootScope(root);
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            using var client = new HttpClient(new ManifestRefreshHandler(_ =>
+            {
+                cancellation.Cancel();
+                throw new OperationCanceledException(cancellation.Token);
+            }));
+            var service = await CreateSignedDownloadServiceAsync(client, new UnauthenticatedTidalAccessTokenProvider());
+            var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.DownloadAsync(
+                new TidalDownloadRequest { TidalId = "812345678990", Quality = "LOSSLESS", OutputDir = root },
+                false, null, null, cancellation.Token));
+            Assert.True(cancellation.IsCancellationRequested);
+            Assert.True(failure.CancellationToken.IsCancellationRequested);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     private sealed class CombinedCatalogHandler(string trackId, Func<string> mediaUrl) : DelegatingHandler(new HttpClientHandler())
     {
         public int ManifestRequests { get; private set; }

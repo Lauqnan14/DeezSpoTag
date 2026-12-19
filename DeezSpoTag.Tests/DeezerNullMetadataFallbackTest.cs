@@ -78,7 +78,7 @@ public sealed class DeezerNullMetadataFallbackTest
         using var harness = await Harness.CreateAsync(MetadataMode.EmptyTrack);
         const string contract = """{"code":"PROVIDER_UNAVAILABLE","origin":"provider","retryable":true,"retry_mode":"same_operation"}""";
         var failure = new HttpRequestException(
-            $"Deezer download API failed with HTTP 503: {contract}",
+            $"Deezer download API failed with HTTP 503: {contract} https://cdn.invalid/audio?token=do-not-persist\r\nAuthorization: Bearer secret",
             null,
             HttpStatusCode.ServiceUnavailable);
 
@@ -96,6 +96,14 @@ public sealed class DeezerNullMetadataFallbackTest
         var attempt = Assert.Single(payload.FallbackHistory);
         Assert.Equal("step-0", attempt.StepId);
         Assert.Equal(503, attempt.HttpStatusCode);
+        Assert.Equal(FallbackFailureClassifier.ProviderTransient, attempt.ErrorClass);
+        Assert.Contains("HTTP 503", attempt.Detail);
+        Assert.Contains("PROVIDER_UNAVAILABLE", attempt.Detail);
+        Assert.DoesNotContain("do-not-persist", attempt.Detail);
+        Assert.DoesNotContain("Bearer secret", attempt.Detail);
+        Assert.DoesNotContain('\n', attempt.Detail);
+        Assert.DoesNotContain("do-not-persist", item.Error);
+        Assert.DoesNotContain("Bearer secret", item.Error);
         Assert.Contains("PROVIDER_UNAVAILABLE", attempt.ProviderContract);
         Assert.Equal(retryAt, attempt.RetryAfterUtc);
         Assert.False(attempt.DeferredBeforeRequest);
