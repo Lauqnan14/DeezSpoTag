@@ -1702,10 +1702,11 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 }
             }
         }
-        catch (Exception failure)
+        catch (Exception failure) when (failure is not null)
         {
             // Preserved for the finally below: a renewal fault must not replace the run's
-            // own failure.
+            // own failure. The filter keeps this catch-all explicit (a caught exception is
+            // never null) so the run failure is preserved for every exception type.
             runFailure = failure;
             throw;
         }

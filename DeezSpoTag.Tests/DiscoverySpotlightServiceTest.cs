@@ -226,9 +226,9 @@ public sealed class DiscoverySpotlightServiceTest
         DiscoverySpotlightService.EnsureGenerationIdentity(response);
 
         Assert.False(string.IsNullOrWhiteSpace(response.GenerationId));
-        Assert.Equal(generated.AddHours(4), response.ExpiresAtUtc);
-        Assert.False(DiscoverySpotlightService.IsExpired(response, generated.AddHours(4).AddSeconds(-1)));
-        Assert.True(DiscoverySpotlightService.IsExpired(response, generated.AddHours(4)));
+        Assert.Equal(generated.AddHours(8), response.ExpiresAtUtc);
+        Assert.False(DiscoverySpotlightService.IsExpired(response, generated.AddHours(8).AddSeconds(-1)));
+        Assert.True(DiscoverySpotlightService.IsExpired(response, generated.AddHours(8)));
         Assert.True(DiscoverySpotlightService.GenerationMatches(response, response.GenerationId));
         Assert.False(DiscoverySpotlightService.GenerationMatches(response, "gen-other"));
         Assert.False(DiscoverySpotlightService.GenerationMatches(response, null));

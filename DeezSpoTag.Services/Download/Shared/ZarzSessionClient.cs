@@ -285,6 +285,8 @@ public sealed class ZarzSessionClient
             }
             catch (IOException)
             {
+                // Documented above: entitlement confirmation is best-effort bookkeeping;
+                // the issued ticket remains usable even if confirming it failed on disk.
             }
         }
         return value;

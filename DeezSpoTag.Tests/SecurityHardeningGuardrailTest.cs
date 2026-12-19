@@ -193,6 +193,7 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>ReviewApiControllerActionTest.cs - blocks on controller stage tasks with GetAwaiter().GetResult() to observe staged-group behaviour, and runs actions via Task.Run so the test thread can coordinate staging.</item>
     ///         <item>ReviewStoreTest.cs - competing store claims run via Task.Run and block on ManualResetEventSlim gates (gate.Wait) to prove concurrent claim behaviour.</item>
     ///         <item>WatchlistRunCoordinatorHardeningTest.cs - sync-over-async request-body read inside the fake HTTP handler.</item>
+    ///         <item>DeezSpoTagSettingsService.cs - the synchronous settings load takes the credential-file semaphore (gate.Wait) shared with PlatformAuthService; the load path has no async entry point.</item>
     ///     </list>
     ///     A new entry should come with its reason here rather than being added silently, and anything
     ///     not listed must be made async.
@@ -203,6 +204,7 @@ public sealed class SecurityHardeningGuardrailTest
         "AmazonAcquisitionRootCauseTest.cs",
         "AutoTagService.PathHelpers.cs",
         "AutoTagServiceEligibilityTest.cs",
+        "DeezSpoTagSettingsService.cs",
         "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
         "PublicApiDefinitionCatalog.cs",
@@ -234,6 +236,8 @@ public sealed class SecurityHardeningGuardrailTest
     ///     <para>
     ///         PlaylistPlatformSnapshotTest, SoulseekConnectionServiceTest and SoundCloudAutoTagProviderTest
     ///         wrap delegates they observe from outside the test's own async flow.
+    ///         SettingsFileSafetyTest.cs fans concurrent settings writes out via Task.Run and awaits
+    ///         them through Task.WhenAll to prove the writers serialize safely.
     ///         SoulseekRepositoryTest awaits both Task.Run calls through Task.WhenAll to exercise
     ///         competing source-path claims from separate repository instances.
     ///         RecommendationCacheServingTest holds a SQLite writer transaction on the test thread
@@ -295,6 +299,7 @@ public sealed class SecurityHardeningGuardrailTest
         "RecommendationCacheServingTest.cs",
         "ReviewApiControllerActionTest.cs",
         "ReviewStoreTest.cs",
+        "SettingsFileSafetyTest.cs",
         "SoulseekApiController.cs",
         "SoulseekConnectionServiceTest.cs",
         "SoulseekRepositoryTest.cs",
