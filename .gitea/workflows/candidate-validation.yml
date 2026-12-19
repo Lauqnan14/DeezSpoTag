@@ -135,8 +135,6 @@ jobs:
             --env DEEZSPOTAG_DATA_DIR=/data \
             --env DEEZSPOTAG_CONFIG_DIR=/data \
             --env DEEZSPOTAG_DATA_PROTECTION_KEYS_DIR=/data/security/data-protection-keys \
-            --env DEEZSPOTAG_APPLE_WRAPPER_MODE=external \
-            --env DEEZSPOTAG_APPLE_WRAPPER_HOST=127.0.0.1 \
             --volume "$TEST_DATA_VOLUME:/data" \
             --tmpfs /downloads:uid=1000,gid=1000,mode=0770 \
             --tmpfs /review:uid=1000,gid=1000,mode=0770 \

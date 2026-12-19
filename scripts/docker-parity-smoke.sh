@@ -2,39 +2,26 @@
 set -euo pipefail
 
 IMAGE="${1:-deezspotag-web:local}"
-APPLE_WRAPPER_IMAGE="${PARITY_APPLE_WRAPPER_IMAGE:-}"
 PORT="${PARITY_TEST_PORT:-18668}"
 EXPECTED_BUILD_VERSION="${PARITY_EXPECTED_BUILD_VERSION:-}"
 PLATFORM="${PARITY_TEST_PLATFORM:-}"
 REQUIRE_MP4DECRYPT="${PARITY_REQUIRE_MP4DECRYPT:-0}"
 HOST_DATA_DIR="${PARITY_TEST_DATA_DIR:-}"
 HOST_DOWNLOADS_DIR="${PARITY_TEST_DOWNLOADS_DIR:-}"
-HOST_WRAPPER_DATA_DIR="${PARITY_TEST_WRAPPER_DATA_DIR:-}"
-HOST_WRAPPER_SESSION_DIR="${PARITY_TEST_WRAPPER_SESSION_DIR:-}"
 APP_CONTAINER_NAME="deezspotag-parity-smoke-$$"
-WRAPPER_CONTAINER_NAME="deezspotag-apple-wrapper-parity-smoke-$$"
 AUTO_DATA_DIR="0"
 AUTO_DOWNLOADS_DIR="0"
-AUTO_WRAPPER_DATA_DIR="0"
-AUTO_WRAPPER_SESSION_DIR="0"
 APP_BASE_URL="http://127.0.0.1:${PORT}"
 PARITY_USER="admin"
 PARITY_PASSWORD="ParitySmokePass123!"
 
 cleanup() {
   docker rm -f "${APP_CONTAINER_NAME}" >/dev/null 2>&1 || true
-  docker rm -f "${WRAPPER_CONTAINER_NAME}" >/dev/null 2>&1 || true
   if [ "${AUTO_DATA_DIR}" = "1" ] && [ -n "${HOST_DATA_DIR}" ] && [ -d "${HOST_DATA_DIR}" ]; then
     rm -rf "${HOST_DATA_DIR}" >/dev/null 2>&1 || true
   fi
   if [ "${AUTO_DOWNLOADS_DIR}" = "1" ] && [ -n "${HOST_DOWNLOADS_DIR}" ] && [ -d "${HOST_DOWNLOADS_DIR}" ]; then
     rm -rf "${HOST_DOWNLOADS_DIR}" >/dev/null 2>&1 || true
-  fi
-  if [ "${AUTO_WRAPPER_DATA_DIR}" = "1" ] && [ -n "${HOST_WRAPPER_DATA_DIR}" ] && [ -d "${HOST_WRAPPER_DATA_DIR}" ]; then
-    rm -rf "${HOST_WRAPPER_DATA_DIR}" >/dev/null 2>&1 || true
-  fi
-  if [ "${AUTO_WRAPPER_SESSION_DIR}" = "1" ] && [ -n "${HOST_WRAPPER_SESSION_DIR}" ] && [ -d "${HOST_WRAPPER_SESSION_DIR}" ]; then
-    rm -rf "${HOST_WRAPPER_SESSION_DIR}" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -107,20 +94,10 @@ if [ -z "${HOST_DOWNLOADS_DIR}" ]; then
   AUTO_DOWNLOADS_DIR="1"
 fi
 
-if [ -z "${HOST_WRAPPER_DATA_DIR}" ]; then
-  HOST_WRAPPER_DATA_DIR="$(mktemp -d -t deezspotag-parity-wrapper-data-XXXXXX)"
-  AUTO_WRAPPER_DATA_DIR="1"
-fi
+mkdir -p "${HOST_DATA_DIR}" "${HOST_DOWNLOADS_DIR}"
+chmod 0777 "${HOST_DATA_DIR}" "${HOST_DOWNLOADS_DIR}"
 
-if [ -z "${HOST_WRAPPER_SESSION_DIR}" ]; then
-  HOST_WRAPPER_SESSION_DIR="$(mktemp -d -t deezspotag-parity-wrapper-session-XXXXXX)"
-  AUTO_WRAPPER_SESSION_DIR="1"
-fi
-
-mkdir -p "${HOST_DATA_DIR}" "${HOST_DOWNLOADS_DIR}" "${HOST_WRAPPER_DATA_DIR}" "${HOST_WRAPPER_SESSION_DIR}"
-chmod 0777 "${HOST_DATA_DIR}" "${HOST_DOWNLOADS_DIR}" "${HOST_WRAPPER_DATA_DIR}" "${HOST_WRAPPER_SESSION_DIR}"
-
-echo "[1/6] Checking runtime dependencies in ${IMAGE}..."
+echo "[1/5] Checking runtime dependencies in ${IMAGE}..."
 docker_run --rm -e PARITY_REQUIRE_MP4DECRYPT="${REQUIRE_MP4DECRYPT}" --entrypoint /bin/sh "${IMAGE}" -c '
 set -e
 timeout 20s ffmpeg -version >/dev/null
@@ -205,36 +182,7 @@ test -f /app/Tools/vibe_analyzer.py
 test -d /app/Tools/models
 '
 
-if [ -n "${APPLE_WRAPPER_IMAGE}" ]; then
-echo "[2/6] Checking wrapper image runtime contract..."
-docker_run --rm --entrypoint /bin/sh "${APPLE_WRAPPER_IMAGE}" -c '
-set -e
-test -x /opt/apple-wrapper/wrapper
-test -x /opt/apple-wrapper/rootfs/system/bin/main
-test -x /opt/apple-wrapper/entrypoint.sh
-'
-
-echo "[3/6] Starting wrapper smoke container (shared-control contract)..."
-docker_run -d \
-  --name "${WRAPPER_CONTAINER_NAME}" \
-  --network host \
-  -v "${HOST_WRAPPER_DATA_DIR}:/opt/apple-wrapper/data" \
-  -v "${HOST_WRAPPER_SESSION_DIR}:/opt/apple-wrapper/rootfs/data/data/com.apple.android.music" \
-  -v /dev/urandom:/opt/apple-wrapper/rootfs/dev/urandom:ro \
-  -v /dev/random:/opt/apple-wrapper/rootfs/dev/random:ro \
-  "${APPLE_WRAPPER_IMAGE}" >/dev/null
-
-sleep 5
-if ! docker ps --format '{{.Names}}' | grep -Fxq "${WRAPPER_CONTAINER_NAME}"; then
-  echo "Wrapper parity smoke failed. Last wrapper logs:" >&2
-  docker logs "${WRAPPER_CONTAINER_NAME}" || true
-  exit 1
-fi
-else
-  echo "Skipping wrapper parity checks (no wrapper image supplied)."
-fi
-
-echo "[4/7] Initializing the application database..."
+echo "[2/5] Initializing the application database..."
 mkdir -p "${HOST_DATA_DIR}/analysis"
 cat > "${HOST_DATA_DIR}/analysis/settings.json" <<'JSON'
 {"enabled":false,"batchSize":10,"intervalMinutes":5,"useLibraryOrder":false,"libraryOrder":[]}
@@ -243,8 +191,6 @@ start_app_container
 if ! wait_for_app; then
   echo "Parity smoke test failed. Last app logs:"
   docker logs "${APP_CONTAINER_NAME}" || true
-  echo "Last wrapper logs:"
-  docker logs "${WRAPPER_CONTAINER_NAME}" || true
   exit 1
 fi
 docker stop --time 30 "${APP_CONTAINER_NAME}" >/dev/null
@@ -252,7 +198,7 @@ docker rm "${APP_CONTAINER_NAME}" >/dev/null
 docker_run --rm --entrypoint /bin/sh -v "${HOST_DATA_DIR}:/data" "${IMAGE}" -c \
   'chmod 0777 /data/db/library /data/db/library/deezspotag.db'
 
-echo "[5/7] Seeding two Application-level enhanced Vibe analysis candidates..."
+echo "[3/5] Seeding two Application-level enhanced Vibe analysis candidates..."
 ffmpeg -hide_banner -loglevel error -nostdin -y \
   -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=8" \
   -c:a flac "${HOST_DOWNLOADS_DIR}/vibe-app-1.flac"
@@ -282,7 +228,7 @@ cat > "${HOST_DATA_DIR}/analysis/settings.json" <<'JSON'
 {"enabled":true,"batchSize":10,"intervalMinutes":5,"useLibraryOrder":false,"libraryOrder":[]}
 JSON
 
-echo "[6/7] Running application-level enhanced Vibe analysis..."
+echo "[4/5] Running application-level enhanced Vibe analysis..."
 start_app_container
 if ! wait_for_app; then
   echo "Parity smoke test failed. Last app logs:"
@@ -370,7 +316,7 @@ if docker logs "${APP_CONTAINER_NAME}" 2>&1 | grep -Fq "Essentia analysis failed
   exit 1
 fi
 
-echo "[7/7] Auditing source/image parity markers..."
+echo "[5/5] Auditing source/image parity markers..."
 assert_image_file_hash_matches_source "DeezSpoTag.Web/wwwroot/js/library.js" "/app/wwwroot/js/library.js"
 assert_image_file_hash_matches_source "DeezSpoTag.Web/wwwroot/js/library-album-page.js" "/app/wwwroot/js/library-album-page.js"
 assert_image_file_hash_matches_source "DeezSpoTag.Web/wwwroot/js/library-interactions.js" "/app/wwwroot/js/library-interactions.js"

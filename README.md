@@ -329,7 +329,6 @@ DeezSpoTag was informed by ideas, architecture patterns, and implementation appr
 - **Meloday** and its maintainer community.
 - **WhatsMyBitrate** by oren-cohen and contributors.
 - **syrics-web** (MIT) by Akash R. Chandran.
-- **wrapper** by WorldObservationLog.
 - **Apple Music API / tooling references** including work by Myp3a and Sendy McSenderson.
 - **amcore-hiro-go** (AGPL-3.0) by SyngUp and contributors — FairPlay device identity/GUID derivation and content-key handling ported to C# under `DeezSpoTag.Services/Download/Apple/FairPlay/`; see `LICENSE.amcore-hiro-go.txt` in that directory for the upstream license text.
 - **Amazon Music API** (MIT) by NOT DELTA.

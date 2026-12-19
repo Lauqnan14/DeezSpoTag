@@ -206,7 +206,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/TidalPublicProviderRegistry.cs)
         add_tests_matching '^(PublicProviderRegistryShared|TidalApiProviderSource)Test$' ;;
       DeezSpoTag.Web/Views/Login/Index.cshtml)
-        add_tests_matching '^(LoginViewPresentation|IdentityLoginAntiforgeryGuardrail|PublicApiProviderRenderingGuardrail|PublicDownloadSessionFreshness)Test$' ;;
+        add_tests_matching '^(LoginViewPresentation|IdentityLoginAntiforgeryGuardrail|PublicApiProviderRenderingGuardrail|PublicDownloadSessionFreshness|AppleMusicAccountLoginTab)Test$' ;;
       DeezSpoTag.Web/Views/Shared/_LoginPlatformIdentityScripts.cshtml)
         add_tests_matching '^(LoginViewPresentation|TabPreferenceConsolidationGuardrail)Test$' ;;
       DeezSpoTag.Web/Views/Shared/_TrackQuickDownloadStyles.cshtml)
@@ -243,8 +243,6 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^SonarGuardrailParityTest$' ;;
       scripts/gen_amcore_*.py|scripts/transpile_amcore_*.py)
         add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync|AppleAccountAdi|AppleAccountSap|AppleAccountLogin)Test$' ;;
-      Tools/AppleMusicWrapper/*)
-        add_tests_matching '^(AppleMusicWrapperSharedControl|PublishingWorkflowGuardrail)Test$' ;;
     esac
     # Mornye/Zarz public API parity: precise mappings before the broad provider globs.
     case "$file" in
@@ -308,7 +306,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       *.png|*.jpg|*.jpeg|*.webp|*.gif|*.svg|*.ico)
         add_tests_matching '^AssetUrlGuardrailTest$' ;;
-      scripts/guardrails.sh|.githooks/pre-push|.github/workflows/*|.gitea/workflows/*|.github/codeql/codeql-config.yml|Dockerfile*|docker-compose.yml|.dockerignore|scripts/docker-dev.sh|scripts/docker-parity-smoke.sh|scripts/apple-wrapper-runtime-smoke.sh)
+      scripts/guardrails.sh|.githooks/pre-push|.github/workflows/*|.gitea/workflows/*|.github/codeql/codeql-config.yml|Dockerfile*|docker-compose.yml|.dockerignore|scripts/docker-dev.sh|scripts/docker-parity-smoke.sh)
         add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       DeezSpoTag.Core/Models/Album.cs|DeezSpoTag.Core/Utils/AlbumTitleNormalizer.cs)
         add_tests_matching '^AlbumAwarenessTest$' ;;
@@ -354,8 +352,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync)' ;;
       'DeezSpoTag.Services/Download/Apple/Account/'*)
         add_tests_matching '^(AppleAccountAdi|AppleAccountSap|AppleAccountLogin)' ;;
-      DeezSpoTag.Services/Download/Apple/AppleMp4SampleDecryptor.cs|DeezSpoTag.Services/Download/Apple/AppleDownloadService.cs|DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs|DeezSpoTag.Web/Services/AppleMusicWrapperService.cs)
-        add_tests_matching '^(AppleMp4SampleDecryptor|AppleAccountLogin|AppleFairPlaySpc|AppleAacVariantSelection|AppleAtmosVariantSelection|DownloadEngineCancellationScenarios)' ;;
+      DeezSpoTag.Services/Download/Apple/AppleMp4SampleDecryptor.cs|DeezSpoTag.Services/Download/Apple/AppleDownloadService.cs|DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs|DeezSpoTag.Web/Services/AppleMusicAccountService.cs|DeezSpoTag.Web/Controllers/Api/AppleMusicAccountApiController.cs)
+        add_tests_matching '^(AppleMp4SampleDecryptor|AppleAccountLogin|AppleFairPlaySpc|AppleAacVariantSelection|AppleAtmosVariantSelection|DownloadEngineCancellationScenarios|AppleMusicAccountSession|AppleMusicAccountLoginTab|AppleMusicAccountApiControllerStatus)Test$' ;;
       'navidrome plugin/deezspotag-metadata/'*)
         add_tests_matching '^(MetadataAgentArtistResolution|NavidromeApiClientArtistLookup)Test$' ;;
       DeezSpoTag.Integrations/Qobuz/QobuzApiClient.cs|DeezSpoTag.Services/Metadata/Qobuz/IQobuzMetadataService.cs|DeezSpoTag.Services/Metadata/Qobuz/QobuzArtistService.cs)

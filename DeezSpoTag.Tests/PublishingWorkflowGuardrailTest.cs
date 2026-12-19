@@ -128,7 +128,6 @@ public sealed class PublishingWorkflowGuardrailTest
         Assert.Matches("FROM mcr\\.microsoft\\.com/dotnet/sdk:[^\\s]+@sha256:[0-9a-f]{64} AS build", dockerfile);
         Assert.Matches("FROM docker:cli@sha256:[0-9a-f]{64} AS docker-cli", dockerfile);
         Assert.DoesNotContain("apple-wrapper-build", dockerfile, StringComparison.Ordinal);
-        Assert.DoesNotContain("Tools/AppleMusicWrapper", dockerfile, StringComparison.Ordinal);
         Assert.Matches("FROM mcr\\.microsoft\\.com/dotnet/aspnet:[^\\s]+@sha256:[0-9a-f]{64} AS runtime", dockerfile);
     }
 
@@ -456,7 +455,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Services/QobuzPublicProviderRegistry.cs", new[] { "PublicProviderRegistrySharedTest", "QobuzQualityFallbackTest" })]
     [InlineData("DeezSpoTag.Web/Services/QualityScannerService.cs", new[] { "QualityChecksLibraryScopeTest", "QualityChecksSingleLibraryRunTest", "DeliveredAudioQualityGuardTest" })]
     [InlineData("DeezSpoTag.Web/Services/TidalPublicProviderRegistry.cs", new[] { "PublicProviderRegistrySharedTest", "TidalApiProviderSourceTest" })]
-    [InlineData("DeezSpoTag.Web/Views/Login/Index.cshtml", new[] { "LoginViewPresentationTest", "IdentityLoginAntiforgeryGuardrailTest", "PublicApiProviderRenderingGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Views/Login/Index.cshtml", new[] { "LoginViewPresentationTest", "IdentityLoginAntiforgeryGuardrailTest", "PublicApiProviderRenderingGuardrailTest", "AppleMusicAccountLoginTabTest" })]
     [InlineData("DeezSpoTag.Web/Views/Shared/_LoginPlatformIdentityScripts.cshtml", new[] { "LoginViewPresentationTest", "TabPreferenceConsolidationGuardrailTest" })]
     [InlineData("DeezSpoTag.Web/Views/Shared/_TrackQuickDownloadStyles.cshtml", new[] { "YouTubeBrowseTest", "AppleTracklistNativePlaybackGuardrailTest", "MediaSessionGuardrailTest" })]
     [InlineData("DeezSpoTag.Web/wwwroot/js/video-preview.js", new[] { "DuplicationConsolidationTest", "AppleBrowseTest", "AssetUrlGuardrailTest", "MediaSessionGuardrailTest" })]
@@ -710,7 +709,6 @@ public sealed class PublishingWorkflowGuardrailTest
             ("docker-compose.yml", "PublishingWorkflowGuardrailTest"),
             (".dockerignore", "PublishingWorkflowGuardrailTest"),
             (".github/codeql/codeql-config.yml", "PublishingWorkflowGuardrailTest"),
-            ("scripts/apple-wrapper-runtime-smoke.sh", "PublishingWorkflowGuardrailTest"),
             ("scripts/docker-dev.sh", "PublishingWorkflowGuardrailTest"),
             ("scripts/docker-parity-smoke.sh", "PublishingWorkflowGuardrailTest"),
             ("scripts/gen_amcore_account_tables.py", "AppleFairPlayIdentityTest"),
@@ -719,49 +717,7 @@ public sealed class PublishingWorkflowGuardrailTest
             ("scripts/gen_amcore_storefront_tables.py", "AppleFairPlayIdentityTest"),
             ("scripts/scan.sh", "SonarGuardrailParityTest"),
             ("scripts/transpile_amcore_guid_f1.py", "AppleFairPlayIdentityTest"),
-            ("scripts/transpile_amcore_provisioning_adjust.py", "AppleFairPlayIdentityTest"),
-            ("Tools/AppleMusicWrapper/Dockerfile", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/VERSION", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/build-image.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/build-wrapper.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/docker/apple-wrapper.env", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/docker/apple-wrapperctl.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runtime/app/Dockerfile", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runtime/app/entrypoint.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runtime/app/wrapper", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runv2/go.mod", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runv2/go.sum", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runv2/main.go", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/runv2/runv2.go", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/setup-rootfs-dev.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/setup-rootfs-mounts.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.dockerignore", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.env.example", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.gitattributes", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.github/workflows/build-debug.yml", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.github/workflows/build-for-x86_64.yml", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.github/workflows/build.yml", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.github/workflows/wrapper-qemu.yml", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.gitignore", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/.gitmodules", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/CMakeLists.txt", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/Dockerfile", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/cjson/cjson.c", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/cjson/cjson.h", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/cmdline.c", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/cmdline.h", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/compose.yaml", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/entrypoint.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/import.h", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/main.c", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/main.cpp", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/wrapper-rootless.c", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/wrapper.c", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/source/wrapper.ggo", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/systemd/apple-wrapper.env", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/systemd/apple-wrapper.service", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/systemd/apple-wrapperctl.sh", "AppleMusicWrapperSharedControlTest"),
-            ("Tools/AppleMusicWrapper/systemd/install-systemd.sh", "AppleMusicWrapperSharedControlTest") };
+            ("scripts/transpile_amcore_provisioning_adjust.py", "AppleFairPlayIdentityTest") };
         foreach (var (path, _) in areas) await fixture.CommitFileAsync(path, "fixture change");
         var result = await fixture.RunAsync();
         Assert.Equal(0, result.ExitCode);
