@@ -159,6 +159,98 @@ public sealed class MediaServerLibrarySettingsBehaviorTest
         Assert.DoesNotContain("SyncRecentlyAddedItemsForLibraryAsync", serviceSource, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task SettingsView_StatusBadgeCombinesServerConnectionAndInclude()
+    {
+        const string script = """
+            const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+            const source=fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml','utf8');
+            const grab=(name)=>{
+                const start=source.indexOf('function '+name+'(');
+                assert.ok(start>=0,'missing '+name);
+                return source.slice(start,source.indexOf('\n}',start)+2);
+            };
+            const context={};vm.createContext(context);
+            vm.runInContext(grab('resolveMediaServerLibraryStatus'),context);
+            vm.runInContext(grab('refreshMediaServerLibraryRowStatus'),context);
+            const status=(connected,include)=>context.resolveMediaServerLibraryStatus(connected,include);
+
+            // All four combinations.
+            assert.equal(status(true,true).label,'Connected');
+            assert.equal(status(true,true).className,'server-library-badge connected');
+            assert.equal(status(true,false).label,'Disabled');
+            assert.equal(status(false,true).label,'Not connected');
+            assert.equal(status(false,false).label,'Disabled');
+            assert.equal(status(false,true).className,'server-library-badge');
+
+            // Immediate update when Include changes - no save involved.
+            const makeRow=(connected,includeChecked,hidden=false,hasHide=true)=>{
+                const statusCell={innerHTML:''};
+                const include={checked:includeChecked};
+                const hide=hasHide?{checked:hidden}:null;
+                return {statusCell,include,hide,row:{dataset:{libraryConnected:String(connected)},
+                    querySelector:selector=>selector==='[data-library-status]'?statusCell
+                        :selector==='[data-library-include]'?include
+                        :selector==='[data-library-hide]'?hide:null}};
+            };
+            const live=makeRow(true,true);
+            context.refreshMediaServerLibraryRowStatus(live.row);
+            assert.match(live.statusCell.innerHTML,/Connected/);
+            live.include.checked=false;
+            context.refreshMediaServerLibraryRowStatus(live.row);
+            assert.match(live.statusCell.innerHTML,/Disabled/);
+            live.include.checked=true;
+            context.refreshMediaServerLibraryRowStatus(live.row);
+            assert.match(live.statusCell.innerHTML,/Connected/);
+
+            // A hidden library is excluded and must never read Connected.
+            const hidden=makeRow(true,true,true);
+            context.refreshMediaServerLibraryRowStatus(hidden.row);
+            assert.match(hidden.statusCell.innerHTML,/Disabled/);
+            assert.doesNotMatch(hidden.statusCell.innerHTML,/Connected/);
+
+            // A disconnected server never shows Connected for an included library.
+            const offline=makeRow(false,true);
+            context.refreshMediaServerLibraryRowStatus(offline.row);
+            assert.match(offline.statusCell.innerHTML,/Not connected/);
+            """;
+        await RunNodeAsync(script);
+
+        // Wiring: refreshed on both toggles, after the hide/include sync, and the
+        // collected request keeps persisting Include/Hidden from the toggles.
+        var source = ReadSource("DeezSpoTag.Web", "Views", "Settings", "Index.cshtml");
+        Assert.Contains("refreshMediaServerLibraryRowStatus(input.closest('[data-library-row]'))", source, StringComparison.Ordinal);
+        var hideSyncStart = source.IndexOf("function applyLibraryHideToggleForRow(", StringComparison.Ordinal);
+        var hideSyncBody = source[hideSyncStart..source.IndexOf("\n}", hideSyncStart, StringComparison.Ordinal)];
+        Assert.Contains("refreshMediaServerLibraryRowStatus(row)", hideSyncBody, StringComparison.Ordinal);
+        Assert.Contains("enabled: include", source, StringComparison.Ordinal);
+        Assert.Contains("library.ignored = hideInput?.checked === true", source, StringComparison.Ordinal);
+    }
+
+    private static async System.Threading.Tasks.Task RunNodeAsync(string script)
+    {
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new("node")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                WorkingDirectory = ResolveRepoRoot(),
+                UseShellExecute = false
+            }
+        };
+        Assert.True(process.Start());
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.True(process.ExitCode == 0, await error + await output);
+    }
+
     private static ClaimsPrincipal CreateUser(string id)
     {
         return new ClaimsPrincipal(new ClaimsIdentity(new List<Claim>

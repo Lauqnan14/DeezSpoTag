@@ -9,9 +9,9 @@ public sealed class SettingsSectionBackgroundLayoutGuardTest
     private static string View => File.ReadAllText(Path.Join(
         TestSourcePaths.RepositoryRoot,
         "DeezSpoTag.Web",
-        "Views",
-        "Settings",
-        "Index.cshtml"));
+        "wwwroot",
+        "css",
+        "settings.css"));
 
     private static string CssRuleFor(string selector)
     {

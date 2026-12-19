@@ -217,10 +217,8 @@ public sealed class PageHeaderConsistencyTest
         Assert.DoesNotContain("#download-settings", settingsCss, StringComparison.Ordinal);
 
         var view = Read("DeezSpoTag.Web", "Views", "Settings", "Index.cshtml");
-        var styleStart = view.IndexOf("<style>", StringComparison.Ordinal);
-        var styleEnd = view.IndexOf("</style>", styleStart, StringComparison.Ordinal);
-        Assert.True(styleStart >= 0 && styleEnd > styleStart, "Settings inline style block is missing.");
-        var inlineCss = view.Substring(styleStart + "<style>".Length, styleEnd - styleStart - "<style>".Length);
+        // The page-specific styles live in settings.css (loaded only by this page).
+        var inlineCss = settingsCss;
 
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions

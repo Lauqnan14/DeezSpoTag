@@ -209,6 +209,84 @@ public sealed class CredentialProtectionTest : IDisposable
     }
 
     [Fact]
+    public async Task PlatformAuthService_ProtectsAppleMusicCredentials_AndMigratesPlaintext()
+    {
+        var authDirectory = Path.Join(_tempRoot, "autotag");
+        Directory.CreateDirectory(authDirectory);
+        var authPath = Path.Join(authDirectory, "applemusic.json");
+        await File.WriteAllTextAsync(authPath, JsonSerializer.Serialize(new
+        {
+            mediaUserToken = "apple-media-user-token",
+            authorizationToken = "apple-authorization-token"
+        }));
+
+        var service = new PlatformAuthService(
+            new StubWebHostEnvironment(_tempRoot),
+            NullLogger<PlatformAuthService>.Instance,
+            _dataProtectionProvider);
+
+        var loaded = await service.LoadAsync();
+        Assert.Equal("apple-media-user-token", loaded.AppleMusic?.MediaUserToken);
+        Assert.Equal("apple-authorization-token", loaded.AppleMusic?.AuthorizationToken);
+
+        var stored = await File.ReadAllTextAsync(authPath);
+        Assert.True(ProtectedCredentialFileStore.IsProtectedText(stored));
+        Assert.DoesNotContain("apple-media-user-token", stored, StringComparison.Ordinal);
+        Assert.DoesNotContain("apple-authorization-token", stored, StringComparison.Ordinal);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                File.GetUnixFileMode(authPath));
+        }
+
+        var reloaded = await service.LoadAsync();
+        Assert.Equal("apple-media-user-token", reloaded.AppleMusic?.MediaUserToken);
+        Assert.Equal("apple-authorization-token", reloaded.AppleMusic?.AuthorizationToken);
+    }
+
+    [Fact]
+    public void DeezSpoTagSettingsService_ReadsProtectedAppleMusicTokens_AndHardensConfigPermissions()
+    {
+        var settingsDirectory = Path.Join(_tempRoot, "deezspotag");
+        Directory.CreateDirectory(settingsDirectory);
+        var configPath = Path.Join(settingsDirectory, "config.json");
+        File.WriteAllText(configPath, "{}");
+        var authPath = Path.Join(_tempRoot, "autotag", "applemusic.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(authPath)!);
+        var store = new ProtectedCredentialFileStore(
+            _dataProtectionProvider,
+            "DeezSpoTag.PlatformAuth.AppleMusic");
+        store.WriteText(authPath, JsonSerializer.Serialize(new
+        {
+            mediaUserToken = "protected-media-token",
+            authorizationToken = "protected-authorization-token"
+        }));
+
+        var service = new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(
+            NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance,
+            null,
+            _dataProtectionProvider);
+
+        var settings = service.LoadSettings();
+
+        Assert.Equal("protected-media-token", settings.AppleMusic?.MediaUserToken);
+        Assert.Equal("protected-authorization-token", settings.AppleMusic?.AuthorizationToken);
+
+        // Force a write so the permission assertion is deterministic.
+        service.SaveSettings(settings);
+
+        Assert.True(File.Exists(configPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                File.GetUnixFileMode(configPath));
+        }
+    }
+
+    [Fact]
     public async Task PlatformAuthService_ProtectsTidalCredentials_AndMigratesPlaintext()
     {
         var authDirectory = Path.Join(_tempRoot, "autotag");

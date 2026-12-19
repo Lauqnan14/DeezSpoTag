@@ -57,6 +57,7 @@ public sealed class DailyRecommendationSettingsTest
             const context = vm.createContext({
                 document: {
                     getElementById: id => elements.get(id) || null,
+                    querySelector: () => null,
                     querySelectorAll: () => warnings.filter(warning => elements.has(warning.id))
                 },
                 upsertSettingsTooltip: () => ({ dataset: {} })
@@ -367,7 +368,10 @@ public sealed class DailyRecommendationSettingsTest
         Assert.Contains("actions.className = 'public-api-provider-actions'", view, StringComparison.Ordinal);
         Assert.Contains("public-api-provider-icon", view, StringComparison.Ordinal);
         Assert.Contains("resolvePlatformIcon", view, StringComparison.Ordinal);
-        Assert.Contains(".public-api-provider-actions {", view, StringComparison.Ordinal);
-        Assert.Contains("gap: 10px;", view, StringComparison.Ordinal);
+        var settingsCss = File.ReadAllText(Path.Join(root!.FullName, "DeezSpoTag.Web", "wwwroot", "css", "settings.css"));
+        var providerActionsRuleStart = settingsCss.IndexOf(".public-api-provider-actions {", StringComparison.Ordinal);
+        Assert.True(providerActionsRuleStart >= 0, "public-api-provider-actions rule is missing");
+        var providerActionsRule = settingsCss[providerActionsRuleStart..settingsCss.IndexOf('}', providerActionsRuleStart)];
+        Assert.Contains("gap: 10px;", providerActionsRule, StringComparison.Ordinal);
     }
 }

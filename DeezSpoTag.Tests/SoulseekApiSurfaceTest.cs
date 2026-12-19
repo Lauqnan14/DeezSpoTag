@@ -503,8 +503,11 @@ public sealed class SoulseekApiSurfaceTest
         Assert.Contains("id=\"soulseek-settingsGroup\"", view);
 
         // The block must not ask for the slskd URL or API key; those belong to the login page.
-        var block = view.Substring(view.IndexOf("id=\"soulseek-settingsGroup\"", StringComparison.Ordinal));
-        block = block[..block.IndexOf("id=\"spotify-settings\"", StringComparison.Ordinal)];
+        var soulseekStart = view.IndexOf("<div class=\"settings-section\" id=\"soulseek-settings\">", StringComparison.Ordinal);
+        Assert.True(soulseekStart >= 0, "Soulseek settings section is missing.");
+        var soulseekEnd = view.IndexOf("<div class=\"settings-section", soulseekStart + 1, StringComparison.Ordinal);
+        Assert.True(soulseekEnd > soulseekStart, "Soulseek settings section has no following section boundary.");
+        var block = view[soulseekStart..soulseekEnd];
         Assert.DoesNotContain("soulseekBaseUrl", block);
         Assert.DoesNotContain("soulseekApiKey", block);
         Assert.DoesNotContain("soulseekStagingPath", block);
@@ -524,15 +527,18 @@ public sealed class SoulseekApiSurfaceTest
         var view = ReadRepoFile("DeezSpoTag.Web", "Views", "Settings", "Index.cshtml");
         var downloadStart = view.IndexOf("<div class=\"settings-section\" id=\"download-settings\">", StringComparison.Ordinal);
         var soulseekStart = view.IndexOf("<div class=\"settings-section\" id=\"soulseek-settings\">", StringComparison.Ordinal);
-        var spotifyStart = view.IndexOf("<div class=\"settings-section\" id=\"spotify-settings\">", StringComparison.Ordinal);
+        var downloadEnd = view.IndexOf("<div class=\"settings-section", downloadStart + 1, StringComparison.Ordinal);
+        var soulseekEnd = view.IndexOf("<div class=\"settings-section", soulseekStart + 1, StringComparison.Ordinal);
 
-        Assert.True(downloadStart >= 0 && soulseekStart > downloadStart && spotifyStart > soulseekStart,
-            "Soulseek needs a separate accordion between Download Settings and Spotify.");
-        var downloadSection = view[downloadStart..soulseekStart];
-        var soulseekSection = view[soulseekStart..spotifyStart];
+        Assert.True(downloadStart >= 0 && soulseekStart > downloadStart,
+            "Soulseek needs a separate accordion after Download Settings.");
+        Assert.True(downloadEnd > downloadStart && soulseekEnd > soulseekStart,
+            "Settings sections need following-section boundaries.");
+        var downloadSection = view[downloadStart..downloadEnd];
+        var soulseekSection = view[soulseekStart..soulseekEnd];
         Assert.DoesNotContain("id=\"soulseek-settingsGroup\"", downloadSection, StringComparison.Ordinal);
         Assert.Contains("id=\"soulseek-settingsGroup\"", soulseekSection, StringComparison.Ordinal);
-        Assert.Contains("<div class=\"settings-header\">", soulseekSection, StringComparison.Ordinal);
+        Assert.Contains("<h2 class=\"settings-header\">", soulseekSection, StringComparison.Ordinal);
         Assert.Contains("<div class=\"settings-content\">", soulseekSection, StringComparison.Ordinal);
     }
 
@@ -541,10 +547,10 @@ public sealed class SoulseekApiSurfaceTest
     {
         var view = ReadRepoFile("DeezSpoTag.Web", "Views", "Settings", "Index.cshtml");
         var soulseekStart = view.IndexOf("<div class=\"settings-section\" id=\"soulseek-settings\">", StringComparison.Ordinal);
-        var spotifyStart = view.IndexOf("<div class=\"settings-section\" id=\"spotify-settings\">", StringComparison.Ordinal);
+        var soulseekEnd = view.IndexOf("<div class=\"settings-section", soulseekStart + 1, StringComparison.Ordinal);
 
-        Assert.True(soulseekStart >= 0 && spotifyStart > soulseekStart, "Soulseek settings section is missing.");
-        var soulseekSection = view[soulseekStart..spotifyStart];
+        Assert.True(soulseekStart >= 0 && soulseekEnd > soulseekStart, "Soulseek settings section is missing.");
+        var soulseekSection = view[soulseekStart..soulseekEnd];
         foreach (var id in new[]
         {
             "soulseekRequireFreeSlot", "soulseekAllowUnknownQuality", "soulseekAutomationEnabled",

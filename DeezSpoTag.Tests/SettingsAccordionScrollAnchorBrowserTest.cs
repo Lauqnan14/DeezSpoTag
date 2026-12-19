@@ -28,14 +28,6 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
         "Settings",
         "Index.cshtml"));
 
-    private static string InlineCss(string view)
-    {
-        var styleStart = view.IndexOf("<style>", StringComparison.Ordinal);
-        var styleEnd = view.IndexOf("</style>", styleStart, StringComparison.Ordinal);
-        Assert.True(styleStart >= 0 && styleEnd > styleStart, "Settings inline style block is missing.");
-        return view.Substring(styleStart + "<style>".Length, styleEnd - styleStart - "<style>".Length);
-    }
-
     private static string AccordionScript(string view)
     {
         var start = view.IndexOf("function setupAccordionToggle() {", StringComparison.Ordinal);
@@ -57,15 +49,15 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
               <div style="height:2000px">Above the sections</div>
               <div class="settings-width">
                 <div class="settings-section" id="first-settings">
-                  <div class="settings-header">First</div>
+                  <h2 class="settings-header"><button type="button" class="settings-header-button">First</button></h2>
                   <div class="settings-content"><div style="height:900px">Tall first panel</div></div>
                 </div>
                 <div class="settings-section" id="second-settings">
-                  <div class="settings-header">Second</div>
+                  <h2 class="settings-header"><button type="button" class="settings-header-button">Second</button></h2>
                   <div class="settings-content"><div style="height:500px">Second panel</div></div>
                 </div>
                 <div class="settings-section" id="third-settings">
-                  <div class="settings-header">Third</div>
+                  <h2 class="settings-header"><button type="button" class="settings-header-button">Third</button></h2>
                   <div class="settings-content"><div style="height:300px">Third panel</div></div>
                 </div>
               </div>
@@ -77,7 +69,6 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
             Content = File.ReadAllText(Path.Join(
                 TestSourcePaths.RepositoryRoot, "DeezSpoTag.Web", "wwwroot", "css", "settings.css"))
         });
-        await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = InlineCss(view) });
         await page.AddStyleTagAsync(new PageAddStyleTagOptions
         {
             Content = """
@@ -156,7 +147,7 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
                 const beforeTop = header.getBoundingClientRect().top;
                 let maxDeviation = 0;
                 const startedAt = performance.now();
-                header.click();
+                header.querySelector('.settings-header-button').click();
                 const sample = () => {
                     const deviation = Math.abs(header.getBoundingClientRect().top - beforeTop);
                     maxDeviation = Math.max(maxDeviation, deviation);
@@ -198,7 +189,7 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
         // Expanding the next section below the now-open second one must
         // likewise leave the clicked third header where it was clicked.
         var beforeThird = await ScrollHeaderToAnchorAsync(page, 2);
-        await page.Locator(".settings-section").Nth(2).Locator(".settings-header").ClickAsync();
+        await page.Locator(".settings-section").Nth(2).Locator(".settings-header-button").ClickAsync();
         await page.WaitForFunctionAsync("""
             () => {
                 const contents = [...document.querySelectorAll('.settings-content')];
@@ -215,7 +206,7 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
 
         // Closing the open section from its own header must not move it either.
         var beforeClose = await ReadSectionsAsync(page);
-        await page.Locator(".settings-section").Nth(2).Locator(".settings-header").ClickAsync();
+        await page.Locator(".settings-section").Nth(2).Locator(".settings-header-button").ClickAsync();
         await page.WaitForFunctionAsync("""
             () => {
                 const content = document.querySelectorAll('.settings-content')[2];
@@ -239,7 +230,7 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
         await using var _page = page;
 
         var before = await ScrollHeaderToAnchorAsync(page, 1);
-        await page.Locator(".settings-section").Nth(1).Locator(".settings-header").ClickAsync();
+        await page.Locator(".settings-section").Nth(1).Locator(".settings-header-button").ClickAsync();
 
         var after = await ReadSectionsAsync(page);
         Assert.InRange(Math.Abs(after[1].HeaderTop - before.Top), 0, 2);
@@ -247,6 +238,47 @@ public sealed class SettingsAccordionScrollAnchorBrowserTest
         Assert.Equal("none", after[0].ContentDisplay);
         Assert.True(after[1].ContentActive);
         Assert.Equal("", after[1].InlineHeight);
+    }
+
+    [Fact]
+    public async Task HeadersAreKeyboardOperableAndExposeExpandedState()
+    {
+        var (playwright, browser, page) = await LaunchFixtureAsync(reducedMotion: true);
+        using var _playwright = playwright;
+        await using var _browser = browser;
+        await using var _page = page;
+
+        // Every header is a heading wrapping a native button that controls its panel.
+        var semanticsValid = await page.EvaluateAsync<bool>("""
+            () => [...document.querySelectorAll('.settings-header')].every(header => {
+                const button = header.querySelector('.settings-header-button');
+                const panelId = button && button.getAttribute('aria-controls');
+                const panel = panelId && document.getElementById(panelId);
+                return header.tagName === 'H2'
+                    && button && button.tagName === 'BUTTON'
+                    && panel && panel.classList.contains('settings-content');
+            })
+            """);
+        Assert.True(semanticsValid, "Every settings header must be a heading wrapping a disclosure button over its own panel.");
+
+        // setupAccordionToggle opens the first section, so it starts expanded.
+        var initial = await page.EvaluateAsync<string[]>(
+            "() => [...document.querySelectorAll('.settings-header-button')].map(b => b.getAttribute('aria-expanded'))");
+        Assert.Equal(new[] { "true", "false", "false" }, initial);
+
+        // Enter opens the focused section and closes the previously open one.
+        await page.Locator(".settings-header-button").Nth(1).FocusAsync();
+        await page.Keyboard.PressAsync("Enter");
+        var afterEnter = await page.EvaluateAsync<string[]>(
+            "() => [...document.querySelectorAll('.settings-header-button')].map(b => b.getAttribute('aria-expanded'))");
+        Assert.Equal(new[] { "false", "true", "false" }, afterEnter);
+
+        // Space closes it again.
+        await page.Locator(".settings-header-button").Nth(1).FocusAsync();
+        await page.Keyboard.PressAsync("Space");
+        var afterSpace = await page.EvaluateAsync<string[]>(
+            "() => [...document.querySelectorAll('.settings-header-button')].map(b => b.getAttribute('aria-expanded'))");
+        Assert.Equal(new[] { "false", "false", "false" }, afterSpace);
     }
 
     private sealed class AnchorState

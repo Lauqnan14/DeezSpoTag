@@ -51,16 +51,19 @@ public sealed class NotificationPreferenceWiringTest
         const string script = """
             const assert=require('node:assert/strict'),fs=require('fs');
             const source=fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml','utf8');
+            const settingsCss=fs.readFileSync('DeezSpoTag.Web/wwwroot/css/settings.css','utf8');
             const rows=fs.readFileSync('DeezSpoTag.Web/Views/Settings/_NotificationEventRows.cshtml','utf8');
             assert.match(rows, /@foreach \(var item in Model\)/);
             assert.match(rows, /class="notification-event-title">@item.Label\s*<span class="settings-tooltip-icon" title="@item.Description" aria-label="@item.Description" tabindex="0">/);
             assert.doesNotMatch(rows + source, /notification-event-description/);
-            assert.match(source, /notification-event-list,\s*\.notification-settings-grid\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
-            assert.match(source, /@@media \(min-width: 1024px\)\s*\{\s*\.notification-event-list\s*\{\s*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/);
+            assert.match(settingsCss, /notification-event-list,\s*\.notification-settings-grid\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+            assert.match(settingsCss, /@media \(min-width: 1024px\)\s*\{\s*\.notification-event-list\s*\{\s*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/);
 
 
             assert.doesNotMatch(source,/notificationQuietTimezone|notificationDeliveryStatus|notificationDeliveryRows|loadDeliveryStatus/);
-            const section=source.slice(source.indexOf('<div class="notification-section-label">Quiet hours'),source.indexOf('<div class="settings-section" id="login-tab-settings"'));
+            const quietAnchor='<div class="notification-section-label">Quiet hours';
+            const quietIndex=source.indexOf(quietAnchor);
+            const section=source.slice(quietIndex,source.indexOf('<div class="settings-section',quietIndex+quietAnchor.length));
             assert.match(section, /class="settings-tooltip-icon"[^>]*title="In-app alerts remain active\. Outbound messages wait until quiet hours end\. Session warnings clear automatically after successful verification\."/);
             assert.doesNotMatch(section, /<p\b|notificationQuietStatus|notificationPreferencesStatus/);
             assert.doesNotMatch(source, /function notificationQuietHoursMessage|Choose where each event is delivered|notificationPreferencesStatus|notificationQuietStatus/);
@@ -363,6 +366,7 @@ public sealed class NotificationPreferenceWiringTest
                     querySelector: () => ({ getAttribute: () => 'csrf-fixture' }),
                     querySelectorAll: selector => selector.includes('notificationProvider') ? [field('notificationProviderApprise')] : []
                 },
+                settingsReady: true,
                 settingsSaveInFlight: false, settingsSaveQueued: false, settingsSaveQueuedToast: false,
                 window: { dispatchEvent() {} }, CustomEvent: class {},
                 console: { error() {} }, showToast: (...args) => toasts.push(args),
@@ -409,7 +413,7 @@ public sealed class NotificationPreferenceWiringTest
                 failGeneral = false;
                 failNotifications = true;
                 await context.saveSettings();
-                assert.match(toasts.at(-1)[0], /Other settings were saved.*Invalid provider/);
+                assert.match(toasts.at(-1)[0], /Settings saved.*notification settings.*Invalid provider/);
                 assert.equal(field('notificationRetentionDays').value, '60');
                 failNotifications = false;
                 toggle.handlers.click();
@@ -636,6 +640,8 @@ public sealed class NotificationPreferenceWiringTest
             const element=(tag)=>{
                 const node={tagName:tag.toUpperCase(),children:[],textContent:'',className:'',style:{},attributes:{},
                     isConnected:true, dataset:{}, open:false, listeners:{},
+                    setAttribute(name,value){this.attributes[name]=value;},
+                    getAttribute(name){return this.attributes[name];},
                     appendChild(child){this.children.push(child);return child;},
                     addEventListener(name,fn){(this.listeners[name]||=[]).push(fn);},
                     replaceChildren(...children){this.children=children;},

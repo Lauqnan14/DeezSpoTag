@@ -13,20 +13,27 @@ public sealed class ShazamSettingsLayoutGuardTest
         "Settings",
         "Index.cshtml"));
 
+    private static string Css => File.ReadAllText(Path.Join(
+        TestSourcePaths.RepositoryRoot,
+        "DeezSpoTag.Web",
+        "wwwroot",
+        "css",
+        "settings.css"));
+
     [Fact]
     public void ShazamCheckboxesUseTwoColumnsAndTwoRows()
     {
         Assert.Contains(
             ".shazam-options-grid {\n    display: grid;\n    grid-template-columns: repeat(2, minmax(0, 1fr));",
-            View,
+            Css,
             StringComparison.Ordinal);
         Assert.Contains(
-            "@@media (max-width: 768px) {\n    .shazam-options-grid {\n        grid-template-columns: 1fr;\n    }",
-            View,
+            "@media (max-width: 768px) {\n    .shazam-options-grid {\n        grid-template-columns: 1fr;\n    }",
+            Css,
             StringComparison.Ordinal);
 
         var sectionStart = View.IndexOf("<div class=\"settings-section\" id=\"shazam-settings\">", StringComparison.Ordinal);
-        var sectionEnd = View.IndexOf("<div class=\"settings-section settings-section--toggle-style\">", sectionStart, StringComparison.Ordinal);
+        var sectionEnd = View.IndexOf("<div class=\"settings-section", sectionStart + 1, StringComparison.Ordinal);
         Assert.True(sectionStart >= 0 && sectionEnd > sectionStart, "Shazam settings section is missing");
 
         var section = View.Substring(sectionStart, sectionEnd - sectionStart);

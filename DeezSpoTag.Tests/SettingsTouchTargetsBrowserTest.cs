@@ -35,22 +35,12 @@ public sealed class SettingsTouchTargetsBrowserTest
         "css",
         name));
 
-    private static string InlineCss(string view)
-    {
-        var styleStart = view.IndexOf("<style>", StringComparison.Ordinal);
-        var styleEnd = view.IndexOf("</style>", styleStart, StringComparison.Ordinal);
-        Assert.True(styleStart >= 0 && styleEnd > styleStart, "Settings inline style block is missing.");
-        // The view is Razor: @@media reaches the browser as @media.
-        return view.Substring(styleStart + "<style>".Length, styleEnd - styleStart - "<style>".Length)
-            .Replace("@@", "@", StringComparison.Ordinal);
-    }
-
     private static string WatchlistSection(string view)
     {
         var header = view.IndexOf("Watchlist Settings", StringComparison.Ordinal);
         Assert.True(header > 0, "Watchlist Settings section is missing.");
-        var start = view.LastIndexOf("<div class=\"settings-section settings-section--toggle-style\">", header, StringComparison.Ordinal);
-        var end = view.IndexOf("<div class=\"settings-section\" id=\"video-settings\">", header, StringComparison.Ordinal);
+        var start = view.LastIndexOf("<div class=\"settings-section settings-section--toggle-style\"", header, StringComparison.Ordinal);
+        var end = view.IndexOf("<div class=\"settings-section", start + 1, StringComparison.Ordinal);
         Assert.True(start >= 0 && end > start, "Watchlist section boundaries are missing.");
         return view.Substring(start, end - start).Trim();
     }
@@ -112,7 +102,6 @@ public sealed class SettingsTouchTargetsBrowserTest
             """);
         await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = Css("site.css") });
         await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = Css("settings.css") });
-        await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = InlineCss(view) });
         await page.AddStyleTagAsync(new PageAddStyleTagOptions
         {
             Content = """
