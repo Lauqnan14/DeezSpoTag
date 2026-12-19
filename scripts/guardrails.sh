@@ -285,6 +285,17 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/Views/Home/Index.cshtml|DeezSpoTag.Web/Views/Search/Index.cshtml|DeezSpoTag.Web/Views/Tracklist/Index.cshtml)
         add_tests_matching '^AudiomackHomeCategoriesGuardrailTest$' ;;
     esac
+    # Homepage server-cache refresh: base feed, per-market browse workers, shared schedules.
+    case "$file" in
+      DeezSpoTag.Integrations/Deezer/DeezerGatewayService.cs|DeezSpoTag.Web/Controllers/ApiController.cs)
+        add_tests_matching '^(HomeCacheRefresh|ApiControllerDeezerRecovery)Test$' ;;
+      DeezSpoTag.Web/Services/BrowseRefreshSchedule.cs|DeezSpoTag.Web/Services/HomeCacheRefreshHostedService.cs|DeezSpoTag.Web/Services/HomeCacheRefreshRegistry.cs)
+        add_tests_matching '^(HomeCacheRefresh|AppleBrowse)Test$' ;;
+      DeezSpoTag.Web/Services/Audiomack/AudiomackBrowseRefreshHostedService.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackHomeBrowseRegistry.cs)
+        add_tests_matching '^AudiomackBrowseTest$' ;;
+      DeezSpoTag.Tests/RecordingMemoryCache.cs)
+        add_tests_matching '^(AppleBrowse|AudiomackBrowse|YouTubeBrowse)Test$' ;;
+    esac
     # Discovery Spotlight: server generators, hero UI, prefs and artwork proxy.
     case "$file" in
       DeezSpoTag.Web/Services/DiscoverySpotlight/*.cs|DeezSpoTag.Web/Controllers/Api/DiscoverySpotlightApiController.cs|DeezSpoTag.Web/Controllers/Api/ExternalImagesApiController.cs|DeezSpoTag.Web/wwwroot/css/discovery-spotlight.css|DeezSpoTag.Web/wwwroot/js/discovery-spotlight.js|DeezSpoTag.Web/Views/Home/Index.cshtml|DeezSpoTag.Web/Controllers/HomeController.cs|DeezSpoTag.Web/Views/Settings/Index.cshtml|DeezSpoTag.Core/Models/Settings/DeezSpoTagSettings.cs|DeezSpoTag.Services/Genre/PersonalGenreStore.cs|DeezSpoTag.Services/Genre/PersonalGenreModels.cs)

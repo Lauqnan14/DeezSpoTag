@@ -62,7 +62,6 @@ LABEL org.opencontainers.image.source="https://github.com/Lauqnan14/DeezSpoTag" 
 COPY scripts/mp4decrypt /usr/local/bin/mp4decrypt
 
 RUN apt-get update -o Acquire::Retries=5 \
-    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
        perl-base \
        tar \
