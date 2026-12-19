@@ -80,7 +80,7 @@ namespace DeezSpoTag.Web.Controllers.Api
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Error in getSettings");
-                return StatusCode(500, new { error = "Failed to load settings: " + ex.Message });
+                return StatusCode(500, new { error = "Failed to load settings." });
             }
         }
 
@@ -145,6 +145,7 @@ namespace DeezSpoTag.Web.Controllers.Api
         /// </summary>
         [HttpPost("saveSettings")]
         [EnableRateLimiting("SensitiveWrites")]
+        [RequestSizeLimit(1_048_576)]
         public async Task<IActionResult> SaveSettings([FromBody] JsonElement settingsJson)
         {
             try
@@ -158,43 +159,67 @@ namespace DeezSpoTag.Web.Controllers.Api
                     PropertyNameCaseInsensitive = true
                 };
 
-                var persisted = _settingsService.LoadSettings();
                 var platformAuth = await _platformAuthService.LoadAsync();
-                var mergedJson = MergeSettingsJson(persisted, settingsJson, options);
-                var settings = JsonSerializer.Deserialize<DeezSpoTagSettings>(mergedJson, options);
+                DeezSpoTagSettings? settings = null;
+                DeezSpoTagSettings? previousSettings = null;
+                IActionResult? validationFailure = null;
 
-                if (settings == null)
+                // The merge and the save run under the settings lock: a second
+                // save arriving in between would otherwise overwrite this one.
+                var saved = _settingsService.Update(current =>
                 {
-                    _logger.LogWarning("Settings data is null after deserialization");
-                    return Ok(new { result = false });
+                    previousSettings = current;
+                    var mergedJson = MergeSettingsJson(current, settingsJson, options);
+                    var candidate = JsonSerializer.Deserialize<DeezSpoTagSettings>(mergedJson, options);
+
+                    if (candidate == null)
+                    {
+                        _logger.LogWarning("Settings data is null after deserialization");
+                        validationFailure = Ok(new { result = false });
+                        return false;
+                    }
+
+                    PreserveSensitiveFieldsIfRedacted(current, candidate, platformAuth);
+                    candidate.DailyRecommendations ??= new();
+                    if (!candidate.DailyRecommendations.TryValidate(out var dailyError))
+                    {
+                        validationFailure = Ok(new { result = false, error = dailyError });
+                        return false;
+                    }
+                    candidate.WeeklyRecommendations ??= new();
+                    if (!candidate.WeeklyRecommendations.TryValidate(out var weeklyError))
+                    {
+                        validationFailure = Ok(new { result = false, error = weeklyError });
+                        return false;
+                    }
+                    PreserveCriticalFieldsIfBlank(current, candidate);
+                    var engineOrderValidation = DownloadSourceOrder.ValidateDownloadEngineOrderSettings(candidate.DownloadEngineOrder);
+                    if (!engineOrderValidation.IsValid)
+                    {
+                        validationFailure = Ok(new { result = false, error = engineOrderValidation.Error });
+                        return false;
+                    }
+
+                    candidate.DownloadEngineOrder = DownloadSourceOrder.NormalizeDownloadEngineOrderSettings(candidate.DownloadEngineOrder);
+                    settings = candidate;
+                    return true;
+                });
+
+                if (!saved || settings == null || previousSettings == null)
+                {
+                    return validationFailure ?? Ok(new { result = false });
                 }
 
-                PreserveSensitiveFieldsIfRedacted(persisted, settings, platformAuth);
-                settings.DailyRecommendations ??= new();
-                if (!settings.DailyRecommendations.TryValidate(out var dailyError))
-                    return Ok(new { result = false, error = dailyError });
-                settings.WeeklyRecommendations ??= new();
-                if (!settings.WeeklyRecommendations.TryValidate(out var weeklyError))
-                    return Ok(new { result = false, error = weeklyError });
-                PreserveCriticalFieldsIfBlank(persisted, settings);
-                var engineOrderValidation = DownloadSourceOrder.ValidateDownloadEngineOrderSettings(settings.DownloadEngineOrder);
-                if (!engineOrderValidation.IsValid)
-                {
-                    return Ok(new { result = false, error = engineOrderValidation.Error });
-                }
-
-                settings.DownloadEngineOrder = DownloadSourceOrder.NormalizeDownloadEngineOrderSettings(settings.DownloadEngineOrder);
                 await PersistAppleMusicPlatformTokensAsync(settings, platformAuth);
-                _settingsService.SaveSettings(settings);
                 await SyncUserPreferencesAsync(settings);
-                if (!persisted.WatchEnabled && settings.WatchEnabled)
+                if (!previousSettings.WatchEnabled && settings.WatchEnabled)
                 {
                     if (_watchlistCoordinator != null)
                     {
                         await _watchlistCoordinator.StartEnabledWatchlistAsync(HttpContext.RequestAborted);
                     }
                 }
-                else if (persisted.WatchEnabled && !settings.WatchEnabled && _watchlistCoordinator != null)
+                else if (previousSettings.WatchEnabled && !settings.WatchEnabled && _watchlistCoordinator != null)
                 {
                     await _watchlistCoordinator.DisableWatchlistAsync(HttpContext.RequestAborted);
                 }
@@ -206,7 +231,7 @@ namespace DeezSpoTag.Web.Controllers.Api
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Error in saveSettings");
-                return Ok(new { result = false, error = ex.Message });
+                return Ok(new { result = false, error = "Failed to save settings." });
             }
         }
 
@@ -216,6 +241,7 @@ namespace DeezSpoTag.Web.Controllers.Api
         /// </summary>
         [HttpPost("settings")]
         [EnableRateLimiting("SensitiveWrites")]
+        [RequestSizeLimit(1_048_576)]
         public Task<IActionResult> SaveSettingsAlternative([FromBody] JsonElement settingsJson)
         {
             return SaveSettings(settingsJson);
@@ -250,13 +276,17 @@ namespace DeezSpoTag.Web.Controllers.Api
             {
                 _logger.LogInformation("Resetting settings to defaults");
 
+                var previousSettings = _settingsService.LoadSettings();
                 var defaultSettings = DeezSpoTagSettingsService.GetStaticDefaultSettings();
+                // A reset must not invalidate every API client: keep the
+                // master token instead of letting EnsureApiToken rotate it.
+                defaultSettings.ApiToken = previousSettings.ApiToken;
                 _settingsService.SaveSettings(defaultSettings);
 
                 var response = new
                 {
                     result = true,
-                    settings = defaultSettings
+                    settings = RedactSecrets(defaultSettings)
                 };
 
                 _logger.LogInformation("Settings reset successfully");
@@ -265,7 +295,7 @@ namespace DeezSpoTag.Web.Controllers.Api
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Error resetting settings");
-                return Ok(new { result = false, error = ex.Message });
+                return Ok(new { result = false, error = "Failed to reset settings." });
             }
         }
 
@@ -280,9 +310,9 @@ namespace DeezSpoTag.Web.Controllers.Api
             return Task.FromResult(ResetSettings());
         }
 
-        [HttpGet("settings/api-token")]
+        [HttpPost("settings/api-token/reveal")]
         [EnableRateLimiting("AuthEndpoints")]
-        public IActionResult GetApiToken()
+        public IActionResult RevealApiToken()
         {
             try
             {
@@ -304,10 +334,14 @@ namespace DeezSpoTag.Web.Controllers.Api
         {
             try
             {
-                var settings = _settingsService.LoadSettings();
-                settings.ApiToken = DeezSpoTagSettingsService.GenerateApiToken();
-                _settingsService.SaveSettings(settings);
-                return Ok(new { token = settings.ApiToken });
+                DeezSpoTagSettings? updated = null;
+                _settingsService.Update(settings =>
+                {
+                    settings.ApiToken = DeezSpoTagSettingsService.GenerateApiToken();
+                    updated = settings;
+                    return true;
+                });
+                return Ok(new { token = updated?.ApiToken });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

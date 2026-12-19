@@ -44,6 +44,12 @@
     display: block;
 }
 
+/* Flipped upward when there is no room below the trigger. */
+.dropdown-menu.dropdown-menu--up {
+    top: auto;
+    bottom: calc(100% + 6px);
+}
+
 .dropdown-option {
     width: 100%;
     background: transparent;
