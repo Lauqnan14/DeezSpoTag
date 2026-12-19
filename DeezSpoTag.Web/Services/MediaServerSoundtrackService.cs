@@ -58,7 +58,6 @@ public sealed partial class MediaServerSoundtrackService
     private static readonly TimeSpan SoundtrackCacheTtl = TimeSpan.FromHours(12);
     private const int SoundtrackCacheLimit = 2048;
     private static readonly TimeSpan LibraryDiscoveryRefreshInterval = TimeSpan.FromHours(24);
-    private static readonly TimeSpan LibraryConnectedFreshWindow = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan RegexDynamicTimeout = TimeSpan.FromMilliseconds(RegexTimeoutMilliseconds);
     private const int RecentAddedProbeLimit = 100;
     private const int DeezerSearchResultLimit = 40;
@@ -1847,7 +1846,9 @@ public sealed partial class MediaServerSoundtrackService
         var discoveredById = discoveredLookup.TryGetValue(serverType, out var lookup)
             ? lookup
             : new Dictionary<string, MediaServerLibraryDescriptor>(StringComparer.OrdinalIgnoreCase);
-        var allLibraries = BuildServerLibraryDtos(serverSettings, discoveredById);
+        // One connection state for the header and every library row below it.
+        var serverConnected = IsServerConnected(serverType, auth);
+        var allLibraries = BuildServerLibraryDtos(serverSettings, discoveredById, serverConnected);
         var hiddenLibraryCount = allLibraries.Count(static library => library.Ignored);
         var libraries = includeHiddenLibraries
             ? allLibraries
@@ -1857,7 +1858,7 @@ public sealed partial class MediaServerSoundtrackService
         {
             ServerType = serverType,
             DisplayName = GetServerDisplayName(serverType),
-            Connected = IsServerConnected(serverType, auth),
+            Connected = serverConnected,
             AutoIncludeNewLibraries = serverSettings.AutoIncludeNewLibraries,
             HiddenLibraryCount = includeHiddenLibraries ? 0 : hiddenLibraryCount,
             Libraries = libraries
@@ -1866,10 +1867,11 @@ public sealed partial class MediaServerSoundtrackService
 
     private static List<MediaServerSoundtrackLibraryDto> BuildServerLibraryDtos(
         MediaServerSoundtrackServerSettings serverSettings,
-        IReadOnlyDictionary<string, MediaServerLibraryDescriptor> discoveredById)
+        IReadOnlyDictionary<string, MediaServerLibraryDescriptor> discoveredById,
+        bool serverConnected)
     {
         return BuildLibraryIds(serverSettings, discoveredById)
-            .Select(id => BuildLibraryDtoForConfiguration(id, serverSettings, discoveredById))
+            .Select(id => BuildLibraryDtoForConfiguration(id, serverSettings, discoveredById, serverConnected))
             .Where(static dto => dto != null)
             .Select(static dto => dto!)
             .ToList();
@@ -1898,7 +1900,8 @@ public sealed partial class MediaServerSoundtrackService
     private static MediaServerSoundtrackLibraryDto? BuildLibraryDtoForConfiguration(
         string id,
         MediaServerSoundtrackServerSettings serverSettings,
-        IReadOnlyDictionary<string, MediaServerLibraryDescriptor> discoveredById)
+        IReadOnlyDictionary<string, MediaServerLibraryDescriptor> discoveredById,
+        bool serverConnected)
     {
         serverSettings.Libraries.TryGetValue(id, out var saved);
         discoveredById.TryGetValue(id, out var live);
@@ -1909,7 +1912,6 @@ public sealed partial class MediaServerSoundtrackService
 
         var category = NormalizeCategory(saved?.Category ?? live?.Category);
         var name = ResolveLibraryDisplayName(saved, live, id);
-        var connected = IsLibraryConnected(saved, live);
         return new MediaServerSoundtrackLibraryDto
         {
             LibraryId = id,
@@ -1918,28 +1920,11 @@ public sealed partial class MediaServerSoundtrackService
             CategoryLabel = GetCategoryLabel(category),
             Enabled = saved?.Enabled ?? serverSettings.AutoIncludeNewLibraries,
             Ignored = saved?.Ignored ?? false,
-            Connected = connected,
+            // Discovery age is not connection state: the parent server decides.
+            Connected = serverConnected,
             FirstDiscoveredUtc = saved?.FirstDiscoveredUtc,
             LastSeenUtc = saved?.LastSeenUtc
         };
-    }
-
-    private static bool IsLibraryConnected(
-        MediaServerSoundtrackLibrarySettings? saved,
-        MediaServerLibraryDescriptor? live)
-    {
-        if (live != null)
-        {
-            return true;
-        }
-
-        if (saved?.LastSeenUtc is not DateTimeOffset lastSeenUtc)
-        {
-            return false;
-        }
-
-        var age = DateTimeOffset.UtcNow - lastSeenUtc;
-        return age <= LibraryConnectedFreshWindow;
     }
 
     private static string ResolveLibraryDisplayName(

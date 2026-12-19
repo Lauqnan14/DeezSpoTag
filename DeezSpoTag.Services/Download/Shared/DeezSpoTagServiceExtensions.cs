@@ -46,7 +46,8 @@ public static class DeezSpoTagServiceExtensions
         {
             var logger = provider.GetRequiredService<ILogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>>();
             var genreNormalization = provider.GetService<DeezSpoTag.Services.Genre.GenreNormalizationProvider>();
-            return new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(logger, genreNormalization);
+            var dataProtectionProvider = provider.GetService<Microsoft.AspNetCore.DataProtection.IDataProtectionProvider>();
+            return new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(logger, genreNormalization, dataProtectionProvider);
         });
         services.AddSingleton<ISettingsService>(provider => provider.GetRequiredService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>());
 

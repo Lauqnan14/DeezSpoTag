@@ -6,7 +6,9 @@ using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Download.Utils;
+using DeezSpoTag.Services.Security;
 using DeezSpoTag.Services.Utils;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using System.Collections.Generic;
@@ -81,12 +83,24 @@ public class DeezSpoTagSettingsService : ISettingsService
     /// </summary>
     private readonly GenreNormalizationProvider? _genreNormalizationProvider;
 
+    /// <summary>
+    /// Protects the Apple Music token file shared with <c>PlatformAuthService</c>.
+    /// Optional so tests and callers without Data Protection keep working.
+    /// </summary>
+    private readonly ProtectedCredentialFileStore? _appleMusicCredentialStore;
+
+    private const string AppleMusicProtectionPurpose = "DeezSpoTag.PlatformAuth.AppleMusic";
+
     public DeezSpoTagSettingsService(
         ILogger<DeezSpoTagSettingsService> logger,
-        GenreNormalizationProvider? genreNormalizationProvider = null)
+        GenreNormalizationProvider? genreNormalizationProvider = null,
+        IDataProtectionProvider? dataProtectionProvider = null)
     {
         _logger = logger;
         _genreNormalizationProvider = genreNormalizationProvider;
+        _appleMusicCredentialStore = dataProtectionProvider is null
+            ? null
+            : new ProtectedCredentialFileStore(dataProtectionProvider, AppleMusicProtectionPurpose);
         var configRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         if (string.IsNullOrWhiteSpace(configRoot))
         {
@@ -177,6 +191,14 @@ public class DeezSpoTagSettingsService : ISettingsService
             if (!File.Exists(canonicalPath) && existingCandidates.Count > 0)
             {
                 var source = existingCandidates[0];
+                if (!LooksLikeDeezSpoTagSettingsFile(source))
+                {
+                    _logger.LogWarning(
+                        "Left unrecognized config file untouched at {SourcePath}; it does not look like a DeezSpoTag settings file",
+                        source);
+                    return;
+                }
+
                 File.Copy(source, canonicalPath, overwrite: false);
                 _logger.LogWarning(
                     "Recovered settings from duplicate config path {SourcePath} -> {CanonicalPath}",
@@ -191,8 +213,19 @@ public class DeezSpoTagSettingsService : ISettingsService
                     continue;
                 }
 
-                File.Delete(duplicatePath);
-                _logger.LogWarning("Deleted duplicate config path: {DuplicatePath}", duplicatePath);
+                // A shared data root can contain another application's
+                // config.json. Never delete a file that is not ours.
+                if (!LooksLikeDeezSpoTagSettingsFile(duplicatePath))
+                {
+                    _logger.LogWarning(
+                        "Left unrecognized config file untouched: {DuplicatePath}", duplicatePath);
+                    continue;
+                }
+
+                var backupPath = duplicatePath + ".duplicate-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + ".bak";
+                File.Move(duplicatePath, backupPath, overwrite: false);
+                _logger.LogWarning(
+                    "Moved duplicate config path {DuplicatePath} to {BackupPath}", duplicatePath, backupPath);
                 DeleteEmptyDuplicateParents(duplicatePath, canonicalFolder, dataRoot);
             }
         }
@@ -233,6 +266,53 @@ public class DeezSpoTagSettingsService : ISettingsService
         }
     }
 
+    // Files that identify a config.json as ours before any destructive
+    // duplicate handling. A shared data root may hold another app's file.
+    private static readonly string[] SettingsFileMarkers =
+    {
+        "downloadLocation", "multiQuality", "soulseek", "tracknameTemplate",
+        "apiToken", "authorizationToken", "spotifyResolveConcurrency"
+    };
+
+    private static bool LooksLikeDeezSpoTagSettingsFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            if (JsonNode.Parse(File.ReadAllText(path)) is not JsonObject root)
+            {
+                return false;
+            }
+
+            return SettingsFileMarkers.Count(marker => root.ContainsKey(marker)) >= 2;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private void HardenSettingsFilePermissions(string path)
+    {
+        if (OperatingSystem.IsWindows() || !File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to restrict settings file permissions at {Path}", path);
+        }
+    }
+
     /// <summary>
     /// Load settings exactly like deezspotag loadSettings function
     /// </summary>
@@ -241,6 +321,28 @@ public class DeezSpoTagSettingsService : ISettingsService
         lock (_settingsSync)
         {
             return LoadSettingsLocked();
+        }
+    }
+
+    /// <summary>
+    /// Runs a read-modify-write against the settings file while holding the
+    /// same lock as every other load/save, so two concurrent requests cannot
+    /// lose each other's updates. The updater must be synchronous: the lock
+    /// cannot be held across an await. Returning false skips the save.
+    /// </summary>
+    public bool Update(Func<DeezSpoTagSettings, bool> updater)
+    {
+        ArgumentNullException.ThrowIfNull(updater);
+        lock (_settingsSync)
+        {
+            var settings = LoadSettingsLocked();
+            if (!updater(settings))
+            {
+                return false;
+            }
+
+            SaveSettingsLocked(settings);
+            return true;
         }
     }
 
@@ -395,13 +497,36 @@ public class DeezSpoTagSettingsService : ISettingsService
                 ?? GetStaticDefaultSettings();
             return settings;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (JsonException ex)
         {
-            _logger.LogError(ex, "Error parsing settings file, resetting to defaults");
+            // Only invalid JSON is a safe reason to reset. A transient I/O or
+            // access failure must surface instead of destroying the settings,
+            // and the unreadable file is preserved for recovery.
+            _logger.LogError(ex, "Error parsing settings file, preserving it and resetting to defaults");
             InvalidateSettingsJsonCache();
+            BackupUnreadableSettingsFile();
             var defaultSettings = GetStaticDefaultSettings();
             SaveSettingsLocked(defaultSettings);
             return defaultSettings;
+        }
+    }
+
+    private void BackupUnreadableSettingsFile()
+    {
+        try
+        {
+            if (!File.Exists(_settingsFilePath))
+            {
+                return;
+            }
+
+            var backupPath = _settingsFilePath + ".bad-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            File.Move(_settingsFilePath, backupPath, overwrite: false);
+            _logger.LogWarning("Preserved unreadable settings file at {BackupPath}", backupPath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not preserve unreadable settings file at {FilePath}", _settingsFilePath);
         }
     }
 
@@ -438,36 +563,46 @@ public class DeezSpoTagSettingsService : ISettingsService
         var configAuthorizationToken = (settings.AppleMusic.AuthorizationToken ?? string.Empty).Trim();
 
         var authPath = ResolveAppleMusicAuthPath();
-        var authSnapshot = LoadAppleMusicAuthSnapshot(authPath);
-
-        var authMediaUserToken = (authSnapshot.MediaUserToken ?? string.Empty).Trim();
-        var authAuthorizationToken = (authSnapshot.AuthorizationToken ?? string.Empty).Trim();
-
-        var migratedFromConfig = false;
-        if ((!string.IsNullOrWhiteSpace(configMediaUserToken) || !string.IsNullOrWhiteSpace(configAuthorizationToken)) &&
-            string.IsNullOrWhiteSpace(authMediaUserToken) &&
-            string.IsNullOrWhiteSpace(authAuthorizationToken))
+        // Same gate as PlatformAuthService: both components own this file.
+        var gate = CredentialFileLock.For(authPath);
+        gate.Wait();
+        try
         {
-            UpsertAppleMusicAuthTokens(authPath, configMediaUserToken, configAuthorizationToken);
-            authMediaUserToken = configMediaUserToken;
-            authAuthorizationToken = configAuthorizationToken;
-            migratedFromConfig = true;
+            var authSnapshot = LoadAppleMusicAuthSnapshot(authPath);
+
+            var authMediaUserToken = (authSnapshot.MediaUserToken ?? string.Empty).Trim();
+            var authAuthorizationToken = (authSnapshot.AuthorizationToken ?? string.Empty).Trim();
+
+            var migratedFromConfig = false;
+            if ((!string.IsNullOrWhiteSpace(configMediaUserToken) || !string.IsNullOrWhiteSpace(configAuthorizationToken)) &&
+                string.IsNullOrWhiteSpace(authMediaUserToken) &&
+                string.IsNullOrWhiteSpace(authAuthorizationToken))
+            {
+                UpsertAppleMusicAuthTokens(authPath, configMediaUserToken, configAuthorizationToken);
+                authMediaUserToken = configMediaUserToken;
+                authAuthorizationToken = configAuthorizationToken;
+                migratedFromConfig = true;
+            }
+
+            var effectiveMediaUserToken = FirstNonEmpty(authMediaUserToken, configMediaUserToken);
+            var effectiveAuthorizationToken = FirstNonEmpty(authAuthorizationToken, configAuthorizationToken);
+            settings.AppleMusic.MediaUserToken = effectiveMediaUserToken;
+            settings.AppleMusic.AuthorizationToken = effectiveAuthorizationToken;
+
+            // Keep config.json clean after migration to dedicated auth storage.
+            if (migratedFromConfig)
+            {
+                settings.AppleMusic.MediaUserToken = string.Empty;
+                settings.AppleMusic.AuthorizationToken = string.Empty;
+                return true;
+            }
+
+            return false;
         }
-
-        var effectiveMediaUserToken = FirstNonEmpty(authMediaUserToken, configMediaUserToken);
-        var effectiveAuthorizationToken = FirstNonEmpty(authAuthorizationToken, configAuthorizationToken);
-        settings.AppleMusic.MediaUserToken = effectiveMediaUserToken;
-        settings.AppleMusic.AuthorizationToken = effectiveAuthorizationToken;
-
-        // Keep config.json clean after migration to dedicated auth storage.
-        if (migratedFromConfig)
+        finally
         {
-            settings.AppleMusic.MediaUserToken = string.Empty;
-            settings.AppleMusic.AuthorizationToken = string.Empty;
-            return true;
+            gate.Release();
         }
-
-        return false;
     }
 
     private string ResolveAppleMusicAuthPath()
@@ -476,7 +611,7 @@ public class DeezSpoTagSettingsService : ISettingsService
         return Path.Join(dataRoot, AutoTagFolderName, AppleMusicAuthFileName);
     }
 
-    private static AppleMusicAuthSnapshot LoadAppleMusicAuthSnapshot(string authPath)
+    private AppleMusicAuthSnapshot LoadAppleMusicAuthSnapshot(string authPath)
     {
         try
         {
@@ -485,17 +620,24 @@ public class DeezSpoTagSettingsService : ISettingsService
                 return AppleMusicAuthSnapshot.Empty;
             }
 
-            var json = File.ReadAllText(authPath);
+            var json = _appleMusicCredentialStore is null
+                ? File.ReadAllText(authPath)
+                : _appleMusicCredentialStore.ReadText(authPath);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return AppleMusicAuthSnapshot.Empty;
+            }
+
             return JsonSerializer.Deserialize<AppleMusicAuthSnapshot>(json, SettingsDeserializeOptions)
                    ?? AppleMusicAuthSnapshot.Empty;
         }
-        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        catch (Exception ex) when (ex is CryptographicException || DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             return AppleMusicAuthSnapshot.Empty;
         }
     }
 
-    private static void UpsertAppleMusicAuthTokens(
+    private void UpsertAppleMusicAuthTokens(
         string authPath,
         string mediaUserToken,
         string authorizationToken)
@@ -506,29 +648,46 @@ public class DeezSpoTagSettingsService : ISettingsService
             Directory.CreateDirectory(parent);
         }
 
-        JsonObject authObject;
-        if (File.Exists(authPath))
+        var raw = File.Exists(authPath) ? File.ReadAllText(authPath) : null;
+        if (raw is not null
+            && ProtectedCredentialFileStore.IsProtectedText(raw)
+            && _appleMusicCredentialStore is null)
+        {
+            // The file is protected and this instance has no protector. Do not
+            // overwrite it with a plaintext merge; PlatformAuthService owns it.
+            return;
+        }
+
+        var plaintext = _appleMusicCredentialStore?.ReadText(authPath) ?? raw;
+        JsonObject authObject = new();
+        if (!string.IsNullOrWhiteSpace(plaintext))
         {
             try
             {
-                authObject = JsonNode.Parse(File.ReadAllText(authPath)) as JsonObject ?? new JsonObject();
+                authObject = JsonNode.Parse(plaintext) as JsonObject ?? new JsonObject();
             }
             catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
             {
                 authObject = new JsonObject();
             }
         }
-        else
-        {
-            authObject = new JsonObject();
-        }
 
         authObject["mediaUserToken"] = mediaUserToken;
         authObject["authorizationToken"] = authorizationToken;
 
-        var tmp = authPath + ".tmp";
-        File.WriteAllText(tmp, authObject.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(tmp, authPath, overwrite: true);
+        var json = authObject.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        if (_appleMusicCredentialStore is not null)
+        {
+            _appleMusicCredentialStore.WriteText(authPath, json);
+        }
+        else
+        {
+            var tmp = authPath + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, authPath, overwrite: true);
+        }
+
+        HardenSettingsFilePermissions(authPath);
     }
 
     private static string FirstNonEmpty(string primary, string fallback)
@@ -700,8 +859,23 @@ public class DeezSpoTagSettingsService : ISettingsService
 
         var json = JsonSerializer.Serialize(settings, SettingsSerializeOptions);
         var tmpPath = _settingsFilePath + ".tmp";
-        File.WriteAllText(tmpPath, json);
-        File.Move(tmpPath, _settingsFilePath, overwrite: true);
+        try
+        {
+            File.WriteAllText(tmpPath, json);
+            // config.json carries the master API token and the Apple bearer
+            // token; the rename inherits the tmp file's mode, so harden the tmp
+            // file before it becomes the canonical settings file.
+            HardenSettingsFilePermissions(tmpPath);
+            File.Move(tmpPath, _settingsFilePath, overwrite: true);
+            HardenSettingsFilePermissions(_settingsFilePath);
+        }
+        finally
+        {
+            if (File.Exists(tmpPath))
+            {
+                File.Delete(tmpPath);
+            }
+        }
         var savedInfo = new FileInfo(_settingsFilePath);
         _cachedSettingsJson = json;
         _cachedSettingsWriteUtc = savedInfo.LastWriteTimeUtc;
@@ -1805,17 +1979,6 @@ public class DeezSpoTagSettingsService : ISettingsService
             .TrimEnd('=')
             .Replace('+', '-')
             .Replace('/', '_');
-    }
-
-    public void UpdateSetting(string settingName, object value)
-    {
-        var settings = LoadSettings();
-        var property = typeof(DeezSpoTagSettings).GetProperty(settingName);
-        if (property != null)
-        {
-            property.SetValue(settings, value);
-            SaveSettings(settings);
-        }
     }
 
     public T? GetSetting<T>(string settingName)

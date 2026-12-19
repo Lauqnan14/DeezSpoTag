@@ -1,4 +1,4 @@
-/* DeezSpoTag Dynamic Theme System */
+﻿/* DeezSpoTag Dynamic Theme System */
 
 /* Default Theme - Blue (Deep Sky Blue) */
 :root {
@@ -52,7 +52,7 @@
     --bg-quaternary: #3a3a5a;
     --bg-accent: #4a4a6a;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #ce93d8; /* 50% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -84,7 +84,7 @@
     --bg-quaternary: #3a5a3e;
     --bg-accent: #4a6a4e;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #9dd39f; /* 45% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -116,7 +116,7 @@
     --bg-quaternary: #5a4230;
     --bg-accent: #6a4f40;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #ff9f12; /* 7% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -148,7 +148,7 @@
     --bg-quaternary: #5a3030;
     --bg-accent: #6a4040;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #f8857c; /* 35% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -180,7 +180,7 @@
     --bg-quaternary: #305a54;
     --bg-accent: #406a64;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #91d2cc; /* 57% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -212,7 +212,7 @@
     --bg-quaternary: #3a3a5a;
     --bg-accent: #4a4a6a;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #9ba5d9; /* 48% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -244,7 +244,7 @@
     --bg-quaternary: #5a3054;
     --bg-accent: #6a4064;
     
-    --text-primary: var(--primary-color);
+    --text-primary: #f48aae; /* 48% white tint of the brand color: text needs 4.5:1 */
     --text-secondary: var(--text-primary);
     --text-muted: var(--text-primary);
     --text-dim: var(--text-primary);
@@ -726,12 +726,9 @@ body {
 }
 
 button:focus-visible,
-button:active,
-.btn:focus-visible,
-.btn:active {
-    outline: none !important;
-    box-shadow: none !important;
-    filter: none !important;
+.btn:focus-visible {
+    outline: 2px solid var(--primary-color) !important;
+    outline-offset: 2px;
 }
 
 input,

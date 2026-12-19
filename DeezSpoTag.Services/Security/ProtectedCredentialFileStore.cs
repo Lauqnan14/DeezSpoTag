@@ -34,6 +34,17 @@ public sealed class ProtectedCredentialFileStore
         return TryUnprotect(stored, out var plaintext) ? plaintext : stored;
     }
 
+    public string? ReadText(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        var stored = File.ReadAllText(path);
+        return TryUnprotect(stored, out var plaintext) ? plaintext : stored;
+    }
+
     public async Task<string?> ReadTextAndMigrateAsync(string path, CancellationToken cancellationToken = default)
     {
         var stored = await ReadStoredTextAsync(path, cancellationToken);
@@ -68,6 +79,25 @@ public sealed class ProtectedCredentialFileStore
         var envelope = JsonSerializer.Serialize(
             new ProtectedCredentialEnvelope(ProtectedMarker, _purpose, protectedText));
         await WriteTextAtomicallyAsync(path, envelope, cancellationToken);
+    }
+
+    public void WriteText(string path, string plaintext)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException("Credential file path is required.", nameof(path));
+        }
+
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var protectedText = _protector.Protect(plaintext ?? string.Empty);
+        var envelope = JsonSerializer.Serialize(
+            new ProtectedCredentialEnvelope(ProtectedMarker, _purpose, protectedText));
+        WriteTextAtomically(path, envelope);
     }
 
     public static bool IsProtectedText(string? stored)
@@ -136,6 +166,23 @@ public sealed class ProtectedCredentialFileStore
         try
         {
             await File.WriteAllTextAsync(tempPath, content, cancellationToken);
+            File.Move(tempPath, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
+    }
+
+    private static void WriteTextAtomically(string path, string content)
+    {
+        var tempPath = $"{path}.tmp-{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllText(tempPath, content);
             File.Move(tempPath, path, overwrite: true);
         }
         finally
