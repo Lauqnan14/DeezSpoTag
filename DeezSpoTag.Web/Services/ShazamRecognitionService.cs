@@ -37,6 +37,12 @@ public sealed class ShazamRecognitionService : IDisposable
     };
     private const int ProbeProcessTimeoutMs = 10000;
     private const int BootstrapTimeoutMs = 300000;
+    // Must cover every symbol recognize.py imports at startup (the aiohttp_retry and
+    // shazamio import block inside recognize_async). A runtime that passes this check
+    // but lacks one of them fails the recognizer during its startup stage, so the
+    // dependency bootstrap never gets the chance to repair it.
+    private const string RuntimeImportCheckArgs =
+        "-c \"import shazamio; import shazamio_core; from aiohttp_retry import ExponentialRetry; from shazamio import HTTPClient, RateLimited, SearchParams, Shazam\"";
     private static readonly Regex TrackIdRegex = new(@"/track/(?<id>\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
     private static string ReplaceWithTimeout(string input, string pattern, string replacement, RegexOptions options = RegexOptions.None)
         => Regex.Replace(input, pattern, replacement, options, RegexTimeout);
@@ -1078,7 +1084,7 @@ public sealed class ShazamRecognitionService : IDisposable
             return pythonProbe;
         }
 
-        var runtimeImportCheckArgs = "-c \"import shazamio; import shazamio_core; from aiohttp_retry import ExponentialRetry; from shazamio import HTTPClient, SearchParams, Shazam\"";
+        var runtimeImportCheckArgs = RuntimeImportCheckArgs;
         var runtimeImportProbe = await RunProbeProcessAsync(
             pythonExecutable,
             runtimeImportCheckArgs,

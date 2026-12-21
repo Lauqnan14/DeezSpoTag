@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using System.Threading;
@@ -409,6 +410,118 @@ public sealed class ShazamRecognitionReliabilityTest
         var missing = await Probe("-c \"raise ModuleNotFoundError('shazamio')\"");
         Assert.False((bool)missing.GetType().GetProperty("IsAvailable")!.GetValue(missing)!);
         Assert.False((bool)missing.GetType().GetProperty("TimedOut")!.GetValue(missing)!);
+    }
+
+    [Fact]
+    public void RuntimeImportCheck_CoversEverySymbolTheRecognizerImportsAtStartup()
+    {
+        // The probe is the gate that keeps a stale dependency set from reading as
+        // healthy: it must fail a runtime that is missing any symbol recognize.py
+        // imports during its startup stage.
+        var script = File.ReadAllText(Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py"));
+        var check = (string)typeof(ShazamRecognitionService)
+            .GetField("RuntimeImportCheckArgs", BindingFlags.NonPublic | BindingFlags.Static)!
+            .GetValue(null)!;
+        Assert.Contains("import shazamio;", check, StringComparison.Ordinal);
+        Assert.Contains("import shazamio_core;", check, StringComparison.Ordinal);
+
+        var imported = ImportedStartupSymbols(script).ToList();
+        Assert.NotEmpty(imported);
+        foreach (var symbol in imported)
+        {
+            Assert.Contains(symbol, check, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task RuntimeProbe_ReportsRuntimeMissingTheRecognizersStartupSymbolsAsUnavailable()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return; // The fake runtime below is a shebang executable.
+        }
+
+        using var env = new EnvironmentFixture();
+        WritePortedRuntime(env);
+        using var service = CreateService(env);
+
+        // A pre-0.9 runtime imports shazamio fine but lacks the RateLimited symbol the
+        // recognizer needs at startup; it must not be reported as healthy.
+        await service.RefreshRuntimeProbeAsync(CancellationToken.None);
+
+        Assert.False(service.IsAvailable);
+        Assert.Contains("cannot import name 'RateLimited'", service.AvailabilityError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RuntimeProbe_RepairsAnIncompatibleRuntimeThroughTheExistingBootstrap()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return; // The fake runtime below is a shebang executable.
+        }
+
+        using var env = new EnvironmentFixture();
+        WritePortedRuntime(env);
+        // Stands in for Tools/shazam_port/setup_runtime.sh, the project's dependency
+        // installation procedure: after it repairs the runtime the import check passes.
+        var setup = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "setup_runtime.sh");
+        File.WriteAllText(setup,
+            "#!/usr/bin/env bash\nset -euo pipefail\necho repaired > \"$(dirname \"$0\")/repaired.marker\"\n");
+        File.SetUnixFileMode(setup, UnixFileMode.UserRead | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        using var service = CreateService(env);
+
+        await service.RefreshRuntimeProbeAsync(CancellationToken.None);
+
+        Assert.True(service.IsAvailable, service.AvailabilityError ?? "probe should recover after repair");
+        Assert.Null(service.AvailabilityError);
+        Assert.True(File.Exists(Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "repaired.marker")),
+            "the dependency repair bootstrap must have run");
+    }
+
+    [Fact]
+    public async Task PinnedRuntime_MatchesThePinsAndImportsTheRecognizersStartupSymbols()
+    {
+        var root = RepoRoot();
+        var venvPython = new[]
+        {
+            Path.Combine(root, "DeezSpoTag.Web", "Tools", "shazam_port", ".venv", "bin", "python3"),
+            Path.Combine(root, "DeezSpoTag.Web", "Tools", "shazam_port", ".venv", "bin", "python"),
+            Path.Combine(root, "DeezSpoTag.Web", "Tools", "shazam_port", ".venv", "Scripts", "python.exe"),
+        }.FirstOrDefault(File.Exists);
+        if (venvPython is null)
+        {
+            // No repaired runtime installed on this host; the fake-runtime probes above
+            // carry the behavioral coverage this check adds on top.
+            return;
+        }
+
+        var requirementsPath = Path.Combine(root, "DeezSpoTag.Web", "Tools", "shazam_port", "requirements-modern.txt");
+        var pins = File.ReadAllLines(requirementsPath)
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0 && !line.StartsWith('#'))
+            .ToList();
+        Assert.NotEmpty(pins);
+
+        var (pinExit, pinOutput) = await RunPythonAsync(venvPython, "-c", """
+            import sys
+            from importlib.metadata import version
+            pins = dict(part.split('==', 1) for part in sys.argv[1:])
+            mismatched = {name: (version(name), expected) for name, expected in pins.items() if version(name) != expected}
+            assert not mismatched, mismatched
+            """, pins);
+        Assert.True(pinExit == 0,
+            $"Installed runtime must match {Path.GetFileName(requirementsPath)}: {pinOutput}");
+
+        var check = (string)typeof(ShazamRecognitionService)
+            .GetField("RuntimeImportCheckArgs", BindingFlags.NonPublic | BindingFlags.Static)!
+            .GetValue(null)!;
+        var code = check[(check.IndexOf('"') + 1)..check.LastIndexOf('"')];
+        var (importExit, importOutput) = await RunPythonAsync(venvPython, "-c", code, Array.Empty<string>());
+        Assert.True(importExit == 0,
+            $"Recognizer startup imports must succeed on the pinned runtime: {importOutput}");
     }
 
     [Theory]
@@ -888,6 +1001,88 @@ public sealed class ShazamRecognitionReliabilityTest
                 print(json.dumps({'ok':True,'matched':False}))
             """.Replace("__SCENARIO__", scenario, StringComparison.Ordinal));
     }
+
+    private const string FakePreZeroNineRuntimePython = """
+        #!/usr/bin/env python3
+        import sys, pathlib
+        args = sys.argv[1:]
+        if args and args[0] == '--version':
+            sys.exit(0)
+        if args and args[0] == '-c' and len(args) > 1:
+            if (pathlib.Path(__file__).parents[2] / 'repaired.marker').exists():
+                sys.exit(0)
+            print("ImportError: cannot import name 'RateLimited' from 'shazamio'", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(1)
+        """;
+
+    /// <summary>
+    /// Installs a shazam_port runtime where python imports every pre-0.9 symbol fine but
+    /// fails on the recognizer's RateLimited import, exactly like the stale 0.8.1 venv;
+    /// the marker file stands in for the dependency repair.
+    /// </summary>
+    private static void WritePortedRuntime(EnvironmentFixture env)
+    {
+        var port = Path.Combine(env.ContentRootPath, "Tools", "shazam_port");
+        Directory.CreateDirectory(Path.Combine(port, ".venv", "bin"));
+        File.WriteAllText(Path.Combine(port, "recognize.py"), "print('stub recognizer')\n");
+        var python = Path.Combine(port, ".venv", "bin", "python3");
+        File.WriteAllText(python, FakePreZeroNineRuntimePython);
+        File.SetUnixFileMode(python, UnixFileMode.UserRead | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+    }
+
+    private static IEnumerable<string> ImportedStartupSymbols(string script)
+    {
+        foreach (var line in script.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            const string marker = " import ";
+            if (!trimmed.StartsWith("from shazamio ", StringComparison.Ordinal)
+                && !trimmed.StartsWith("from aiohttp_retry ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            foreach (var symbol in trimmed[(trimmed.IndexOf(marker, StringComparison.Ordinal) + marker.Length)..].Split(','))
+            {
+                if (symbol.Trim().Length > 0)
+                {
+                    yield return symbol.Trim();
+                }
+            }
+        }
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunPythonAsync(
+        string python, string flag, string code, IReadOnlyList<string> arguments)
+    {
+        using var process = new Process();
+        process.StartInfo = new ProcessStartInfo
+        {
+            FileName = python,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        process.StartInfo.ArgumentList.Add(flag);
+        process.StartInfo.ArgumentList.Add(code);
+        foreach (var argument in arguments)
+        {
+            process.StartInfo.ArgumentList.Add(argument);
+        }
+
+        process.Start();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await process.WaitForExitAsync(timeout.Token);
+        return (process.ExitCode, (await stdout + await stderr).Trim());
+    }
+
+    private static string RepoRoot() => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../.."));
 
     private static ShazamRecognitionService CreateService(EnvironmentFixture env) => new(env, null!, NullLogger<ShazamRecognitionService>.Instance);
     private static void ApplyProbe(ShazamRecognitionService service, bool available, bool timedOut, string? error)
