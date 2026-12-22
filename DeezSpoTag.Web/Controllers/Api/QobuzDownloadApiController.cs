@@ -60,7 +60,8 @@ public sealed class QobuzDownloadApiController : ControllerBase
             status = session.Status,
             expiresAtUtc = session.ExpiresAtUtc,
             checkedAtUtc = session.CheckedAtUtc,
-            downloadEntitlementConfirmedAtUtc = session.DownloadEntitlementConfirmedAtUtc
+            downloadEntitlementConfirmedAtUtc = session.DownloadEntitlementConfirmedAtUtc,
+            gatewayConfirmedAtUtc = session.GatewayConfirmedAtUtc
         });
     }
 

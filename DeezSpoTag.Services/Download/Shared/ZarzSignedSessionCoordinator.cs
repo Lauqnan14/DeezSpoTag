@@ -214,11 +214,12 @@ public sealed class ZarzSignedSessionCoordinator
                     : session.IsExpiredAt(now)
                         ? "expired"
                         : "verified";
+            var statusScopeMatches = session?.IsUsableAt(now) == true
+                && !IsScopeMismatch(normalized, session);
             return new ZarzSessionStatus(
                 session?.IsUsableAt(now) == true, status, session?.ExpiresAt, now,
-                session?.IsUsableAt(now) == true && !IsScopeMismatch(normalized, session)
-                    ? session.DownloadEntitlementConfirmedAtUtc
-                    : null);
+                statusScopeMatches ? session!.DownloadEntitlementConfirmedAtUtc : null,
+                statusScopeMatches ? session!.GatewayConfirmedAtUtc : null);
         }
         finally
         {
@@ -433,6 +434,58 @@ public sealed class ZarzSignedSessionCoordinator
             }
             return await BootstrapFlightAsync(provider, latest, bootstrap, cancellationToken);
         }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+            && IsDefinitiveSessionFailure(ex))
+        {
+            // Definitive rejection (session invalid / verification required): the stored
+            // lease is gone, so bootstrap once in this same operation. A usable replacement
+            // published concurrently is reused instead of bootstrapping again.
+            var gate = GetGate(provider);
+            await gate.WaitAsync(cancellationToken);
+            ZarzSignedSession? latest;
+            try
+            {
+                latest = await LoadNoLockAsync(provider, cancellationToken);
+            }
+            finally
+            {
+                gate.Release();
+            }
+            if (latest?.IsUsableAt(Now) == true && !latest.IsBlocked)
+            {
+                return latest.Copy();
+            }
+            return await BootstrapFlightAsync(provider, latest, bootstrap, cancellationToken);
+        }
+    }
+
+    private static bool IsDefinitiveSessionFailure(Exception exception)
+    {
+        var status = FallbackFailureClassifier.GetHttpStatusCode(exception);
+        if (status is 429 or 503)
+        {
+            return false;
+        }
+        if (exception is TimeoutException or TaskCanceledException or OperationCanceledException)
+        {
+            return false;
+        }
+
+        var contract = FallbackFailureClassifier.GetZarzErrorContract(exception);
+        if (contract is { Code: "SESSION_INVALID" or "VERIFY_REQUIRED" })
+        {
+            return true;
+        }
+        if (contract is { Code: "RATE_LIMITED" or "PROVIDER_UNAVAILABLE" })
+        {
+            return false;
+        }
+
+        var message = exception.Message;
+        return message.Contains("verification is required", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("VERIFY_REQUIRED", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("SESSION_INVALID", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("session is invalid", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task RunRefreshWorkerAsync(
@@ -490,6 +543,9 @@ public sealed class ZarzSignedSessionCoordinator
                 refreshed.VerificationUrl = null;
                 refreshed.ChallengeCreatedAtUtc = null;
                 await SaveAndPublishNoLockAsync(provider, latest ?? observed, refreshed, CancellationToken.None);
+                _logger.LogInformation(
+                    "{Provider} signed-session stage={Stage} outcome={Outcome} generation={Generation}.",
+                    LogSanitizer.OneLine(provider), "refresh", "succeeded", refreshed.Generation);
                 completion.TrySetResult(refreshed.Copy());
                 return;
             }
@@ -498,17 +554,21 @@ public sealed class ZarzSignedSessionCoordinator
             {
                 // Visible, not debug-only: a silently failing refresh is how sessions
                 // lapse at expiry while every status surface still claims "verified".
+                // Safe fields only: exception text can embed a raw gateway body.
                 _logger.LogWarning(
-                    failure,
-                    "{Provider} signed-session refresh failed; continuing with the current usable session until it expires.",
-                    LogSanitizer.OneLine(provider));
+                    "{Provider} signed-session stage={Stage} outcome={Outcome} failureType={FailureType} httpStatus={HttpStatus} code={Code}; continuing with the current usable session until it expires.",
+                    LogSanitizer.OneLine(provider), "refresh", "failed_continuing_current_lease",
+                    failure?.GetType().Name ?? "none",
+                    failure is null ? null : FallbackFailureClassifier.GetHttpStatusCode(failure),
+                    failure is null ? null : FallbackFailureClassifier.GetZarzErrorContract(failure)?.Code);
                 completion.TrySetResult(latest.Copy());
                 return;
             }
 
-            // A lost lease is never replaced by the captured snapshot. The caller gets a typed
-            // verification error; a later dispatch will bootstrap under the normal stage rules.
-            completion.TrySetException(VerificationRequired(provider));
+            // A lost lease is never replaced by the captured snapshot. Preserve the original
+            // failure so the caller can tell a definitive rejection (bootstrap recovery in
+            // RefreshFlightAsync) from a transient one (no bootstrap, queue retry instead).
+            completion.TrySetException(failure ?? VerificationRequired(provider));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -593,6 +653,12 @@ public sealed class ZarzSignedSessionCoordinator
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            // Safe fields only: exception text can embed a raw gateway body.
+            _logger.LogWarning(
+                "{Provider} signed-session stage={Stage} outcome={Outcome} failureType={FailureType} httpStatus={HttpStatus} code={Code}.",
+                LogSanitizer.OneLine(provider), "bootstrap", "failed", ex.GetType().Name,
+                FallbackFailureClassifier.GetHttpStatusCode(ex),
+                FallbackFailureClassifier.GetZarzErrorContract(ex)?.Code);
             completion.TrySetException(ex);
         }
 
@@ -600,6 +666,19 @@ public sealed class ZarzSignedSessionCoordinator
         {
             ClearBootstrapFlight(provider, completion);
             return;
+        }
+
+        if (result.Session?.IsUsableAt(Now) == true)
+        {
+            _logger.LogInformation(
+                "{Provider} signed-session stage={Stage} outcome={Outcome}.",
+                LogSanitizer.OneLine(provider), "bootstrap", "session_issued");
+        }
+        else
+        {
+            _logger.LogWarning(
+                "{Provider} signed-session stage={Stage} outcome={Outcome}.",
+                LogSanitizer.OneLine(provider), "bootstrap", "challenge");
         }
 
         var gate = GetGate(provider);
@@ -901,6 +980,9 @@ public sealed class ZarzSignedSessionCoordinator
                 }
                 exchanged.InvalidationVersion = publishFence;
                 await SaveAndPublishNoLockAsync(provider, previousRecord, exchanged, CancellationToken.None);
+                _logger.LogInformation(
+                    "{Provider} signed-session stage={Stage} outcome={Outcome} generation={Generation}.",
+                    LogSanitizer.OneLine(provider), "verification_exchange", "succeeded", exchanged.Generation);
                 completion.TrySetResult();
             }
             finally
@@ -1344,7 +1426,8 @@ public sealed record ZarzSessionStatus(
     string Status,
     DateTimeOffset? ExpiresAtUtc,
     DateTimeOffset CheckedAtUtc,
-    DateTimeOffset? DownloadEntitlementConfirmedAtUtc = null);
+    DateTimeOffset? DownloadEntitlementConfirmedAtUtc = null,
+    DateTimeOffset? GatewayConfirmedAtUtc = null);
 
 public sealed record ZarzSessionStateChangedEventArgs(string Provider, bool IsUsable, bool VerificationRequired);
 

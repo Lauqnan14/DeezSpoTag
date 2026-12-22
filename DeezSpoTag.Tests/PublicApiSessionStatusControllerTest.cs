@@ -99,6 +99,8 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         var root = Serialize(status);
         Assert.True(root.GetProperty("authenticated").GetBoolean());
         Assert.Equal("verified", root.GetProperty("status").GetString());
+        Assert.True(root.GetProperty("gatewayConfirmedAtUtc").GetDateTimeOffset()
+            > DateTimeOffset.UtcNow.AddMinutes(-1));
         Assert.Equal(JsonValueKind.Null, root.GetProperty("downloadEntitlementConfirmedAtUtc").ValueKind);
         Assert.Equal(Expires, root.GetProperty("expiresAtUtc").GetDateTimeOffset());
         Assert.True(root.GetProperty("checkedAtUtc").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-1));
@@ -106,8 +108,11 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
 
         await coordinator.ConfirmDownloadEntitlementAsync("tidal", issued, CancellationToken.None);
         var confirmed = Serialize(await controller.GetPublicSession(CancellationToken.None));
+        Assert.True(confirmed.GetProperty("gatewayConfirmedAtUtc").GetDateTimeOffset()
+            > DateTimeOffset.UtcNow.AddMinutes(-1));
         Assert.True(confirmed.GetProperty("downloadEntitlementConfirmedAtUtc").GetDateTimeOffset()
             > DateTimeOffset.UtcNow.AddMinutes(-1));
+        AssertNoSecrets(confirmed);
     }
 
     [Fact]
@@ -142,7 +147,7 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
     }
 
     private static ZarzSessionStatus Status()
-        => new(true, "verified", Expires, Checked, Checked);
+        => new(true, "verified", Expires, Checked, Checked, Checked);
 
     private static DownloadControllerServices Services()
         => new(null!, null!, null!, null!, null!, null!, null!, null!);
@@ -156,7 +161,8 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         Assert.Equal(Expires, root.GetProperty("expiresAtUtc").GetDateTimeOffset());
         Assert.Equal(Checked, root.GetProperty("checkedAtUtc").GetDateTimeOffset());
         Assert.Equal(Checked, root.GetProperty("downloadEntitlementConfirmedAtUtc").GetDateTimeOffset());
-        Assert.Equal(5, root.EnumerateObject().Count());
+        Assert.Equal(Checked, root.GetProperty("gatewayConfirmedAtUtc").GetDateTimeOffset());
+        Assert.Equal(6, root.EnumerateObject().Count());
         AssertNoSecrets(root);
         Assert.False(string.IsNullOrWhiteSpace(provider));
     }

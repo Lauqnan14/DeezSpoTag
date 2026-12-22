@@ -151,7 +151,7 @@ public sealed class TidalDownloadService
             [new ZarzTidalPublicDownloadProviderAdapter(
                 (payload, trackId, token) => SendZarzDownloadJsonAsync(payload, trackId, token),
                 FetchProviderTextWithRetryAsync,
-                HasPublicDownloadSessionAsync)]);
+                RefreshPublicDownloadSessionIfDueAsync)]);
         _client = new HttpClient
         {
             Timeout = TimeSpan.FromSeconds(15)
@@ -3243,9 +3243,14 @@ public sealed class TidalDownloadService
             throw new InvalidOperationException("Tidal API pool is empty");
         }
 
-        var availableProviders = await GetReadyProvidersAsync(providers, cancellationToken);
+        var (availableProviders, probeFailure) = await GetReadyProvidersAsync(providers, cancellationToken);
         if (availableProviders.Count == 0)
         {
+            if (probeFailure is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(probeFailure).Throw();
+            }
+
             var failure = new InvalidOperationException(DescribeUnavailableProviders(providers));
             var soonestCooldownUntil = providers
                 .Where(IsProviderCoolingDown)
@@ -3320,20 +3325,49 @@ public sealed class TidalDownloadService
             lastFailure);
     }
 
-    private async Task<List<TidalPublicProvider>> GetReadyProvidersAsync(
+    private async Task<(List<TidalPublicProvider> ReadyProviders, Exception? ProbeFailure)> GetReadyProvidersAsync(
         IReadOnlyList<TidalPublicProvider> providers,
         CancellationToken cancellationToken)
     {
         var availableProviders = new List<TidalPublicProvider>();
+        Exception? probeFailure = null;
         foreach (var candidate in providers.Where(candidate => !IsProviderCoolingDown(candidate)))
         {
-            var adapter = _publicProviderAdapters.Resolve(candidate);
-            if (await adapter.IsReadyAsync(candidate, cancellationToken))
+            var probeStopwatch = Stopwatch.StartNew();
+            try
             {
-                availableProviders.Add(candidate);
+                var adapter = _publicProviderAdapters.Resolve(candidate);
+                if (await adapter.IsReadyAsync(candidate, cancellationToken))
+                {
+                    availableProviders.Add(candidate);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                probeStopwatch.Stop();
+                probeFailure ??= ex;
+                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
+                FallbackFailureClassifier.AttachProviderRetryAfterUtc(ex, decision.RetryAtUtc);
+                if (decision.HealthCategory is not null)
+                {
+                    await _providerSource.RememberFailureAsync(
+                        candidate, decision.FailureClass, probeStopwatch.ElapsedMilliseconds,
+                        decision.RetryAtUtc, cancellationToken);
+                }
+                // Safe fields only: exception text can embed a raw gateway body.
+                _logger.LogWarning(
+                    "Tidal public provider {Provider} readiness probe failed (failureType={FailureType}, httpStatus={HttpStatus}, code={Code}).",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(candidate.DisplayName),
+                    ex.GetType().Name,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetHttpStatusCode(ex),
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(ex)?.Code);
             }
         }
-        return availableProviders;
+        return (availableProviders, probeFailure);
     }
 
     private async Task<string?> ResolveProviderManifestAsync(

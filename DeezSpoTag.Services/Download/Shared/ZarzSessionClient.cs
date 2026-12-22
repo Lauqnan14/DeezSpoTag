@@ -609,7 +609,10 @@ public sealed class ZarzSessionClient
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException(BuildFailure($"{options.ProviderName} session refresh", response, body));
+            var failure = new HttpRequestException(
+                BuildFailure($"{options.ProviderName} session refresh", response, body), null, response.StatusCode);
+            FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
+            throw failure;
         }
         var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
         // Pre-acb190bae on-demand refresh: an omitted replacement expiry retains

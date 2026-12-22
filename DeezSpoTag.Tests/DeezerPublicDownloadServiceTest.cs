@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Services.Crypto;
 using DeezSpoTag.Services.Download.Deezer;
@@ -213,6 +214,89 @@ public sealed class DeezerPublicDownloadServiceTest
     }
 
     [Fact]
+    public async Task ResolveDownloadAsync_ExpiredStoredSession_BootstrapsBeforeTicketAndResolves()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var handler = new RoutingHandler();
+            var service = await CreateServiceAsync(handler, provider, sessionRoot: root, seedExpiredSession: true);
+
+            var descriptor = await service.ResolveDownloadAsync("12345", CancellationToken.None);
+
+            Assert.Equal("https://cdn.example/media/1/2/3/4567/abcdef0123456789.flac", descriptor.Url);
+            Assert.True(descriptor.RequiresDecryption);
+            Assert.Equal("4567", descriptor.MediaTrackId);
+            var bootstrapIndex = handler.Requests.FindIndex(r => r.Path.Contains("/bootstrap", StringComparison.Ordinal));
+            var ticketIndex = handler.Requests.FindIndex(r => r.Path.EndsWith("/v2/tickets", StringComparison.Ordinal));
+            Assert.True(bootstrapIndex >= 0);
+            Assert.True(ticketIndex > bootstrapIndex);
+            Assert.Single(handler.Requests, r => r.Path.Contains("/bootstrap", StringComparison.Ordinal));
+            var stored = JsonSerializer.Deserialize<ZarzSignedSession>(
+                await File.ReadAllTextAsync(Path.Join(root, "deezer", "zarz-signed-session.json")));
+            Assert.NotNull(stored);
+            Assert.Equal("session-reissued", stored!.SessionId);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ResolveDownloadAsync_BootstrapChallenge_FailsVerificationWithoutTryingNextProvider()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var handler = new RoutingHandler { BootstrapChallenge = true };
+            var service = await CreateServiceAsync(
+                handler, provider,
+                registry: new FakeRegistry(providerCount: 2),
+                sessionRoot: root, seedExpiredSession: true);
+
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ResolveDownloadAsync("12345", CancellationToken.None));
+
+            Assert.Contains("verification is required", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Single(handler.Requests, r => r.Path.Contains("/bootstrap", StringComparison.Ordinal));
+            Assert.DoesNotContain(handler.Requests,
+                r => r.Path.EndsWith("/v2/dl/dzr", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task IsEligibleAsync_ExpiredStoredSession_ReturnsFalseWithoutGatewayRequests()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var handler = new RoutingHandler();
+            var service = await CreateServiceAsync(handler, provider, sessionRoot: root, seedExpiredSession: true);
+
+            Assert.False(await service.IsEligibleAsync(CancellationToken.None));
+            Assert.Empty(handler.Requests);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task AcquireToFileAsync_DecryptsPatternedFixture()
     {
         var root = Path.Combine(Path.GetTempPath(), "dst-dzr-acq-" + Guid.NewGuid().ToString("N"));
@@ -254,17 +338,18 @@ public sealed class DeezerPublicDownloadServiceTest
         RoutingHandler handler,
         IServiceProvider serviceProvider,
         string descriptorTrackId = "4567",
-        FakeRegistry? registry = null)
+        FakeRegistry? registry = null,
+        string? sessionRoot = null,
+        bool seedExpiredSession = false)
     {
+        var options = new ZarzSessionClientOptions(
+            "deezer", "Deezer", "deezer@1.3.5", "https://api.zarz.moe/v2", "/dl/dzr", "dzr",
+            ZarzSignedSessionContract.BuildBootstrapQuery,
+            ZarzSignedSessionContract.ResolveVerificationUrl,
+            ZarzSignedSessionContract.ExchangeGrantAsync,
+            ZarzSignedSessionContract.RefreshPath);
         var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
-        await sessions.RegisterScopeAsync(
-            new ZarzSessionClientOptions(
-                "deezer", "Deezer", "deezer@1.3.5", "https://api.zarz.moe/v2", "/dl/dzr", "dzr",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath),
-            CancellationToken.None);
+        await sessions.RegisterScopeAsync(options, CancellationToken.None);
         await sessions.EnsureSessionAsync("deezer", (_, _) => Task.FromResult(
             new ZarzSessionBootstrapResult(
                 new ZarzSignedSession
@@ -272,6 +357,18 @@ public sealed class DeezerPublicDownloadServiceTest
                     InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret",
                     ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
                 }, null)), CancellationToken.None);
+        if (seedExpiredSession)
+        {
+            // Persist an expired credential-bearing stored session, then hand the service a
+            // fresh coordinator so no in-memory usable snapshot survives (restart parity).
+            var sessionPath = Path.Join(sessionRoot!, "deezer", "zarz-signed-session.json");
+            var stored = JsonSerializer.Deserialize<ZarzSignedSession>(
+                await File.ReadAllTextAsync(sessionPath))!;
+            stored.ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1);
+            await File.WriteAllTextAsync(sessionPath, JsonSerializer.Serialize(stored));
+            sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            await sessions.RegisterScopeAsync(options, CancellationToken.None);
+        }
         handler.DescriptorTrackId = descriptorTrackId;
         var service = new DeezerPublicDownloadService(
             NullLogger<DeezerPublicDownloadService>.Instance,
@@ -317,7 +414,10 @@ public sealed class DeezerPublicDownloadServiceTest
         }
     }
 
-    private sealed class FakeRegistry(DateTimeOffset? cooldownUntil = null, bool forceCoolingDown = false) : IDeezerPublicProviderRegistry
+    private sealed class FakeRegistry(
+        DateTimeOffset? cooldownUntil = null,
+        bool forceCoolingDown = false,
+        int providerCount = 1) : IDeezerPublicProviderRegistry
     {
         private static readonly DeezerPublicProvider Provider = new(
             "zarz-api", "zarz", "zarz-v2", "https://api.zarz.moe/v2/dl/dzr",
@@ -326,7 +426,10 @@ public sealed class DeezerPublicDownloadServiceTest
             RequiresVerification: true);
 
         public Task<IReadOnlyList<DeezerPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<DeezerPublicProvider>>([Provider with { CooldownUntil = cooldownUntil }]);
+            => Task.FromResult<IReadOnlyList<DeezerPublicProvider>>(
+                Enumerable.Range(0, Math.Max(1, providerCount))
+                    .Select(index => (index == 0 ? Provider : Provider with { Id = $"zarz-api-{index + 1}" }) with { CooldownUntil = cooldownUntil })
+                    .ToArray());
         public Task<IReadOnlyList<DeezerPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
             => GetProvidersAsync(cancellationToken);
         public Task<DeezerPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
@@ -345,6 +448,7 @@ public sealed class DeezerPublicDownloadServiceTest
         public List<CapturedRequest> Requests { get; } = [];
         public string DescriptorTrackId { get; set; } = "4567";
         public bool FailDescriptor { get; set; }
+        public bool BootstrapChallenge { get; set; }
         public byte[]? MediaBytes { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -353,6 +457,15 @@ public sealed class DeezerPublicDownloadServiceTest
             var headers = request.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase);
             Requests.Add(new CapturedRequest(request.RequestUri!.AbsolutePath, headers, body));
 
+            if (request.RequestUri.AbsolutePath.Contains("/bootstrap", StringComparison.Ordinal))
+            {
+                if (BootstrapChallenge)
+                {
+                    return Json("""{"challenge_id":"chl_fixture"}""");
+                }
+                var expiry = DateTimeOffset.UtcNow.AddHours(5).ToString("o");
+                return Json($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{expiry}}"}""");
+            }
             if (request.RequestUri.AbsolutePath.EndsWith("/v2/tickets", StringComparison.Ordinal))
             {
                 return Json("""{"ticket_id":"ticket-1"}""");

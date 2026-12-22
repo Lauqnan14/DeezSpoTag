@@ -2451,6 +2451,150 @@ public sealed class TidalStereoQualitySeparationTest
         Assert.Equal(retryAt, FallbackFailureClassifier.GetDeferredUntilUtc(error));
     }
 
+    [Fact]
+    public async Task ExpiredSessionBootstrapTransportFailure_SecondProviderStillResolves()
+    {
+        var rootPath = Path.Combine(Path.GetTempPath(), "deezspotag-tidal-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        try
+        {
+            using var scope = new TestConfigRootScope(rootPath);
+            var registry = new EmptyTidalPublicProviderRegistry
+            {
+                Providers =
+                [
+                    ProbeProvider("zarz-1"),
+                    ProbeProvider("zarz-2")
+                ]
+            };
+            var service = await CreateTidalProbeServiceAsync(rootPath, registry, bootstrapTransportFailures: 1);
+            var request = new TidalDownloadRequest { Quality = "LOSSLESS" };
+
+            var candidates = await InvokeGetDownloadUrlCandidatesAsync(service, 812345679993L, request);
+
+            Assert.Single(candidates);
+            Assert.Equal("zarz-2", request.ResolvedPublicProviderId);
+            Assert.Contains(("zarz-1", "transient"), registry.RecordedFailures);
+        }
+        finally
+        {
+            Directory.Delete(rootPath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExpiredSessionBootstrapTransportFailure_SoleProvider_SurfacesTransientFailure()
+    {
+        var rootPath = Path.Combine(Path.GetTempPath(), "deezspotag-tidal-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        try
+        {
+            using var scope = new TestConfigRootScope(rootPath);
+            var registry = new EmptyTidalPublicProviderRegistry
+            {
+                Providers = [ProbeProvider("zarz-1")]
+            };
+            var service = await CreateTidalProbeServiceAsync(rootPath, registry, bootstrapTransportFailures: int.MaxValue);
+
+            var error = await Assert.ThrowsAsync<HttpRequestException>(
+                () => InvokeGetDownloadUrlCandidatesAsync(service, 812345679994L, new TidalDownloadRequest { Quality = "LOSSLESS" }));
+
+            Assert.Contains("bootstrap transport unavailable", error.Message, StringComparison.Ordinal);
+            Assert.Contains(("zarz-1", "transient"), registry.RecordedFailures);
+        }
+        finally
+        {
+            Directory.Delete(rootPath, recursive: true);
+        }
+    }
+
+    private static TidalPublicProvider ProbeProvider(string id) => new(
+        id, id, "zarz", "https://api.zarz.moe/v2/dl/tid", null, null,
+        true, "online", null, null, null, null, null, null,
+        RequiresVerification: true);
+
+    private static async Task<TidalDownloadService> CreateTidalProbeServiceAsync(
+        string rootPath,
+        EmptyTidalPublicProviderRegistry registry,
+        int bootstrapTransportFailures)
+    {
+        var options = new ZarzSessionClientOptions(
+            "tidal", "Tidal", "tidal-web@1.2.5", "https://api.zarz.moe/v2", "/dl/tid", "tid",
+            ZarzSignedSessionContract.BuildBootstrapQuery,
+            ZarzSignedSessionContract.ResolveVerificationUrl,
+            ZarzSignedSessionContract.ExchangeGrantAsync,
+            ZarzSignedSessionContract.RefreshPath);
+        var seedCoordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await seedCoordinator.RegisterScopeAsync(options, CancellationToken.None);
+        await seedCoordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
+            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            {
+                InstallId = "fixture-install", SessionId = "fixture-session",
+                SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
+            }, null)), CancellationToken.None);
+        var sessionPath = Path.Join(rootPath, "tidal", "zarz-signed-session.json");
+        var stored = JsonSerializer.Deserialize<ZarzSignedSession>(await File.ReadAllTextAsync(sessionPath))!;
+        stored.ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1);
+        await File.WriteAllTextAsync(sessionPath, JsonSerializer.Serialize(stored));
+
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.RegisterScopeAsync(options, CancellationToken.None);
+        var service = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(registry),
+            new UnauthenticatedTidalAccessTokenProvider(),
+            coordinator);
+        var bootstrapCalls = 0;
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.Contains("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                if (bootstrapCalls <= bootstrapTransportFailures)
+                {
+                    throw new HttpRequestException("bootstrap transport unavailable");
+                }
+                var expiry = DateTimeOffset.UtcNow.AddHours(5).ToString("o");
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{expiry}}"}""",
+                        Encoding.UTF8, "application/json")
+                };
+            }
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ticket_id":"fixture-ticket"}""", Encoding.UTF8, "application/json")
+                };
+            }
+            if (path.EndsWith("/dl/tid", StringComparison.Ordinal))
+            {
+                var manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(
+                    """{"mimeType":"audio/mp4","codecs":"flac","encryptionType":"NONE","urls":["https://audio.invalid/init.mp4"]}"""));
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { manifest }), Encoding.UTF8, "application/json")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(handler, disposeHandler: false));
+        return service;
+    }
+
+    private static async Task<IReadOnlyList<string>> InvokeGetDownloadUrlCandidatesAsync(
+        TidalDownloadService service, long trackId, TidalDownloadRequest request)
+    {
+        var method = typeof(TidalDownloadService).GetMethod(
+            "GetDownloadUrlCandidatesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        return await (Task<IReadOnlyList<string>>)method.Invoke(
+            service, [trackId, request, CancellationToken.None])!;
+    }
+
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : HttpMessageHandler
     {
@@ -2825,6 +2969,7 @@ public sealed class TidalStereoQualitySeparationTest
     private sealed class EmptyTidalPublicProviderRegistry : ITidalPublicProviderRegistry
     {
         public IReadOnlyList<TidalPublicProvider> Providers { get; init; } = [];
+        public List<(string ProviderId, string Category)> RecordedFailures { get; } = [];
         public Task<IReadOnlyList<TidalPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
             => Task.FromResult(Providers);
 
@@ -2838,7 +2983,10 @@ public sealed class TidalStereoQualitySeparationTest
             => Task.CompletedTask;
 
         public Task RecordFailureAsync(string endpoint, string category, long responseTimeMs, CancellationToken cancellationToken)
-            => Task.CompletedTask;
+        {
+            RecordedFailures.Add((endpoint, category));
+            return Task.CompletedTask;
+        }
 
         public Task RecordFailureAsync(
             string endpoint,
@@ -2846,7 +2994,10 @@ public sealed class TidalStereoQualitySeparationTest
             long responseTimeMs,
             DateTimeOffset? cooldownUntil,
             CancellationToken cancellationToken)
-            => Task.CompletedTask;
+        {
+            RecordedFailures.Add((endpoint, category));
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class UnauthenticatedTidalAccessTokenProvider : ITidalAccessTokenProvider

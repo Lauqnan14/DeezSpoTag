@@ -96,6 +96,18 @@ public sealed class TidalApiProviderSourceTest
         Assert.Contains("ZarzTidalPublicDownloadProviderAdapter", adapters, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void TidalDownloadService_ZarzAdapterUsesSessionRecoveryProbeInsteadOfLocalSnapshot()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../.."));
+        var service = File.ReadAllText(Path.Combine(
+            root,
+            "DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs"));
+
+        Assert.Contains("ZarzTidalPublicDownloadProviderAdapter(", service, StringComparison.Ordinal);
+        Assert.Contains("RefreshPublicDownloadSessionIfDueAsync)]);", service, StringComparison.Ordinal);
+    }
+
     private static TidalApiProviderSource CreateService() => new(new InMemoryProviderRegistry());
 
     private sealed class InMemoryProviderRegistry : ITidalPublicProviderRegistry

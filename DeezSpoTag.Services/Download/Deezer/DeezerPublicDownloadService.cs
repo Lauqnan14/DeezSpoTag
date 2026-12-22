@@ -110,7 +110,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
     public Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
         => _zarz.CompleteVerificationAsync(grant, cancellationToken);
 
-    /// <summary>True when an enabled provider exists, is not cooling down, and the signed session is usable. Performs no gateway probe.</summary>
+    /// <summary>Passive local snapshot only: true when an enabled provider exists, is not cooling down, and the stored signed session is currently usable. Performs no gateway probe and never refreshes or bootstraps; active admission goes through <see cref="ResolveDownloadAsync"/>, which recovers an expired stored session through the shared signed path.</summary>
     public async Task<bool> IsEligibleAsync(CancellationToken cancellationToken)
     {
         var providers = await _publicProviderRegistry.GetProvidersAsync(cancellationToken);
@@ -167,12 +167,6 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                     continue;
                 }
 
-                if (provider.RequiresVerification && !await _zarz.HasUsableSessionAsync(cancellationToken))
-                {
-                    lastFailure ??= new InvalidOperationException("Deezer public download verification is required.");
-                    continue;
-                }
-
                 var descriptor = await ResolveFromProviderAsync(normalizedId, cancellationToken);
                 stopwatch.Stop();
                 await _publicProviderRegistry.RecordSuccessAsync(provider.Id, stopwatch.ElapsedMilliseconds, cancellationToken);
@@ -187,6 +181,10 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                 stopwatch.Stop();
                 lastFailure = ex;
                 await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, cancellationToken);
+                if (ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow).RequiresVerification)
+                {
+                    break;
+                }
             }
             finally
             {

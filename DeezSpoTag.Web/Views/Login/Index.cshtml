@@ -4074,11 +4074,14 @@ async function loadPublicDownloadSession(config) {
         state.sessionExpiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : null;
         const sessionState = result?.status;
         const gatewayEntitlementConfirmed = authenticated && !!result?.downloadEntitlementConfirmedAtUtc;
+        const gatewayRenewed = authenticated && !gatewayEntitlementConfirmed && !!result?.gatewayConfirmedAtUtc;
         let message = `Public ${config.label} downloads require verification.`;
         if (authenticated) {
             message = gatewayEntitlementConfirmed
                 ? `Public ${config.label} downloads were last confirmed by the gateway at ${new Date(result.downloadEntitlementConfirmedAtUtc).toLocaleString()}.`
-                : `Public ${config.label} session is locally available; download access has not been confirmed by a ticket.`;
+                : gatewayRenewed
+                    ? `Public ${config.label} session was renewed by the gateway at ${new Date(result.gatewayConfirmedAtUtc).toLocaleString()}; download access has not yet been confirmed by a ticket.`
+                    : `Public ${config.label} session is locally available; download access has not been confirmed by a ticket.`;
             if (state.sessionExpiresAtMs !== null) {
                 message += ` Expires ${new Date(state.sessionExpiresAtMs).toLocaleString()}.`;
             } else {

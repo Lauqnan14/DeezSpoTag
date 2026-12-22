@@ -221,6 +221,38 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task RefreshTransientFailure_AfterLeaseCrossesExpiry_PreservesTransientAndDoesNotBootstrap(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(20)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var bootstrapCalls = 0;
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(async () =>
+            await coordinator.EnsureSessionAsync(
+                provider,
+                (current, token) =>
+                {
+                    bootstrapCalls++;
+                    return Task.FromResult(new ZarzSessionBootstrapResult(
+                        UsableSession(_clock.UtcNow.AddHours(2)), null));
+                },
+                (current, token) =>
+                {
+                    // The lease crosses expiry while the transient refresh is in flight.
+                    _clock.Advance(TimeSpan.FromMinutes(31));
+                    throw new HttpRequestException(
+                        "session refresh failed with HTTP 429: rate limited", null, HttpStatusCode.TooManyRequests);
+                },
+                CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, error.StatusCode);
+        Assert.DoesNotContain("verification is required", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, bootstrapCalls);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task RequestAuthenticationInvalid_LeavesSavedSessionUntouched(string provider)
     {
         // Published behaviour (v0.1.30.1-pre): REQUEST_AUTH_INVALID returns its disposition
@@ -370,6 +402,81 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         Assert.DoesNotContain("leak-me", entry, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshSuccess_LogsOutcomeWithoutCredentials(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(20)));
+        var logger = new CapturingLogger();
+        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        logger.Messages.Clear();
+
+        var renewed = await coordinator.EnsureSessionAsync(provider,
+            (_, _) => throw new InvalidOperationException("refresh due session must not bootstrap"),
+            (current, _) => Task.FromResult(new ZarzSignedSession
+            {
+                InstallId = current.InstallId,
+                SessionId = "session-refreshed-fixture",
+                SessionSecret = "secret-refreshed-fixture",
+                ExpiresAt = _clock.UtcNow.AddHours(3)
+            }), CancellationToken.None);
+
+        Assert.True(renewed.IsUsableAt(_clock.UtcNow));
+        var joined = string.Join("\n", logger.Messages);
+        Assert.Contains(provider, joined, StringComparison.Ordinal);
+        Assert.Contains("refresh", joined, StringComparison.Ordinal);
+        Assert.Contains("succeeded", joined, StringComparison.Ordinal);
+        Assert.Contains("stage=refresh", joined, StringComparison.Ordinal);
+        Assert.Contains("outcome=succeeded", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("session-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-refreshed-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("session-refreshed-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("install-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("grant-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("ticket-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("verify.example", joined, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task BootstrapChallenge_LogsVerificationOutcomeWithoutChallengeMaterial(string provider)
+    {
+        var logger = new CapturingLogger();
+        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        const string verificationUrl =
+            "https://verify.example/challenge?grant=grant-fixture-secret&ticket=ticket-fixture-value";
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            coordinator.EnsureSessionAsync(provider,
+                (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
+                    new ZarzSignedSession
+                    {
+                        InstallId = "install-fixture",
+                        SessionId = "session-fixture",
+                        SessionSecret = "secret-fixture",
+                        ExpiresAt = _clock.UtcNow.AddHours(-1)
+                    },
+                    verificationUrl)),
+                CancellationToken.None));
+
+        Assert.Contains("verification is required", error.Message, StringComparison.OrdinalIgnoreCase);
+        var joined = string.Join("\n", logger.Messages);
+        Assert.Contains(provider, joined, StringComparison.Ordinal);
+        Assert.Contains("bootstrap", joined, StringComparison.Ordinal);
+        Assert.Contains("challenge", joined, StringComparison.Ordinal);
+        Assert.Contains("stage=bootstrap", joined, StringComparison.Ordinal);
+        Assert.Contains("outcome=challenge", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("session-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("install-fixture", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("grant-fixture-secret", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("ticket-fixture-value", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain(verificationUrl, joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("verify.example", joined, StringComparison.Ordinal);
+    }
+
     private sealed class CapturingLogger : ILogger<ZarzSignedSessionCoordinator>
     {
         public List<string> Messages { get; } = new();
@@ -384,7 +491,55 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             TState state,
             Exception? exception,
             Func<TState, Exception?, string> formatter)
-            => Messages.Add(formatter(state, exception));
+            // Exception text is included on purpose: a regression that logs the exception
+            // object would leak raw gateway bodies through ToString().
+            => Messages.Add(exception is null
+                ? formatter(state, exception)
+                : formatter(state, exception) + "\n" + exception);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task BootstrapFailure_DoesNotLogRawGatewayBody(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(-30)));
+        var logger = new CapturingLogger();
+        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.EnsureSessionAsync(
+            provider,
+            (_, _) => throw new InvalidOperationException(
+                "bootstrap failed with HTTP 503: {\"error\":\"fixture-gateway-secret\"}"),
+            CancellationToken.None));
+
+        var joined = string.Join("\n", logger.Messages);
+        Assert.Contains("stage=bootstrap", joined, StringComparison.Ordinal);
+        Assert.Contains("outcome=failed", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixture-gateway-secret", joined, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshContinuation_DoesNotLogRawGatewayBody(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(30)));
+        var logger = new CapturingLogger();
+        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+
+        var session = await coordinator.EnsureSessionAsync(
+            provider,
+            (_, _) => throw new InvalidOperationException("must not bootstrap"),
+            (_, _) => throw new HttpRequestException(
+                "refresh failed with HTTP 401: {\"error\":\"fixture-gateway-secret\"}",
+                null,
+                HttpStatusCode.Unauthorized),
+            CancellationToken.None);
+
+        Assert.True(session.IsUsableAt(_clock.UtcNow));
+        var joined = string.Join("\n", logger.Messages);
+        Assert.Contains("failed_continuing_current_lease", joined, StringComparison.Ordinal);
+        Assert.Contains("failureType=HttpRequestException", joined, StringComparison.Ordinal);
+        Assert.DoesNotContain("fixture-gateway-secret", joined, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -845,7 +1000,9 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
     private sealed class FakeClock(DateTimeOffset utcNow) : TimeProvider
     {
-        public DateTimeOffset UtcNow { get; } = utcNow;
+        public DateTimeOffset UtcNow { get; private set; } = utcNow;
+
+        public void Advance(TimeSpan duration) => UtcNow = UtcNow.Add(duration);
 
         public override DateTimeOffset GetUtcNow() => UtcNow;
     }

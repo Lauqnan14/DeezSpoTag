@@ -176,6 +176,11 @@ public sealed class PublicDownloadSessionFreshnessTest
           await ctx.refreshPublicDownloadSession('qobuz','manual');
           assert.match(status.textContent,/has not supplied an expiry time/i);
           assert.doesNotMatch(status.textContent,/never expires/i);
+          payload.gatewayConfirmedAtUtc=new RealDate(now).toISOString();
+          await ctx.refreshPublicDownloadSession('qobuz','manual');
+          assert.match(status.textContent,/renewed by the gateway/i);
+          assert.match(status.textContent,/download access has not yet been confirmed/i);
+          assert.doesNotMatch(status.textContent,/last confirmed by the gateway/i);
           payload.downloadEntitlementConfirmedAtUtc=new RealDate(now).toISOString();
           await ctx.refreshPublicDownloadSession('qobuz','manual');
           assert.match(status.textContent,/last confirmed by the gateway/i);
