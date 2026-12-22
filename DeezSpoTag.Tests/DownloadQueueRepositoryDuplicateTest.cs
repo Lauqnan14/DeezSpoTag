@@ -15,6 +15,56 @@ namespace DeezSpoTag.Tests;
 
 public sealed class DownloadQueueRepositoryDuplicateTest
 {
+    [Fact]
+    public async Task SpotifySeedIdsKeepTheirCaseAcrossPersistenceAndReopen()
+    {
+        await using var context = await CreateContextAsync();
+        var item = CreateQueueItem("spotify-case", "Darassa", "Tena", 1) with
+        {
+            SpotifyTrackId = "6EUuuSXbWg7BSsciqvWb8G",
+            SpotifyAlbumId = "MixedCaseAlbum",
+            SpotifyArtistId = "MixedCaseArtist"
+        };
+        Assert.NotNull(await context.QueueRepository.EnqueueAsync(item, CancellationToken.None));
+        var reopened = new DownloadQueueRepository(context.Configuration,
+            NullLogger<DownloadQueueRepository>.Instance);
+        var saved = await reopened.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.NotNull(saved);
+        Assert.Equal(item.SpotifyTrackId, saved!.SpotifyTrackId);
+        Assert.Equal(item.SpotifyAlbumId, saved.SpotifyAlbumId);
+        Assert.Equal(item.SpotifyArtistId, saved.SpotifyArtistId);
+        Assert.Equal(item.SpotifyTrackId, DuplicateLookupRequest.FromQueueItem(saved).SpotifyTrackId);
+    }
+
+    [Theory]
+    [InlineData("6euuusxbwg7bssciqvwb8g", "6EUuuSXbWg7BSsciqvWb8G")]
+    [InlineData("DifferentStoredRecording", "DifferentStoredRecording")]
+    public async Task LegacySpotifyColumnUsesOriginalPayloadCaseOnlyForTheSameSeed(
+        string storedColumn, string expected)
+    {
+        await using var context = await CreateContextAsync();
+        const string original = "6EUuuSXbWg7BSsciqvWb8G";
+        var item = CreateQueueItem("legacy-spotify-case", "Darassa", "Tena", 1) with
+        {
+            SpotifyTrackId = original,
+            PayloadJson = JsonSerializer.Serialize(new { SpotifyId = original })
+        };
+        Assert.NotNull(await context.QueueRepository.EnqueueAsync(item, CancellationToken.None));
+        // Reproduce an older writer's already-lowercased column, retaining the original payload.
+        await using (var connection = new SqliteConnection($"Data Source={context.QueueDbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE download_task SET spotify_track_id = $id WHERE queue_uuid = $uuid";
+            command.Parameters.AddWithValue("$id", storedColumn);
+            command.Parameters.AddWithValue("$uuid", item.QueueUuid);
+            await command.ExecuteNonQueryAsync();
+        }
+        var saved = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.Equal(expected, saved!.SpotifyTrackId);
+        Assert.Equal(expected, DuplicateLookupRequest.FromQueueItem(saved).SpotifyTrackId);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -28,6 +28,15 @@ public sealed record MatrixPlatformOutcome(
     public const string Unknown = "unknown";
 }
 
+/// <summary>
+/// One validated preparation result: accepted identities, their typed matrix outcomes and the
+/// preparation stage they complete. A null <paramref name="Stage"/> leaves the stored stage.
+/// </summary>
+public sealed record MatrixPreparationProgress(
+    TrackIdentityResolution Resolution,
+    IReadOnlyList<MatrixPlatformOutcome>? MatrixOutcomes = null,
+    string? Stage = null);
+
 public static class QueuePreResolutionPayload
 {
     private const string ResolutionStatusPascalKey = "ResolutionStatus";
@@ -354,6 +363,339 @@ public static class QueuePreResolutionPayload
     public static MatrixPlatformOutcome? ReadMatrixOutcome(JsonObject payload, string engine)
         => ReadMatrixOutcomes(payload).FirstOrDefault(outcome =>
             string.Equals(outcome.Platform, engine, StringComparison.OrdinalIgnoreCase));
+
+    // ---------------------------------------------------------------- preparation evidence
+
+    /// <summary>The original matrix pass over the source recording has completed.</summary>
+    public const string OriginalPassComplete = "original-complete";
+
+    /// <summary>The bounded metadata-based recovery pass for still-missing IDs has completed.</summary>
+    public const string MetadataRecoveryComplete = "metadata-recovery-complete";
+
+    private const string RecordingRevisionPascalKey = "RecordingRevision";
+    private const string RecordingRevisionCamelKey = "recordingRevision";
+    private const string RecordingRevisionFactsPascalKey = "RecordingRevisionFacts";
+    private const string RecordingRevisionFactsCamelKey = "recordingRevisionFacts";
+    private const string PreparationStagePascalKey = "IdentityPreparationStage";
+    private const string PreparationStageCamelKey = "identityPreparationStage";
+
+    /// <summary>An atomic claim that one consumer is searching an alternate release for a generation.</summary>
+    public sealed record FallbackSeedReservation(int Generation, DateTimeOffset ClaimedAtUtc);
+
+    private const string FallbackSeedReservationPascalKey = "FallbackSeedReservation";
+    private const string FallbackSeedReservationCamelKey = "fallbackSeedReservation";
+
+    public static string? ReadRecordingRevision(JsonObject payload)
+        => ReadString(payload, RecordingRevisionPascalKey)
+           ?? ReadString(payload, RecordingRevisionCamelKey);
+
+    public static string? ReadRecordingRevisionFacts(JsonObject payload)
+        => ReadString(payload, RecordingRevisionFactsPascalKey)
+           ?? ReadString(payload, RecordingRevisionFactsCamelKey);
+
+    public static string? ReadPreparationStage(JsonObject payload)
+        => ReadString(payload, PreparationStagePascalKey)
+           ?? ReadString(payload, PreparationStageCamelKey);
+
+    /// <summary>
+    /// Whether the bounded metadata-based identity-recovery stage has already completed for
+    /// this recording. Only then may alternative-release discovery be considered.
+    /// </summary>
+    public static bool IsMetadataRecoveryComplete(JsonObject payload)
+        => IsMetadataRecoveryComplete(ReadPreparationStage(payload));
+
+    /// <summary>Stage-name overload for typed queue payloads.</summary>
+    public static bool IsMetadataRecoveryComplete(string? stage)
+        => PreparationStageRank(stage) >= PreparationStageRank(MetadataRecoveryComplete);
+
+    public static DateTimeOffset? ReadPreparationUpdatedAt(JsonObject payload)
+        => ReadDateTimeOffset(payload, "IdentityPreparationUpdatedAtUtc")
+           ?? ReadDateTimeOffset(payload, "identityPreparationUpdatedAtUtc");
+
+    /// <summary>The seed-search reservation stored on this payload, when one exists.</summary>
+    public static FallbackSeedReservation? ReadFallbackSeedReservation(JsonObject payload)
+    {
+        var node = payload[FallbackSeedReservationPascalKey] ?? payload[FallbackSeedReservationCamelKey];
+        if (node is not JsonObject marker
+            || marker["Generation"]?.GetValue<int?>() is not { } generation)
+        {
+            return null;
+        }
+
+        return new FallbackSeedReservation(
+            generation,
+            ReadDateTimeOffset(marker, "ClaimedAtUtc") ?? DateTimeOffset.MinValue);
+    }
+
+    /// <summary>
+    /// Marks an alternate-release search reservation for this generation. Returns false when
+    /// the same generation is already reserved, so a second consumer cannot dispatch a
+    /// duplicate search.
+    /// </summary>
+    public static bool TryMarkFallbackSeedReservation(
+        JsonObject payload,
+        int generation,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        var existing = ReadFallbackSeedReservation(payload);
+        if (existing is { } marker && marker.Generation == generation)
+        {
+            return false;
+        }
+
+        var node = new JsonObject
+        {
+            ["Generation"] = generation,
+            ["ClaimedAtUtc"] = now.ToString("O")
+        };
+        payload[FallbackSeedReservationPascalKey] = node.DeepClone();
+        payload[FallbackSeedReservationCamelKey] = node;
+        return true;
+    }
+
+    /// <summary>Clears this generation's reservation (an operational search failure releases it).</summary>
+    public static bool ClearFallbackSeedReservation(JsonObject payload, int generation)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        var existing = ReadFallbackSeedReservation(payload);
+        if (existing is not { } marker || marker.Generation != generation)
+        {
+            return false;
+        }
+
+        payload.Remove(FallbackSeedReservationPascalKey);
+        payload.Remove(FallbackSeedReservationCamelKey);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the recording revision of this payload, deriving and storing it once when a
+    /// legacy row has none. The revision names the recording, so a late preparation result
+    /// for a different recording can never merge into this row.
+    /// </summary>
+    /// <remarks>
+    /// The token is frozen while the recording facts stay the same: identities a preparation
+    /// pass fills in (provider IDs, ISRC, album metadata) never rotate an in-flight revision.
+    /// When the <em>facts</em> a row was admitted with change (title, artist, duration, source
+    /// identity), the token rotates so stale in-flight merges are rejected instead of landing
+    /// on a row that now describes a different recording.
+    /// </remarks>
+    public static string EnsureRecordingRevision(JsonObject payload)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        var facts = ComputeRecordingFactsFingerprint(payload);
+        var existing = ReadRecordingRevision(payload);
+        if (string.IsNullOrWhiteSpace(existing))
+        {
+            var revision = DeriveRecordingRevision(payload);
+            payload[RecordingRevisionPascalKey] = revision;
+            payload[RecordingRevisionCamelKey] = revision;
+            payload[RecordingRevisionFactsPascalKey] = facts;
+            payload[RecordingRevisionFactsCamelKey] = facts;
+            return revision;
+        }
+
+        var storedFacts = ReadRecordingRevisionFacts(payload);
+        if (string.IsNullOrWhiteSpace(storedFacts))
+        {
+            // Legacy row: record the fingerprint without rotating its existing token.
+            payload[RecordingRevisionFactsPascalKey] = facts;
+            payload[RecordingRevisionFactsCamelKey] = facts;
+            return existing;
+        }
+
+        if (string.Equals(storedFacts, facts, StringComparison.Ordinal))
+        {
+            return existing;
+        }
+
+        // The recording facts changed after admission: rotate so the new token invalidates
+        // in-flight work derived from the stale description.
+        var rotated = DeriveRecordingRevision(payload);
+        payload[RecordingRevisionPascalKey] = rotated;
+        payload[RecordingRevisionCamelKey] = rotated;
+        payload[RecordingRevisionFactsPascalKey] = facts;
+        payload[RecordingRevisionFactsCamelKey] = facts;
+        return rotated;
+    }
+
+    /// <summary>
+    /// The admission-time recording facts, hashed for cheap change detection. Deliberately
+    /// excludes ISRC and provider IDs: those are resolved outputs a preparation pass fills
+    /// in, and rotating on them would invalidate in-flight merges.
+    /// </summary>
+    private static string ComputeRecordingFactsFingerprint(JsonObject payload)
+    {
+        static string Read(JsonObject source, string pascal, string camel)
+            => source[pascal]?.ToString() ?? source[camel]?.ToString() ?? string.Empty;
+
+        var parts = new[]
+        {
+            Read(payload, "Title", "title"),
+            Read(payload, "Artist", "artist"),
+            Read(payload, "DurationSeconds", "durationSeconds"),
+            Read(payload, "SourceService", "sourceService"),
+            Read(payload, "SourceUrl", "sourceUrl"),
+            Read(payload, "Url", "url")
+        };
+        var bytes = System.Text.Encoding.UTF8.GetBytes(string.Join("\n", parts));
+        return "facts1-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Derives the revision from recording facts and source anchors (ISRC, title, artist,
+    /// duration, source platform/URL and provider IDs). The token is frozen once persisted, so
+    /// identities a preparation pass fills in later never rotate an in-flight revision; they
+    /// only make a first derivation more specific. Two distinct source recordings with
+    /// identical metadata (and no ISRC) therefore never share a flight or accept each other's
+    /// late results.
+    /// </summary>
+    public static string DeriveRecordingRevision(JsonObject payload)
+    {
+        static string Read(JsonObject source, string pascal, string camel)
+            => source[pascal]?.ToString() ?? source[camel]?.ToString() ?? string.Empty;
+
+        var parts = new[]
+        {
+            Read(payload, "Isrc", "isrc"),
+            Read(payload, "Title", "title"),
+            Read(payload, "Artist", "artist"),
+            Read(payload, "DurationSeconds", "durationSeconds"),
+            Read(payload, "SourceService", "sourceService"),
+            Read(payload, "SourceUrl", "sourceUrl"),
+            Read(payload, "Url", "url"),
+            Read(payload, "SpotifyId", "spotifyId"),
+            Read(payload, "DeezerId", "deezerId"),
+            Read(payload, "AppleId", "appleId"),
+            Read(payload, "QobuzId", "qobuzId"),
+            Read(payload, "TidalId", "tidalId"),
+            Read(payload, "AmazonId", "amazonId")
+        };
+        var bytes = System.Text.Encoding.UTF8.GetBytes(string.Join("\n", parts));
+        return "rev1-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+
+    private static int PreparationStageRank(string? stage)
+        => stage switch
+        {
+            MetadataRecoveryComplete => 2,
+            OriginalPassComplete => 1,
+            _ => 0
+        };
+
+    /// <summary>
+    /// Writes validated matrix preparation into the payload: platform identities (only where
+    /// none is stored, preserving existing values and case), Tidal quality facts for an
+    /// accepted Tidal identity, typed matrix outcomes, the preparation stage and its instant.
+    /// It never writes resolution status, selected engine, acquisition state or artwork.
+    /// </summary>
+    public static void ApplyMatrixPreparation(
+        JsonObject payload,
+        MatrixPreparationProgress progress,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        ArgumentNullException.ThrowIfNull(progress);
+        var resolution = progress.Resolution;
+        ArgumentNullException.ThrowIfNull(resolution);
+
+        SetIdentityPairIfMissing(payload, "Isrc", "isrc", resolution.Isrc);
+        SetIdentityPairIfMissing(payload, "SpotifyId", "spotifyId", resolution.SpotifyId);
+        SetIdentityPairIfMissing(payload, "DeezerId", "deezerId", resolution.DeezerId);
+        SetIdentityPairIfMissing(payload, "DeezerAlbumId", "deezerAlbumId", resolution.DeezerAlbumId);
+        SetIdentityPairIfMissing(payload, "AppleId", "appleId", resolution.AppleId);
+        SetIdentityPairIfMissing(payload, "AppleAlbumId", "appleAlbumId", resolution.AppleAlbumId);
+        SetIdentityPairIfMissing(payload, "AppleAlbumName", "appleAlbumName", resolution.AppleAlbumName);
+        SetIdentityPairIfMissing(payload, "AppleArtistName", "appleArtistName", resolution.AppleArtistName);
+        SetIdentityPairIfMissing(payload, "AppleIsrc", "appleIsrc", resolution.AppleIsrc);
+        if (resolution.AppleDurationMs is > 0 && payload["AppleDurationMs"] is null)
+        {
+            SetResolutionPair(payload, "AppleDurationMs", "appleDurationMs", resolution.AppleDurationMs.Value);
+        }
+        SetIdentityPairIfMissing(payload, "QobuzId", "qobuzId", resolution.QobuzId);
+        SetIdentityPairIfMissing(payload, "TidalId", "tidalId", resolution.TidalId);
+        SetIdentityPairIfMissing(payload, "AmazonId", "amazonId", resolution.AmazonId);
+
+        // Quality facts belong to an accepted Tidal identity. When this pass produced none,
+        // or produced a different Tidal recording than the one already saved, the saved
+        // identity's facts stay untouched rather than being replaced by another track's.
+        var effectiveTidalId = ReadString(payload, "TidalId") ?? ReadString(payload, "tidalId");
+        if (!string.IsNullOrWhiteSpace(resolution.TidalId)
+            && string.Equals(effectiveTidalId, resolution.TidalId, StringComparison.OrdinalIgnoreCase))
+        {
+            SetResolutionPairIfPresent(payload, "TidalAudioQuality", "tidalAudioQuality", resolution.TidalAudioQuality);
+            if (resolution.TidalMediaTags is not null)
+            {
+                WriteStringListPair(payload, "TidalMediaTags", "tidalMediaTags", resolution.TidalMediaTags, clearWhenAbsent: false);
+            }
+
+            if (resolution.TidalAudioModes is not null)
+            {
+                WriteStringListPair(payload, "TidalAudioModes", "tidalAudioModes", resolution.TidalAudioModes, clearWhenAbsent: false);
+            }
+        }
+
+        MergeMatrixOutcomes(payload, progress.MatrixOutcomes);
+        if (!string.IsNullOrWhiteSpace(progress.Stage)
+            && PreparationStageRank(progress.Stage) >= PreparationStageRank(ReadPreparationStage(payload)))
+        {
+            SetResolutionPair(payload, PreparationStagePascalKey, PreparationStageCamelKey, progress.Stage);
+        }
+
+        SetResolutionPair(payload, "IdentityPreparationUpdatedAtUtc", "identityPreparationUpdatedAtUtc", now);
+    }
+
+    private static void SetIdentityPairIfMissing(JsonObject payload, string pascalKey, string camelKey, string? value)
+    {
+        // Either spelling counts as an existing identity: a legacy payload with only the
+        // camel key must never be overwritten by a later pass.
+        if (string.IsNullOrWhiteSpace(value)
+            || !string.IsNullOrWhiteSpace(ReadString(payload, pascalKey))
+            || !string.IsNullOrWhiteSpace(ReadString(payload, camelKey)))
+        {
+            return;
+        }
+
+        SetResolutionPair(payload, pascalKey, camelKey, value.Trim());
+    }
+
+    private static void MergeMatrixOutcomes(JsonObject payload, IReadOnlyList<MatrixPlatformOutcome>? incoming)
+    {
+        if (incoming is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var merged = ReadMatrixOutcomes(payload).ToList();
+        foreach (var outcome in incoming)
+        {
+            var index = merged.FindIndex(existing =>
+                string.Equals(existing.Platform, outcome.Platform, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+            {
+                merged.Add(outcome);
+                continue;
+            }
+
+            // A saved approved identity or a conclusive negative is never downgraded by a
+            // later pass that merely failed to look again: operational failure is not absence
+            // and must not erase evidence.
+            static bool IsConclusive(string status)
+                => status is MatrixPlatformOutcome.Resolved
+                    or MatrixPlatformOutcome.CompletedEmpty
+                    or MatrixPlatformOutcome.CompletedQualityUnavailable;
+            var keepExisting =
+                (merged[index].Status == MatrixPlatformOutcome.Resolved
+                 && outcome.Status != MatrixPlatformOutcome.Resolved)
+                || (IsConclusive(merged[index].Status) && !IsConclusive(outcome.Status));
+            merged[index] = keepExisting ? merged[index] : outcome;
+        }
+
+        var node = JsonSerializer.SerializeToNode(merged) ?? new JsonArray();
+        payload["MatrixOutcomes"] = node.DeepClone();
+        payload["matrixOutcomes"] = node.DeepClone();
+    }
 
     /// <summary>
     /// The shared error class a skipped matrix step records from its persisted original

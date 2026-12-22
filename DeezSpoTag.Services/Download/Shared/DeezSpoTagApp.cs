@@ -515,6 +515,10 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
     public async Task ProcessQueueItemAsync(DownloadQueueItem nextItem, CancellationToken cancellationToken = default)
     {
         MarkQueueItemStarted(nextItem.QueueUuid);
+        // Stage timing: how long the row waited from enqueue until the worker picked it up.
+        DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Record(
+            "queue_wait",
+            (long)Math.Max(0, (DateTimeOffset.UtcNow - nextItem.CreatedAt).TotalMilliseconds));
 
         try
         {

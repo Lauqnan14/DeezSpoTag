@@ -2362,9 +2362,11 @@ public sealed class SpotifyBlobService : IAsyncDisposable
             using var response = await client.SendAsync(request, cancellationToken);
             _ = response.Content;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            // Best-effort warmup; token request will still run.
+            // Best-effort warmup; the token request will still run. A warm-up timeout is an
+            // operational hiccup of the session page, never a reason to skip the token call,
+            // so cancellation by the caller is the only failure allowed to propagate.
         }
     }
 

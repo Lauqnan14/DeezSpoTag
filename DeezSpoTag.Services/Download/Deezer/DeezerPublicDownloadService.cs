@@ -80,9 +80,14 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
             () => _client, zarzSessions, zarzOptionsResolver,
-            (stage, elapsedMs, succeeded) => _logger.LogInformation(
-                "Deezer acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
-                stage, elapsedMs, succeeded));
+            (stage, elapsedMs, succeeded) =>
+            {
+                _logger.LogInformation(
+                    "Deezer acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                    stage, elapsedMs, succeeded);
+                DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Record(
+                    "acquisition_" + stage, elapsedMs);
+            });
     }
 
     public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)

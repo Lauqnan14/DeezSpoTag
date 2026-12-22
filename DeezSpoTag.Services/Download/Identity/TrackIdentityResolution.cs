@@ -199,4 +199,20 @@ public interface ITrackIdentityResolver
     Task<TrackIdentityResolution> ResolveAsync(
         TrackIdentityResolutionRequest request,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Resolves the request and, when supported, awaits <paramref name="onValidatedProgress"/>
+    /// with an immutable snapshot each time a provider produces an accepted identity, so a
+    /// ready saved-ID step need not wait for unrelated platforms.
+    /// </summary>
+    /// <remarks>
+    /// The default keeps every existing implementation unchanged: it returns one complete
+    /// result and never publishes progress. Snapshots contain only validated identities;
+    /// a platform with no entry is unfinished, never an empty identity.
+    /// </remarks>
+    Task<TrackIdentityResolution> ResolveAsync(
+        TrackIdentityResolutionRequest request,
+        Func<TrackIdentityResolution, CancellationToken, Task>? onValidatedProgress,
+        CancellationToken cancellationToken)
+        => ResolveAsync(request, cancellationToken);
 }

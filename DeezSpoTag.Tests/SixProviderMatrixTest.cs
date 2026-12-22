@@ -411,16 +411,132 @@ public sealed class SixProviderMatrixTest
             NullLogger<TrackIdentityResolver>.Instance);
     }
 
-    private sealed class MatrixAppleFactory(bool empty, HoldoutCorpusTest.Case? holdout = null) : IHttpClientFactory
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AppleUnresolvedMetadataSearchIsNotRepeatedAndKeepsItsEvidence(bool empty)
     {
-        public HttpClient CreateClient(string name) => new(new MatrixAppleHandler(empty, holdout));
+        var factory = new MatrixAppleFactory(empty);
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        settings.LoadSettings();
+        var catalog = new AppleMusicCatalogService(factory, settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var resolver = new TrackIdentityResolver(null!, null!, null!, null!, null!, catalog,
+            null!, null!, null, NullLogger<TrackIdentityResolver>.Instance);
+        var result = await resolver.ResolveAsync(Request("apple") with
+        {
+            Album = "Seed Album", Storefront = "us"
+        }, CancellationToken.None);
+
+        var candidate = Assert.Single(result.Candidates, row => row.Platform == "apple");
+        Assert.False(candidate.Accepted);
+        Assert.Single(candidate.LookupEvidence!, route => route.RouteKey == "apple:search");
+        Assert.Single(factory.Requests, uri => uri.AbsolutePath.EndsWith("/search"));
+        Assert.Equal(empty ? EngineLookupStatus.CompletedEmpty : EngineLookupStatus.Failed,
+            candidate.LookupStatus);
     }
 
-    private sealed class MatrixAppleHandler(bool empty, HoldoutCorpusTest.Case? holdout) : HttpMessageHandler
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnreadableDeezerSeedStillSuppliesMetadataWithoutRelaxingAppleValidation(bool differentRecording)
+    {
+        var handler = new UnreadableSeedHandler(differentRecording);
+        var session = new DeezerSessionManager(NullLogger<DeezerSessionManager>.Instance,
+            () => null, () => handler);
+        var client = new DeezerClient(NullLogger<DeezerClient>.Instance, session);
+        var auth = new AuthenticatedDeezerService(NullLogger<AuthenticatedDeezerService>.Instance,
+            client, new MatrixLoginStorage());
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        settings.LoadSettings();
+        var apple = new AppleMusicCatalogService(handler, settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var resolver = new TrackIdentityResolver(null!, null!, null!, null!, null!, apple,
+            auth, client, null, NullLogger<TrackIdentityResolver>.Instance);
+        var result = await resolver.ResolveAsync(new TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/4386610211", "Tena",
+            "Darassa, Marioo, Harmonize", null, null, null,
+            DeezerId: "4386610211", SpotifyId: "6EUuuSXbWg7BSsciqvWb8G",
+            // The resolver cache is process-wide and storefront-scoped. Keep the positive
+            // and rejection fixtures independent rather than replaying a cached acceptance.
+            TargetPlatforms: ["apple"], Storefront: differentRecording ? "gb" : "us"), CancellationToken.None);
+
+        Assert.Equal("4386610211", result.DeezerId);
+        Assert.Equal("6EUuuSXbWg7BSsciqvWb8G", result.SpotifyId);
+        Assert.Equal("ZA56E2641472", result.Isrc);
+        Assert.Equal("Tena", result.Album);
+        Assert.Equal(155000, result.DurationMs);
+        Assert.Equal(differentRecording ? null : "6829801746", result.AppleId);
+        Assert.Equal(1, handler.DeezerReads);
+        Assert.DoesNotContain(handler.Requests, uri =>
+            uri.Host.EndsWith("deezer.com", StringComparison.Ordinal) && uri.AbsolutePath.Contains("search"));
+        Assert.DoesNotContain(handler.Requests, uri => uri.AbsolutePath.Contains("/tickets")
+            || uri.AbsolutePath.Contains("/dl/"));
+    }
+
+    // Catalog identity and playability are separate: this exact Deezer seed remains
+    // useful even though it has no playback countries or preview. No media is served.
+    private sealed class UnreadableSeedHandler(bool differentRecording) : HttpMessageHandler, IHttpClientFactory
+    {
+        public int DeezerReads { get; private set; }
+        public List<Uri> Requests { get; } = new();
+        public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            var uri = request.RequestUri!;
+            Requests.Add(uri);
+            string body;
+            if (uri.Host.EndsWith("deezer.com", StringComparison.Ordinal))
+            {
+                DeezerReads++;
+                body = """
+                    {"id":4386610211,"title":"Tena","title_short":"Tena","isrc":"ZA56E2641472",
+                     "duration":155,"readable":false,"available_countries":[],"preview":"",
+                     "release_date":"2099-12-22","artist":{"name":"Darassa"},
+                     "album":{"id":1136891731,"title":"Tena"}}
+                    """;
+            }
+            else if (uri.Host == "music.apple.com")
+            {
+                body = "<html>eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.c2lnbmF0dXJl</html>";
+            }
+            else
+            {
+                var track = new
+                {
+                    id = "6829801746", type = "songs",
+                    attributes = new
+                    {
+                        name = differentRecording ? "Tena (Live)" : "Tena",
+                        artistName = "Darassa, Marioo & Harmonize", albumName = "Tena",
+                        durationInMillis = 155000,
+                        isrc = differentRecording ? "USAAA1234567" : "ZA56E2641472"
+                    }
+                };
+                body = uri.AbsolutePath.EndsWith("/search", StringComparison.Ordinal)
+                    ? JsonSerializer.Serialize(new { results = new { songs = new { data = new[] { track } } } })
+                    : JsonSerializer.Serialize(new { data = new[] { track } });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body)
+            });
+        }
+    }
+
+    private sealed class MatrixAppleFactory(bool empty, HoldoutCorpusTest.Case? holdout = null) : IHttpClientFactory
+    {
+        public List<Uri> Requests { get; } = new();
+        public HttpClient CreateClient(string name) => new(new MatrixAppleHandler(empty, holdout, Requests));
+    }
+
+    private sealed class MatrixAppleHandler(bool empty, HoldoutCorpusTest.Case? holdout, List<Uri> requests) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            requests.Add(request.RequestUri!);
             var path = request.RequestUri?.AbsolutePath ?? string.Empty;
             if (path.Contains("/browse", StringComparison.OrdinalIgnoreCase)
                 || path.Contains("/home", StringComparison.OrdinalIgnoreCase))
@@ -805,6 +921,209 @@ public sealed class SixProviderMatrixTest
         public Task<bool> HasAuthenticatedSessionAsync(CancellationToken ct) => Task.FromResult(false);
         public Task<bool> ValidateCredentialsAsync(CancellationToken ct) => Task.FromResult(true);
         public void Invalidate() { }
+    }
+
+    // ------------------------------------------------------- progressive validated evidence
+
+    private static TrackIdentityResolutionRequest ProgressiveRequest()
+        => new("deezer", "https://www.deezer.com/track/4456225102", "Si Ni Mbegu", "Sailors 254",
+            "Si Ni Mbegu", "USA2P2699533", 168000, TargetPlatforms: ["qobuz", "amazon"]);
+
+    /// <summary>
+    /// A validated Qobuz identity must be published while an unrelated platform lookup is
+    /// still blocked, so a ready saved-ID step never waits on the rest of the matrix.
+    /// </summary>
+    [Fact]
+    public async Task ValidatedQobuzProgressIsPublishedWhileAmazonIsBlocked()
+    {
+        using var gate = new BlockingAmazonGate();
+        var resolver = new TrackIdentityResolver(null!, null!, null!, PositiveQobuzResolver(),
+            AmazonWithHandler(new BlockingAmazonHandler(gate)), null!, null!, null!, null,
+            NullLogger<TrackIdentityResolver>.Instance);
+        var published = new List<TrackIdentityResolution>();
+        var qobuzPublished = new TaskCompletionSource<TrackIdentityResolution>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var resolution = resolver.ResolveAsync(ProgressiveRequest(), (snapshot, _) =>
+        {
+            published.Add(snapshot);
+            if (!string.IsNullOrWhiteSpace(snapshot.QobuzId))
+            {
+                qobuzPublished.TrySetResult(snapshot);
+            }
+
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        await gate.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var progress = await qobuzPublished.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("473014411", progress.QobuzId);
+        Assert.Contains("473014411", progress.QobuzUrl ?? string.Empty, StringComparison.Ordinal);
+        // A platform with no completed outcome is unfinished, never an empty identity.
+        Assert.Null(progress.AmazonId);
+        Assert.DoesNotContain(progress.Candidates, candidate => candidate.Platform == "amazon");
+        Assert.False(gate.Released);
+
+        gate.Release();
+        var final = await resolution;
+        Assert.Equal("473014411", final.QobuzId);
+    }
+
+    /// <summary>
+    /// A provider row that the existing validator rejects must never surface as a usable ID in
+    /// a progressive snapshot, even though the lookup itself completed.
+    /// </summary>
+    [Fact]
+    public async Task UnvalidatedQobuzCandidateIsNeverPublishedAsUsableId()
+    {
+        var resolver = new TrackIdentityResolver(null!, null!, null!, MismatchingQobuzResolver(),
+            AmazonWithHandler(new MatrixAmazonHandler(empty: true, fullPage: false, malformed: false, holdout: null)),
+            null!, null!, null!, null, NullLogger<TrackIdentityResolver>.Instance);
+        var published = new List<TrackIdentityResolution>();
+
+        var final = await resolver.ResolveAsync(ProgressiveRequest(), (snapshot, _) =>
+        {
+            published.Add(snapshot);
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        Assert.All(published, snapshot => Assert.Null(snapshot.QobuzId));
+        Assert.Null(final.QobuzId);
+        var qobuz = Assert.Single(final.Candidates, candidate => candidate.Platform == "qobuz");
+        Assert.False(qobuz.Accepted);
+    }
+
+    /// <summary>
+    /// The added overload is a default interface method: resolvers that return one complete
+    /// result are unchanged and simply never publish progress.
+    /// </summary>
+    [Fact]
+    public async Task InterfaceDefaultKeepsCompleteResultBehaviorForOtherResolvers()
+    {
+        ITrackIdentityResolver resolver = new NullTrackIdentityResolver();
+        var callbacks = 0;
+
+        var result = await resolver.ResolveAsync(ProgressiveRequest(), (_, _) =>
+        {
+            callbacks++;
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        Assert.Equal(0, callbacks);
+        Assert.Empty(result.Candidates);
+    }
+
+    private static QobuzTrackResolver PositiveQobuzResolver()
+        => BuildQobuzResolver(new PositiveQobuzHandler());
+
+    private static QobuzTrackResolver MismatchingQobuzResolver()
+        => BuildQobuzResolver(new MismatchingQobuzHandler());
+
+    private static QobuzTrackResolver BuildQobuzResolver(HttpMessageHandler handler)
+    {
+        var options = Options.Create(new QobuzApiConfig
+        {
+            SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en",
+            BaseUrl = $"https://qobuz-progress-{Guid.NewGuid():N}.test"
+        });
+        var api = new QobuzApiClient(new HttpClient(handler), new MemoryCache(new MemoryCacheOptions()), options);
+        var metadata = new QobuzMetadataService(api,
+            new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options);
+        return new QobuzTrackResolver(metadata, options, NullLogger<QobuzTrackResolver>.Instance);
+    }
+
+    private static AmazonMusicMetadataService AmazonWithHandler(HttpMessageHandler handler)
+        => new(new MatrixHandlerFactory(handler),
+            new PlatformAuthService(new MatrixWebHost(), NullLogger<PlatformAuthService>.Instance,
+                Microsoft.AspNetCore.DataProtection.DataProtectionProvider.Create(
+                    new DirectoryInfo(Path.Combine(Path.GetTempPath(), "matrix-dp-" + Guid.NewGuid().ToString("N"))))),
+            NullLogger<AmazonMusicMetadataService>.Instance);
+
+    private sealed class MatrixHandlerFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class PositiveQobuzHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.RequestUri!.AbsolutePath.Contains("autosuggest", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"query\":\"Si Ni Mbegu\",\"tracks\":[],\"albums\":[],\"artists\":[]}")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"tracks\":{\"total\":1,\"items\":[{\"id\":473014411,\"title\":\"Si Ni Mbegu\",\"duration\":168," +
+                    "\"isrc\":\"USA2P2699533\",\"performer\":{\"name\":\"Sailors 254\"},\"album\":{\"title\":\"Si Ni Mbegu\"}}]}," +
+                    "\"albums\":{\"total\":0,\"items\":[]},\"artists\":{\"total\":0,\"items\":[]}}")
+            });
+        }
+    }
+
+    private sealed class MismatchingQobuzHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.RequestUri!.AbsolutePath.Contains("autosuggest", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"query\":\"Si Ni Mbegu\",\"tracks\":[],\"albums\":[],\"artists\":[]}")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"tracks\":{\"total\":1,\"items\":[{\"id\":999999999,\"title\":\"Different Song\",\"duration\":240," +
+                    "\"isrc\":\"GBF9G2600002\",\"performer\":{\"name\":\"Someone Else\"},\"album\":{\"title\":\"Other\"}}]}," +
+                    "\"albums\":{\"total\":0,\"items\":[]},\"artists\":{\"total\":0,\"items\":[]}}")
+            });
+        }
+    }
+
+    private sealed class BlockingAmazonGate : IDisposable
+    {
+        private readonly TaskCompletionSource<bool> _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> Started { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Released => _release.Task.IsCompleted;
+        public void Release() => _release.TrySetResult(true);
+        public Task WaitForReleaseAsync(CancellationToken ct)
+            => _release.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        public void Dispose() => Release();
+    }
+
+    private sealed class BlockingAmazonHandler(BlockingAmazonGate gate) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (request.RequestUri?.AbsolutePath.Contains("config.json", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"sessionId\":\"fixture\",\"deviceId\":\"fixture\",\"csrf\":\"fixture\"}")
+                };
+            }
+
+            gate.Started.TrySetResult(true);
+            await gate.WaitForReleaseAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"items\":[]}")
+            };
+        }
     }
 
     private sealed class MatrixWebHost : Microsoft.AspNetCore.Hosting.IWebHostEnvironment

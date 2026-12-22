@@ -3562,7 +3562,11 @@ public sealed class AutoTagDownloadMoveService
             // ingestion into the library is not verified yet. Orchestration
             // finalization owns the terminal "verified" marking after verification;
             // a crash here leaves "moved" rows that recovery re-verifies.
+            var placementStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             await _queueRepository.MarkMoveSucceededAsync(item.QueueUuid, cancellationToken);
+            DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Record(
+                "placement",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(placementStarted).TotalMilliseconds);
             // Destination arrival is the Watchlist batch-gate trigger: wake the
             // coordinator now (not after ingestion verification) so it can re-evaluate
             // the gate. Enrichment may be disabled, so this must not wait on it.

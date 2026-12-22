@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Deezer;
@@ -411,6 +412,88 @@ public sealed class QueueArtworkRetentionTest : IDisposable
             assert.match(source.slice(source.indexOf('function applyQueueRealtimeUpdate(payload)'), source.indexOf('function applyQueueRealtimeUpdate(payload)')+4000), /getCoverFromPayload\(update\)/);
             """;
         await RunNodeAsync(script);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task SharedPreparation_RetainsAdmittedDisplayArtwork()
+    {
+        var payload = new JsonObject
+        {
+            ["Id"] = "artwork-shared-prep",
+            ["Engine"] = "qobuz",
+            ["SourceService"] = "deezer",
+            ["SourceUrl"] = "https://www.deezer.com/track/456",
+            ["Title"] = "Yamii",
+            ["Artist"] = "Maandy",
+            ["Album"] = "Write",
+            ["Isrc"] = "USYAMII12345",
+            ["DurationSeconds"] = 159,
+            ["DisplayCoverUrl"] = CatalogArt,
+            ["TidalId"] = "557456519",
+            ["RecordingRevision"] = "rev-art",
+            ["ResolutionStatus"] = "pending",
+            ["FallbackPlan"] = new JsonArray(
+                new JsonObject
+                {
+                    ["StepId"] = "step-0", ["Engine"] = "qobuz", ["Quality"] = "7",
+                    ["RequiredInputs"] = new JsonArray(), ["ResolutionStrategy"] = "isrc"
+                },
+                new JsonObject
+                {
+                    ["StepId"] = "step-1", ["Engine"] = "tidal", ["Quality"] = "LOSSLESS",
+                    ["RequiredInputs"] = new JsonArray(), ["ResolutionStrategy"] = "mapped_url"
+                })
+        };
+        await _repository.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: "artwork-shared-prep", Engine: "qobuz", ArtistName: "Maandy",
+            TrackTitle: "Yamii", Isrc: "USYAMII12345", DeezerTrackId: "456",
+            DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null,
+            SpotifyAlbumId: null, SpotifyArtistId: null, AppleTrackId: null,
+            AppleAlbumId: null, AppleArtistId: null, DurationMs: 159000,
+            DestinationFolderId: null, QualityRank: null, QueueOrder: null,
+            ContentType: "stereo", Status: "queued", PayloadJson: payload.ToJsonString(),
+            Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow),
+            skipDuplicateCheck: true, System.Threading.CancellationToken.None);
+
+        var stored = (await _repository.GetByUuidAsync("artwork-shared-prep"))!;
+        var service = CreateService(new EmptyResolver());
+        Set(service, "_queueRepository", _repository);
+        Set(service, "_preparationCoordinator", new QobuzPreparationWithoutArtwork());
+        var result = await new DownloadIntentQueuedPayloadResolver(service)
+            .ResolveAsync(stored, System.Threading.CancellationToken.None);
+        await _repository.UpdatePayloadAndEngineAsync(
+            result.Item.QueueUuid, result.Item.Engine, result.Item.PayloadJson!,
+            System.Threading.CancellationToken.None);
+
+        var storedAfter = await _repository.GetByUuidAsync("artwork-shared-prep");
+        Assert.NotNull(storedAfter);
+        // The shared flight returns catalogue identity, not presentation artwork: the
+        // admitted validated image must survive preparation and dispatch.
+        Assert.Equal(CatalogArt, ReadCover(storedAfter!.PayloadJson));
+    }
+
+    private sealed class QobuzPreparationWithoutArtwork : IQueueIdentityPreparationCoordinator
+    {
+        public void Wake()
+        {
+        }
+
+        public System.Threading.Tasks.Task<TrackIdentityResolution?> PrepareAsync(
+            TrackIdentityResolutionRequest request,
+            string recordingRevision,
+            System.Threading.CancellationToken callerToken)
+            => System.Threading.Tasks.Task.FromResult<TrackIdentityResolution?>(
+                TrackIdentityResolution.Empty(request) with
+                {
+                    QobuzId = "74444082",
+                    QobuzUrl = "https://play.qobuz.com/track/74444082",
+                    Candidates =
+                    [
+                        new PlatformIdentityCandidate(
+                            "qobuz", "74444082", "https://play.qobuz.com/track/74444082", "central", true)
+                    ]
+                });
     }
 
     private static DownloadIntent ValidatedIntent(string cover, string identityKey)

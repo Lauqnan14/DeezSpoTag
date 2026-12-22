@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Nodes;
 using DeezSpoTag.Services.Download.Queue;
 using Xunit;
@@ -73,6 +74,80 @@ public sealed class QueuePreResolutionPlannerTest
 
         Assert.NotNull(selected);
         Assert.Equal("queue-3", selected!.QueueUuid);
+    }
+
+    [Fact]
+    public void SelectWindow_ExcludesTheCurrentItemAndIsBoundedToTheLookahead()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tasks = new List<DownloadQueueItem>
+        {
+            CreateItem(1, "{}", status: "running"),
+            CreateItem(2, "{}"),
+            CreateItem(3, "{}"),
+            CreateItem(4, "{}"),
+            CreateItem(5, "{}"),
+            CreateItem(6, "{}"),
+            CreateItem(7, "{}")
+        };
+
+        var window = QueuePreResolutionPlanner.SelectWindow(
+            tasks, "fifo", 5, TimeSpan.FromMinutes(2), now, currentQueueUuid: "queue-2");
+
+        Assert.Equal(["queue-3", "queue-4", "queue-5", "queue-6", "queue-7"],
+            window.Select(item => item.QueueUuid));
+    }
+
+    [Fact]
+    public void SelectWindow_RespectsRetryDeadlinesAndResolvedRows()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tasks = new List<DownloadQueueItem>
+        {
+            CreateItem(1, ResolvedPayload()),
+            CreateItem(2, "{}") with { RetryNextAtUtc = now.AddMinutes(3) },
+            CreateItem(3, ResolvingPayload()),
+            CreateItem(4, "{}"),
+            CreateItem(5, "{}")
+        };
+
+        var window = QueuePreResolutionPlanner.SelectWindow(
+            tasks, "fifo", 5, TimeSpan.FromMinutes(2), now);
+
+        Assert.Equal(["queue-4", "queue-5"], window.Select(item => item.QueueUuid));
+    }
+
+    [Fact]
+    public void SelectWindow_RecentOrderReversesTheWindow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tasks = Enumerable.Range(1, 8)
+            .Select(index => CreateItem(index, "{}"))
+            .ToList();
+
+        var window = QueuePreResolutionPlanner.SelectWindow(
+            tasks, "recent", 5, TimeSpan.FromMinutes(2), now);
+
+        Assert.Equal(["queue-8", "queue-7", "queue-6", "queue-5", "queue-4"],
+            window.Select(item => item.QueueUuid));
+    }
+
+    [Fact]
+    public void SelectWindow_DoesNotSlidePastAFixedLookaheadWhenRowsAreAlreadyPrepared()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tasks = new List<DownloadQueueItem>();
+        for (var index = 1; index <= 8; index++)
+        {
+            tasks.Add(CreateItem(index, index <= 5 ? ResolvedPayload() : "{}"));
+        }
+
+        var window = QueuePreResolutionPlanner.SelectWindow(
+            tasks, "fifo", 5, TimeSpan.FromMinutes(2), now);
+
+        // The first five queued positions remain the window even when they need no work:
+        // preparation does not slide ahead of acquisition merely because rows are prepared.
+        Assert.Empty(window);
     }
 
     private static string ResolvedPayload()

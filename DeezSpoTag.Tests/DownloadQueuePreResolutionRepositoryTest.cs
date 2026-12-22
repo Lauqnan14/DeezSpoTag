@@ -24,8 +24,31 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("Settings Config Isolation")]
 public sealed class DownloadQueuePreResolutionRepositoryTest
 {
+    /// <summary>
+    /// The pre-resolution window never contains the row that is currently acquiring: a
+    /// running row is excluded by the window query itself, so background preparation cannot
+    /// duplicate the audio worker's track.
+    /// </summary>
+    [Fact]
+    public async Task PreResolutionWindow_ExcludesTheCurrentlyRunningRow()
+    {
+        await using var context = CreateContext();
+        var current = CreateQueueItem("window-running", "qobuz", "{\"ResolutionStatus\":\"pending\"}");
+        var upcoming = CreateQueueItem("window-queued", "qobuz", "{\"ResolutionStatus\":\"pending\"}");
+        await context.QueueRepository.EnqueueAsync(current, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.EnqueueAsync(upcoming, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(current.QueueUuid, "running", null, cancellationToken: CancellationToken.None);
+
+        var window = await context.QueueRepository.GetPreResolutionWindowAsync(
+            newestFirst: false, 25, CancellationToken.None);
+
+        Assert.DoesNotContain(window, row => row.QueueUuid == current.QueueUuid);
+        Assert.Contains(window, row => row.QueueUuid == upcoming.QueueUuid);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -610,6 +633,233 @@ public sealed class DownloadQueuePreResolutionRepositoryTest
             Error: null,
             CreatedAt: DateTimeOffset.UtcNow,
             UpdatedAt: DateTimeOffset.UtcNow);
+
+    // ---------------------------------------------------------------- matrix preparation merge
+
+    private static MatrixPreparationProgress PreparationProgress(
+        string qobuzId = "473014411",
+        string spotifyId = "3222ZMAYBORbIrPBhc5uoT",
+        string? stage = null)
+        => new(
+            Resolution: TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+                "deezer", "https://www.deezer.com/track/4456225102", "Si Ni Mbegu", "Sailors 254",
+                "Si Ni Mbegu", "USA2P2699533", 168000,
+                SpotifyId: "3222ZMAYBORbIrPBhc5uoT", DeezerId: "4456225102"))
+                with
+                {
+                    QobuzId = qobuzId,
+                    QobuzUrl = string.IsNullOrWhiteSpace(qobuzId) ? null : $"https://play.qobuz.com/track/{qobuzId}",
+                    SpotifyId = spotifyId
+                },
+            MatrixOutcomes: [new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.Resolved)],
+            Stage: stage);
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_AppliesIdentityStageAndEvidence()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("prep-valid",
+            "qobuz",
+            "{\"RecordingStatus\":\"pending\",\"RecordingRevision\":\"rev-a\",\"SpotifyId\":\"3222ZMAYBORbIrPBhc5uoT\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-a", PreparationProgress(stage: QueuePreResolutionPayload.OriginalPassComplete),
+            CancellationToken.None);
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+        Assert.True(applied);
+        Assert.NotNull(stored);
+        Assert.Equal("473014411", stored!.QobuzTrackId);
+        Assert.Equal("queued", stored.Status);
+        Assert.Equal("qobuz", stored.Engine);
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(stored.PayloadJson);
+        Assert.Equal("473014411", payload["QobuzId"]?.ToString());
+        Assert.Equal(QueuePreResolutionPayload.OriginalPassComplete, QueuePreResolutionPayload.ReadPreparationStage(payload));
+        Assert.Equal("rev-a", QueuePreResolutionPayload.ReadRecordingRevision(payload));
+        Assert.Contains(QueuePreResolutionPayload.ReadMatrixOutcomes(payload),
+            outcome => outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.Resolved);
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_RejectsStaleRecordingRevision()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("prep-stale", "qobuz",
+            "{\"RecordingRevision\":\"rev-current\",\"ResolutionStatus\":\"pending\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-outdated", PreparationProgress(), CancellationToken.None);
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+        Assert.False(applied);
+        Assert.Equal(item.PayloadJson, stored!.PayloadJson);
+        Assert.Null(stored.QobuzTrackId);
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_RejectsCanceledAndTerminalConsumers()
+    {
+        await using var context = CreateContext();
+        foreach (var (suffix, status) in new[] { ("canceled", "canceled"), ("completed", "completed"), ("failed", "failed"), ("unavailable", "unavailable") })
+        {
+            var item = CreateQueueItem("prep-terminal-" + suffix, "qobuz",
+                "{\"RecordingRevision\":\"rev-" + suffix + "\",\"ResolutionStatus\":\"pending\"}");
+            await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+            await context.QueueRepository.UpdateStatusAsync(item.QueueUuid, status, "test", cancellationToken: CancellationToken.None);
+
+            var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+                item.QueueUuid, "rev-" + suffix, PreparationProgress(), CancellationToken.None);
+            var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+            Assert.False(applied);
+            Assert.Equal(status, stored!.Status);
+            Assert.Null(stored.QobuzTrackId);
+        }
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_RetainsConcurrentAcquisitionState()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("prep-concurrent", "qobuz",
+            "{\"RecordingRevision\":\"rev-live\",\"ResolutionStatus\":\"resolved\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+        _ = await context.QueueRepository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None);
+
+        const string acquisitionPayload = """
+            {
+              "RecordingRevision":"rev-live",
+              "ResolutionStatus":"resolved",
+              "AcquisitionStage":"downloading_audio",
+              "AcquiredAudioPath":"/tmp/staging/track.part",
+              "AcquisitionProvider":"qobuz",
+              "Progress":42.5,
+              "ErrorMessage":"provider still working",
+              "DisplayCoverUrl":"https://cdn.example/cover.jpg",
+              "DisplayCoverIdentityKey":"isrc:USA2P2699533",
+              "FallbackHistory":[{"StepId":"step-0","Status":"failed","ErrorClass":"provider_transient"}]
+            }
+            """;
+        await context.QueueRepository.UpdatePayloadAndEngineAsync(
+            item.QueueUuid, "qobuz", acquisitionPayload, CancellationToken.None);
+
+        var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-live", PreparationProgress(), CancellationToken.None);
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+        Assert.True(applied);
+        Assert.Equal("running", stored!.Status);
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(stored.PayloadJson);
+        Assert.Equal("downloading_audio", payload["AcquisitionStage"]?.ToString());
+        Assert.Equal("/tmp/staging/track.part", payload["AcquiredAudioPath"]?.ToString());
+        Assert.Equal("https://cdn.example/cover.jpg", payload["DisplayCoverUrl"]?.ToString());
+        Assert.Equal("isrc:USA2P2699533", payload["DisplayCoverIdentityKey"]?.ToString());
+        Assert.Single(payload["FallbackHistory"]!.AsArray());
+        Assert.Equal("473014411", payload["QobuzId"]?.ToString());
+        Assert.Equal(42.5, payload["Progress"]!.GetValue<double>());
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_PreservesExistingIdsAndCase()
+    {
+        await using var context = CreateContext();
+        const string existingSpotify = "3222ZMAYBORbIrPBhc5uoT";
+        var item = CreateQueueItem("prep-case", "qobuz",
+            "{\"RecordingRevision\":\"rev-case\",\"SpotifyId\":\"" + existingSpotify + "\",\"QobuzId\":\"111111\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-case",
+            PreparationProgress(qobuzId: "999999", spotifyId: "lowercase-replacement"),
+            CancellationToken.None);
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+        Assert.True(applied);
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
+        Assert.Equal(existingSpotify, payload["SpotifyId"]?.ToString());
+        Assert.Equal("111111", payload["QobuzId"]?.ToString());
+        Assert.Equal("111111", stored.QobuzTrackId);
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_BindsLegacyCamelCaseIdentitiesToColumns()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("prep-camel", "qobuz",
+            "{\"RecordingRevision\":\"rev-camel\",\"qobuzId\":\"888888\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-camel", PreparationProgress(qobuzId: ""), CancellationToken.None);
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+
+        Assert.True(applied);
+        // The payload only had the legacy camel spelling; the identity column must agree with it.
+        Assert.Equal("888888", stored!.QobuzTrackId);
+        Assert.Equal("888888",
+            QueuePreResolutionPayload.ParseOrEmpty(stored.PayloadJson)["qobuzId"]?.ToString());
+    }
+
+    [Fact]
+    public async Task FallbackSeedReservation_SecondSameGenerationClaimIsRejectedAndReleaseRestores()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("seed-reserve", "qobuz", "{\"ResolutionStatus\":\"pending\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        Assert.True(await context.QueueRepository.TryClaimFallbackSeedReservationAsync(
+            item.QueueUuid, 2, CancellationToken.None));
+        // A second consumer for the same generation cannot also claim the slot.
+        Assert.False(await context.QueueRepository.TryClaimFallbackSeedReservationAsync(
+            item.QueueUuid, 2, CancellationToken.None));
+        // A different generation replaces the stale claim.
+        Assert.True(await context.QueueRepository.TryClaimFallbackSeedReservationAsync(
+            item.QueueUuid, 3, CancellationToken.None));
+
+        var stored = await context.QueueRepository.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.Equal(3, QueuePreResolutionPayload
+            .ReadFallbackSeedReservation(QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson))!.Generation);
+
+        // An operational failure releases the claim; the slot is searchable again.
+        Assert.True(await context.QueueRepository.ReleaseFallbackSeedReservationAsync(
+            item.QueueUuid, 3, CancellationToken.None));
+        Assert.True(await context.QueueRepository.TryClaimFallbackSeedReservationAsync(
+            item.QueueUuid, 3, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task FallbackSeedReservation_TerminalRowsAreNeverClaimed()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("seed-reserve-terminal", "qobuz", "{\"ResolutionStatus\":\"pending\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(item.QueueUuid, "canceled", "test", cancellationToken: CancellationToken.None);
+
+        Assert.False(await context.QueueRepository.TryClaimFallbackSeedReservationAsync(
+            item.QueueUuid, 2, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task MergeMatrixPreparationAsync_PartialResultsSurviveReopen()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("prep-reopen", "qobuz", "{\"RecordingRevision\":\"rev-reopen\"}");
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        Assert.True(await context.QueueRepository.MergeMatrixPreparationAsync(
+            item.QueueUuid, "rev-reopen", PreparationProgress(stage: QueuePreResolutionPayload.MetadataRecoveryComplete),
+            CancellationToken.None));
+
+        var reopened = BuildRepository(context.TempRoot, context.QueueDbPath);
+        var stored = await reopened.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
+        Assert.Equal("473014411", payload["QobuzId"]?.ToString());
+        Assert.Equal(QueuePreResolutionPayload.MetadataRecoveryComplete, QueuePreResolutionPayload.ReadPreparationStage(payload));
+        Assert.Contains(QueuePreResolutionPayload.ReadMatrixOutcomes(payload),
+            outcome => outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.Resolved);
+    }
 
     private sealed class TestContext : IAsyncDisposable
     {

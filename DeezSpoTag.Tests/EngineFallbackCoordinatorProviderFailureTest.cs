@@ -1932,6 +1932,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         _settings.SaveSettings(settings);
 
         var payload = BuildPayload();
+        payload.RetryGeneration = 2;
+        payload.IdentityPreparationStage = QueuePreResolutionPayload.MetadataRecoveryComplete;
         payload.Title = "Track";
         payload.Artist = "Artist";
         payload.Album = requestedAlbum;
@@ -1949,7 +1951,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.FallbackHistory =
         [
             new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0)
+                "Enabled lookup completed without the recording.", 2)
         ];
         await EnqueueAsync(payload);
 
@@ -2001,6 +2003,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         _settings.SaveSettings(settings);
 
         var payload = BuildPayload();
+        payload.RetryGeneration = 2;
+        payload.IdentityPreparationStage = QueuePreResolutionPayload.MetadataRecoveryComplete;
         payload.Album = "Original Album";
         payload.DurationSeconds = 200;
         payload.FallbackPlan =
@@ -2017,7 +2021,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.FallbackHistory =
         [
             new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0)
+                "Enabled lookup completed without the recording.", 2)
         ];
         await EnqueueAsync(payload);
 
@@ -2131,6 +2135,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         _settings.SaveSettings(settings);
 
         var payload = BuildPayload();
+        payload.RetryGeneration = 2;
+        payload.IdentityPreparationStage = QueuePreResolutionPayload.MetadataRecoveryComplete;
         payload.Album = "Original Album";
         payload.DurationSeconds = 200;
         payload.AutoIndex = 1;
@@ -2144,9 +2150,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.FallbackHistory =
         [
             new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0),
+                "Enabled lookup completed without the recording.", 2),
             new("step-1", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0)
+                "Enabled lookup completed without the recording.", 2)
         ];
         await EnqueueAsync(payload);
 
@@ -2155,6 +2161,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
 
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
 
+        Assert.True(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration),
+            "diagnostic: plan is not conclusively unavailable for the current generation");
         // Both enabled steps already conclusively answered for the requested edition,
         // so today's live switch alone gates seed discovery.
         Assert.True(advanced);
@@ -2261,6 +2270,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         _settings.SaveSettings(settings);
 
         var payload = BuildPayload();
+        payload.RetryGeneration = 2;
+        payload.IdentityPreparationStage = QueuePreResolutionPayload.MetadataRecoveryComplete;
         payload.Album = "Original Album";
         payload.AutoIndex = 1;
         payload.FallbackPlan =
@@ -2277,9 +2288,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.FallbackHistory =
         [
             new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0),
+                "Enabled lookup completed without the recording.", 2),
             new("step-1", "skipped", FallbackFailureClassifier.Unavailable,
-                "Enabled lookup completed without the recording.", 0)
+                "Enabled lookup completed without the recording.", 2)
         ];
         await EnqueueAsync(payload);
 

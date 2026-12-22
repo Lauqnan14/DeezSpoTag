@@ -2747,6 +2747,203 @@ WHERE queue_uuid = @queueUuid
         return updated;
     }
 
+    /// <summary>Rows that must never be changed by a late preparation result.</summary>
+    private static readonly HashSet<string> PreparationTerminalStatuses =
+        new(StringComparer.OrdinalIgnoreCase) { "canceled", "cancelled", "completed", "complete", "failed", "unavailable" };
+
+    /// <summary>
+    /// Merges one validated matrix preparation result into the latest payload of a queue row.
+    /// </summary>
+    /// <remarks>
+    /// The merge is identity-only and happens inside a transaction against the row's newest
+    /// payload: platform IDs, ISRC, Tidal quality facts, typed matrix outcomes, the preparation
+    /// stage and its instant. Existing IDs are never overwritten (case is preserved), and status,
+    /// selected engine, progress, paths, acquisition history and artwork ownership are left to
+    /// their own writers. A canceled or terminal consumer, or a payload whose recording revision
+    /// no longer matches <paramref name="expectedRecordingRevision"/>, is rejected untouched.
+    /// </remarks>
+    /// <returns>Whether the merge applied.</returns>
+    /// <summary>
+    /// Atomically claims this generation's alternate-release search slot on the row: the
+    /// claim is checked and written in one transaction, so two concurrent consumers cannot
+    /// both dispatch a seed search. A terminal or canceled row is never claimed.
+    /// </summary>
+    public async Task<bool> TryClaimFallbackSeedReservationAsync(
+        string queueUuid,
+        int generation,
+        CancellationToken cancellationToken = default)
+        => await TryUpdateFallbackSeedReservationAsync(
+            queueUuid,
+            payload => QueuePreResolutionPayload.TryMarkFallbackSeedReservation(
+                payload, generation, DateTimeOffset.UtcNow),
+            cancellationToken);
+
+    /// <summary>
+    /// Releases this generation's claim after an operational search failure, so a later
+    /// permitted attempt within the same generation can search again.
+    /// </summary>
+    public async Task<bool> ReleaseFallbackSeedReservationAsync(
+        string queueUuid,
+        int generation,
+        CancellationToken cancellationToken = default)
+        => await TryUpdateFallbackSeedReservationAsync(
+            queueUuid,
+            payload => QueuePreResolutionPayload.ClearFallbackSeedReservation(payload, generation),
+            cancellationToken);
+
+    private async Task<bool> TryUpdateFallbackSeedReservationAsync(
+        string queueUuid,
+        Func<JsonObject, bool> update,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid) || update is null)
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+
+        string? currentPayloadJson;
+        string? status;
+        await using (var select = new SqliteCommand(
+            "SELECT payload, status FROM download_task WHERE queue_uuid = @queueUuid;", connection, transaction))
+        {
+            select.Parameters.AddWithValue("queueUuid", queueUuid);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            currentPayloadJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+            status = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+
+        if (status is not null && PreparationTerminalStatuses.Contains(status))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(currentPayloadJson);
+        if (!update(payload))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        await using var command = new SqliteCommand(
+            "UPDATE download_task SET payload = @payload, updated_at = CURRENT_TIMESTAMP WHERE queue_uuid = @queueUuid;",
+            connection, transaction);
+        command.Parameters.AddWithValue("payload", payload.ToJsonString());
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
+    }
+
+    public async Task<bool> MergeMatrixPreparationAsync(
+        string queueUuid,
+        string expectedRecordingRevision,
+        MatrixPreparationProgress progress,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid)
+            || string.IsNullOrWhiteSpace(expectedRecordingRevision)
+            || progress is null)
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+
+        string? currentPayloadJson;
+        string? status;
+        await using (var select = new SqliteCommand(
+            "SELECT payload, status FROM download_task WHERE queue_uuid = @queueUuid;", connection, transaction))
+        {
+            select.Parameters.AddWithValue("queueUuid", queueUuid);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            currentPayloadJson = reader.IsDBNull(0) ? null : reader.GetString(0);
+            status = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+
+        if (status is not null && PreparationTerminalStatuses.Contains(status))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(currentPayloadJson);
+        var storedRevision = QueuePreResolutionPayload.ReadRecordingRevision(payload);
+        if (string.IsNullOrWhiteSpace(storedRevision))
+        {
+            // Legacy row: the caller's revision must describe the identity this row holds now.
+            storedRevision = QueuePreResolutionPayload.DeriveRecordingRevision(payload);
+        }
+
+        if (!string.Equals(storedRevision, expectedRecordingRevision.Trim(), StringComparison.Ordinal))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        QueuePreResolutionPayload.ApplyMatrixPreparation(payload, progress, DateTimeOffset.UtcNow);
+        payload["RecordingRevision"] = storedRevision;
+        payload["recordingRevision"] = storedRevision;
+        var mergedPayloadJson = payload.ToJsonString();
+
+        const string sql = @"
+UPDATE download_task
+SET payload = @payload,
+    isrc = COALESCE(NULLIF(@isrc, ''), isrc),
+    deezer_track_id = COALESCE(NULLIF(@deezerTrackId, ''), deezer_track_id),
+    deezer_album_id = COALESCE(NULLIF(@deezerAlbumId, ''), deezer_album_id),
+    spotify_track_id = COALESCE(NULLIF(@spotifyTrackId, ''), spotify_track_id),
+    apple_track_id = COALESCE(NULLIF(@appleTrackId, ''), apple_track_id),
+    apple_album_id = COALESCE(NULLIF(@appleAlbumId, ''), apple_album_id),
+    qobuz_track_id = COALESCE(NULLIF(@qobuzTrackId, ''), qobuz_track_id),
+    tidal_track_id = COALESCE(NULLIF(@tidalTrackId, ''), tidal_track_id),
+    amazon_track_id = COALESCE(NULLIF(@amazonTrackId, ''), amazon_track_id),
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid;";
+        // Bind the identity the merged payload actually holds, not the incoming values: an
+        // existing ID wins the merge, and the columns must never disagree with the payload.
+        // Both key spellings are honored because legacy rows may carry only the camel form.
+        static object PayloadIdentity(JsonObject source, string pascalKey, string camelKey)
+        {
+            var value = source[pascalKey]?.ToString() ?? source[camelKey]?.ToString();
+            return string.IsNullOrWhiteSpace(value) ? DBNull.Value : value;
+        }
+
+        await using var command = new SqliteCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("payload", mergedPayloadJson);
+        command.Parameters.AddWithValue("isrc", PayloadIdentity(payload, "Isrc", "isrc"));
+        command.Parameters.AddWithValue("deezerTrackId", PayloadIdentity(payload, "DeezerId", "deezerId"));
+        command.Parameters.AddWithValue("deezerAlbumId", PayloadIdentity(payload, "DeezerAlbumId", "deezerAlbumId"));
+        command.Parameters.AddWithValue("spotifyTrackId", PayloadIdentity(payload, "SpotifyId", "spotifyId"));
+        command.Parameters.AddWithValue("appleTrackId", PayloadIdentity(payload, "AppleId", "appleId"));
+        command.Parameters.AddWithValue("appleAlbumId", PayloadIdentity(payload, "AppleAlbumId", "appleAlbumId"));
+        command.Parameters.AddWithValue("qobuzTrackId", PayloadIdentity(payload, "QobuzId", "qobuzId"));
+        command.Parameters.AddWithValue("tidalTrackId", PayloadIdentity(payload, "TidalId", "tidalId"));
+        command.Parameters.AddWithValue("amazonTrackId", PayloadIdentity(payload, "AmazonId", "amazonId"));
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
+    }
+
     private static void BindCurrentIdentityParameters(
         SqliteCommand command,
         DownloadQueueItem item,
@@ -4768,9 +4965,9 @@ LIMIT 1;";
         command.Parameters.AddWithValue(prefix + "deezerTrackId", (object?)NormalizeId(item.DeezerTrackId) ?? DBNull.Value);
         command.Parameters.AddWithValue(prefix + "deezerAlbumId", (object?)NormalizeId(item.DeezerAlbumId) ?? DBNull.Value);
         command.Parameters.AddWithValue(prefix + "deezerArtistId", (object?)NormalizeId(item.DeezerArtistId) ?? DBNull.Value);
-        command.Parameters.AddWithValue(prefix + "spotifyTrackId", (object?)NormalizeId(item.SpotifyTrackId) ?? DBNull.Value);
-        command.Parameters.AddWithValue(prefix + "spotifyAlbumId", (object?)NormalizeId(item.SpotifyAlbumId) ?? DBNull.Value);
-        command.Parameters.AddWithValue(prefix + "spotifyArtistId", (object?)NormalizeId(item.SpotifyArtistId) ?? DBNull.Value);
+        command.Parameters.AddWithValue(prefix + "spotifyTrackId", (object?)NormalizeSpotifyId(item.SpotifyTrackId) ?? DBNull.Value);
+        command.Parameters.AddWithValue(prefix + "spotifyAlbumId", (object?)NormalizeSpotifyId(item.SpotifyAlbumId) ?? DBNull.Value);
+        command.Parameters.AddWithValue(prefix + "spotifyArtistId", (object?)NormalizeSpotifyId(item.SpotifyArtistId) ?? DBNull.Value);
         command.Parameters.AddWithValue(prefix + "appleTrackId", (object?)NormalizeId(item.AppleTrackId) ?? DBNull.Value);
         command.Parameters.AddWithValue(prefix + "appleAlbumId", (object?)NormalizeId(item.AppleAlbumId) ?? DBNull.Value);
         command.Parameters.AddWithValue(prefix + "appleArtistId", (object?)NormalizeId(item.AppleArtistId) ?? DBNull.Value);
@@ -4860,6 +5057,7 @@ WHERE queue_order IS NOT NULL;";
     private static DownloadQueueItem ReadItem(SqliteDataReader reader)
     {
         var payloadJson = GetNullableString(reader, 23);
+        var identityPayload = QueuePreResolutionPayload.ParseOrEmpty(payloadJson);
         var createdAt = ParseTimestampOrUtcNow(GetNullableString(reader, 28));
         var updatedAt = ParseTimestampOrUtcNow(GetNullableString(reader, 29));
         var item = new DownloadQueueItem(
@@ -4872,9 +5070,13 @@ WHERE queue_order IS NOT NULL;";
             GetNullableString(reader, 6),
             GetNullableString(reader, 7),
             GetNullableString(reader, 8),
-            GetNullableString(reader, 9),
-            GetNullableString(reader, 10),
-            GetNullableString(reader, 11),
+            RestoreSpotifySeedCase(GetNullableString(reader, 9),
+                identityPayload["SpotifyId"]?.ToString() ?? identityPayload["spotifyId"]?.ToString()
+                ?? identityPayload["SpotifyTrackId"]?.ToString() ?? identityPayload["spotifyTrackId"]?.ToString()),
+            RestoreSpotifySeedCase(GetNullableString(reader, 10),
+                identityPayload["SpotifyAlbumId"]?.ToString() ?? identityPayload["spotifyAlbumId"]?.ToString()),
+            RestoreSpotifySeedCase(GetNullableString(reader, 11),
+                identityPayload["SpotifyArtistId"]?.ToString() ?? identityPayload["spotifyArtistId"]?.ToString()),
             GetNullableString(reader, 12),
             GetNullableString(reader, 13),
             GetNullableString(reader, 14),
@@ -5217,6 +5419,23 @@ LIMIT 1;";
         var trimmed = isrc?.Trim();
         return string.IsNullOrWhiteSpace(trimmed) ? null : trimmed.ToUpperInvariant();
     }
+
+    private static string? RestoreSpotifySeedCase(string? column, string? payloadId)
+    {
+        var stored = NormalizeSpotifyId(column);
+        var original = NormalizeSpotifyId(payloadId);
+        // Earlier writers lowercased these columns. Recover casing only when the saved
+        // payload corroborates that exact legacy transformation; never replace a different ID.
+        return original is not null
+               && (stored is null || string.Equals(stored, original.ToLowerInvariant(), StringComparison.Ordinal))
+            ? original
+            : stored;
+    }
+
+    private static string? NormalizeSpotifyId(string? value)
+        // Spotify identifiers are case-sensitive. Reuse placeholder filtering without
+        // storing its lowercased comparison value as the identity.
+        => NormalizeId(value) is null ? null : value!.Trim();
 
     private static string? NormalizeId(string? value)
     {

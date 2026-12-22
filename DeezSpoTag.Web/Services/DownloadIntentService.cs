@@ -217,6 +217,7 @@ public sealed class DownloadIntentService
     private readonly AmazonMusicMetadataService _amazonMusicMetadataService;
     private readonly IDownloadApiHealthTracker _apiHealthTracker;
     private readonly DownloadDedupeService _dedupeService;
+    private readonly IQueueIdentityPreparationCoordinator? _preparationCoordinator;
     private readonly ILogger<DownloadIntentService> _logger;
     private IReadOnlyDictionary<string, string>? _genreAliasMap;
     private IReadOnlyList<string>? _genreBlockList;
@@ -252,6 +253,9 @@ public sealed class DownloadIntentService
         _amazonMusicMetadataService = serviceProvider.GetRequiredService<AmazonMusicMetadataService>();
         _apiHealthTracker = serviceProvider.GetRequiredService<IDownloadApiHealthTracker>();
         _dedupeService = serviceProvider.GetRequiredService<DownloadDedupeService>();
+        // Optional: tests and lightweight hosts construct this service without the preparation
+        // coordinator, in which case dispatch keeps its complete-matrix behavior.
+        _preparationCoordinator = serviceProvider.GetService<IQueueIdentityPreparationCoordinator>();
         _logger = logger;
     }
 
@@ -781,6 +785,17 @@ public sealed class DownloadIntentService
             && QueueSourceSettingsSnapshot.ReadFromPayload(payload)?.HasValues == true;
     }
 
+    /// <summary>
+    /// Whether this row belongs to the deferred Atmos path. Shared identity preparation and its
+    /// dispatch changes serve the primary (stereo) path only; Atmos keeps its current behavior
+    /// until it is designed to join.
+    /// </summary>
+    private static bool IsAtmosIntent(JsonObject payload)
+        => IsAtmosSecondaryPayload(payload)
+           || DeezSpoTag.Services.Download.Fallback.DownloadExecutionPlan.IsAtmosRequest(
+               ReadPayloadString(payload, "ContentType", "contentType"),
+               ReadPayloadString(payload, "Quality", "quality"));
+
     private async Task<QueuePreResolutionPayload.ResolutionResult> ResolveQueuedPayloadFromSavedPlanAsync(
         DownloadQueueItem item,
         DownloadIntent intent,
@@ -896,17 +911,104 @@ public sealed class DownloadIntentService
             => (capturedMatrixOutcomes ?? persistedMatrixOutcomes)
                 .FirstOrDefault(outcome => string.Equals(outcome.Platform, engine, StringComparison.OrdinalIgnoreCase));
 
-        if (persistedMatrixOutcomes.Count == 0 && IsMusicIntent(intent))
+        var currentStepHasIdentity = false;
+        if (IsMusicIntent(intent))
         {
             var remainingEnabled = fallbackPlan
                 .Skip(startIndex)
                 .Where(step => IsMatrixCatalogEngine(step.Engine)
                                && IsSavedStepEligible(settings, step.Engine, step.Quality, payload))
                 .ToList();
+            var currentStep = startIndex >= 0 && startIndex < fallbackPlan.Count
+                ? fallbackPlan[startIndex]
+                : null;
+            var currentStepEligible = currentStep is not null
+                && IsSavedStepEligible(settings, currentStep.Engine, currentStep.Quality, payload);
+            // A ready current step dispatches immediately: later platforms keep preparing in
+            // the shared background flight instead of gating this acquisition.
+            var currentHasIdentity = currentStepEligible
+                && ResolveSourceUrlFromIntentIdentity(intent, currentStep!.Engine) is not null;
+            currentStepHasIdentity = currentHasIdentity;
             var hasMissingEnabledIdentity = remainingEnabled.Any(step =>
                 ResolveSourceUrlFromIntentIdentity(intent, step.Engine) is null);
-            if (hasMissingEnabledIdentity)
+            var currentEngineName = currentStep is null ? null : NormalizeEngineName(currentStep.Engine);
+            var currentOutcome = currentEngineName is null
+                ? null
+                : QueuePreResolutionPayload.ReadMatrixOutcome(payload, currentEngineName);
+            // A conclusive answer (found, completed negative, quality unavailable) is durable
+            // evidence and is never searched again. Only absent/failed/unknown answers join
+            // preparation.
+            var currentConclusive = currentOutcome is not null
+                && !string.Equals(currentOutcome.Status, MatrixPlatformOutcome.Failed, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(currentOutcome.Status, MatrixPlatformOutcome.Unknown, StringComparison.OrdinalIgnoreCase);
+            var currentIsMissing = currentStepEligible
+                && IsMatrixCatalogEngine(currentStep!.Engine)
+                && !currentHasIdentity
+                && !currentConclusive
+                && !IsAtmosIntent(payload);
+            if (currentIsMissing && _preparationCoordinator is not null)
             {
+                // The current step has no identity: join the shared preparation for it and
+                // wait only for that platform's answer (validated identity or classified
+                // failure). A lower-priority saved ID never overtakes it, and a saved ID
+                // for a later step never starts a competing full-matrix pass. Partial
+                // evidence for another platform must not block this join.
+                var identityLookupStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                try
+                {
+                    var revision = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+                    var currentEngine = NormalizeEngineName(currentStep!.Engine);
+                    var preparationRequest = BuildIdentityResolutionRequest(
+                        intent, settings, new[] { currentEngine }, new[] { currentEngine });
+                    var prepared = await _preparationCoordinator.PrepareAsync(
+                        preparationRequest, revision, cancellationToken);
+                    if (prepared is not null)
+                    {
+                        var applied = true;
+                        if (_queueRepository is not null)
+                        {
+                            // Durable before dispatch: merged into the latest row so
+                            // retries and restarts reuse it; a rejected merge never
+                            // authorizes dispatch from an unconfirmed snapshot.
+                            applied = await _queueRepository.MergeMatrixPreparationAsync(
+                                item.QueueUuid,
+                                revision,
+                                new MatrixPreparationProgress(prepared, BuildMatrixPlatformOutcomes(prepared)),
+                                cancellationToken);
+                        }
+
+                        if (applied)
+                        {
+                            if (_queueRepository is not null)
+                            {
+                                // Dispatch uses durable evidence re-read after the wait.
+                                var durable = await _queueRepository.GetByUuidAsync(item.QueueUuid, cancellationToken);
+                                var durablePayload = QueuePreResolutionPayload.ParseOrEmpty(durable?.PayloadJson);
+                                ApplyDurableIdentity(intent, durablePayload);
+                                capturedMatrixOutcomes = QueuePreResolutionPayload.ReadMatrixOutcomes(durablePayload);
+                            }
+                            else
+                            {
+                                ApplyResolvedIdentity(intent, prepared);
+                                capturedMatrixOutcomes = BuildMatrixPlatformOutcomes(prepared);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                                           && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+                {
+                    matrixFailure = ex;
+                    _logger.LogWarning(ex, "Shared identity preparation for queued item {QueueUuid} failed; saved IDs alone decide this attempt.", item.QueueUuid);
+                }
+                finally
+                {
+                    RecordStageElapsed("identity_lookup", identityLookupStarted);
+                }
+            }
+            else if (persistedMatrixOutcomes.Count == 0 && hasMissingEnabledIdentity && !currentHasIdentity)
+            {
+                var identityLookupStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
                     var initialResolution = await ResolveIdentityOnceAsync();
@@ -919,6 +1021,35 @@ public sealed class DownloadIntentService
                     matrixFailure = ex;
                     _logger.LogWarning(ex, "Initial identity matrix for queued item {QueueUuid} failed; saved IDs alone decide this attempt.", item.QueueUuid);
                 }
+                finally
+                {
+                    RecordStageElapsed("identity_lookup", identityLookupStarted);
+                }
+            }
+        }
+
+        // Semantic identity-recovery stage, separate from the operational RetryGeneration:
+        // after at least one retry, one bounded metadata pass targets still-missing,
+        // non-conclusive plan IDs. Completion (and its evidence) is persisted, so no later
+        // retry repeats it and a known ID is never searched again. Operational failures leave
+        // the stage incomplete - they are never promoted into confirmed absence. A ready
+        // current step is never delayed by recovery: it dispatches first, and recovery runs
+        // on a later attempt only when the current step has no identity.
+        if (IsMusicIntent(intent)
+            && !currentStepHasIdentity
+            && !IsAtmosIntent(payload)
+            && !QueuePreResolutionPayload.IsMetadataRecoveryComplete(payload)
+            && currentGeneration >= 1
+            && persistedMatrixOutcomes.Count > 0)
+        {
+            var recoveryStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                await TryRunMetadataRecoveryPassAsync(item, intent, payload, settings, cancellationToken);
+            }
+            finally
+            {
+                RecordStageElapsed("metadata_recovery", recoveryStarted);
             }
         }
 
@@ -947,6 +1078,27 @@ public sealed class DownloadIntentService
                 var directUrl = ResolveSourceUrlFromIntentIdentity(intent, step.Engine);
                 if (directUrl is not null)
                 {
+                    // A saved ID for a lower-priority step never overtakes a higher-priority
+                    // step that is unresolved (no ID and no conclusive answer). Later steps
+                    // are still walked for their failure evidence, but nothing is dispatched
+                    // past an unanswered higher-priority platform.
+                    var unresolvedEarlier = fallbackPlan
+                        .Skip(Math.Max(0, startIndex))
+                        .Take(index - Math.Max(0, startIndex))
+                        .FirstOrDefault(earlier =>
+                            IsSavedStepEligible(settings, earlier.Engine, earlier.Quality, payload)
+                            && IsMatrixCatalogEngine(earlier.Engine)
+                            && ResolveSourceUrlFromIntentIdentity(intent, earlier.Engine) is null
+                            && IsUnansweredMatrixStep(OutcomeFor(earlier.Engine), matrixFailure));
+                    if (unresolvedEarlier is not null)
+                    {
+                        lastSkipReason =
+                            $"{step.Engine} blocked behind unresolved higher-priority step {unresolvedEarlier.Engine}.";
+                        RecordResolutionFailure(
+                            step, lastSkipReason, FallbackFailureClassifier.IdentityUnresolved);
+                        continue;
+                    }
+
                     // Saved identities are reused without candidate artwork on matrix
                     // replay; recover catalogue artwork from a matched ID here too, as
                     // the admission path does.
@@ -1170,6 +1322,114 @@ public sealed class DownloadIntentService
     }
 
     /// <summary>
+    /// The bounded metadata identity-recovery stage: resolves only the plan platforms that
+    /// have no approved identity and no conclusive answer yet, validates the same recording,
+    /// persists its evidence with the stage marker, and never searches an already known ID.
+    /// </summary>
+    private async Task TryRunMetadataRecoveryPassAsync(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        JsonObject payload,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+        CancellationToken cancellationToken)
+    {
+        // Every still-missing plan identity is a recovery target, whether its original
+        // outcome was absent, failed or a completed negative: recovery is the explicit
+        // metadata-based second attempt for exactly those IDs. Approved IDs never re-search.
+        var targets = DownloadExecutionPlan.Read(payload)
+            .Select(step => step.Engine)
+            .Append(item.Engine)
+            .Where(engine => !string.IsNullOrWhiteSpace(engine))
+            .Select(engine => NormalizeEngineName(engine))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(engine => ResolveSourceUrlFromIntentIdentity(intent, engine) is null)
+            .ToArray();
+
+        // Metadata-based: the original source URL is deliberately not re-issued; the pass
+        // uses title/artist/ISRC and the IDs already established for this recording.
+        var request = BuildIdentityResolutionRequest(intent, settings, targets, targets) with { SourceUrl = null };
+        if (targets.Length == 0)
+        {
+            // Nothing is missing: the stage is trivially complete, with no provider search.
+            await PersistRecoveryEvidenceAsync(
+                item, payload,
+                new MatrixPreparationProgress(
+                    TrackIdentityResolution.Empty(request),
+                    Array.Empty<MatrixPlatformOutcome>(),
+                    QueuePreResolutionPayload.MetadataRecoveryComplete),
+                cancellationToken);
+            return;
+        }
+
+        if (_trackIdentityResolver is null && _preparationCoordinator is null)
+        {
+            // No resolver available: never claim the stage completed.
+            return;
+        }
+
+        TrackIdentityResolution? recovery;
+        try
+        {
+            var revision = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+            recovery = _preparationCoordinator is not null
+                ? await _preparationCoordinator.PrepareAsync(
+                    request, revision, QueueIdentityPreparationService.MetadataRecoveryFlightStage, cancellationToken)
+                : await _trackIdentityResolver!.ResolveAsync(request, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                                   && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+        {
+            // Operational failure: not absence. The stage stays incomplete so a later
+            // permitted retry can finish it.
+            _logger.LogWarning(ex,
+                "Metadata identity recovery for queued item {QueueUuid} failed; a later retry may finish it.",
+                item.QueueUuid);
+            return;
+        }
+
+        if (recovery is not null)
+        {
+            ApplyResolvedIdentity(intent, recovery);
+        }
+
+        // The stage completes only when every target has a conclusive answer. A failed or
+        // missing outcome is operational, not absence: keep the evidence but leave the stage
+        // incomplete so a later permitted retry can finish it.
+        var outcomes = BuildMatrixPlatformOutcomes(recovery);
+        var hasUnfinished = targets.Any(target =>
+        {
+            var outcome = outcomes.FirstOrDefault(candidate =>
+                string.Equals(candidate.Platform, target, StringComparison.OrdinalIgnoreCase));
+            return outcome is null
+                   || string.Equals(outcome.Status, MatrixPlatformOutcome.Failed, StringComparison.OrdinalIgnoreCase);
+        });
+
+        await PersistRecoveryEvidenceAsync(
+            item,
+            payload,
+            new MatrixPreparationProgress(
+                recovery ?? TrackIdentityResolution.Empty(request),
+                outcomes,
+                hasUnfinished ? null : QueuePreResolutionPayload.MetadataRecoveryComplete),
+            cancellationToken);
+    }
+
+    private async Task PersistRecoveryEvidenceAsync(
+        DownloadQueueItem item,
+        JsonObject payload,
+        MatrixPreparationProgress preparation,
+        CancellationToken cancellationToken)
+    {
+        var revision = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+        QueuePreResolutionPayload.ApplyMatrixPreparation(payload, preparation, DateTimeOffset.UtcNow);
+        if (_queueRepository is not null)
+        {
+            await _queueRepository.MergeMatrixPreparationAsync(
+                item.QueueUuid, revision, preparation, cancellationToken);
+        }
+    }
+
+    /// <summary>
     /// Fallback Search at saved-plan exhaustion: only after the original matrix
     /// conclusively cannot map the requested edition (any unanswered outcome waits for
     /// the existing retry path), and only while the LIVE switch is on, find one
@@ -1179,6 +1439,37 @@ public sealed class DownloadIntentService
     /// that was accepted but maps to nothing is consumed for this generation and
     /// persisted on the error result, so discovery never repeats for it.
     /// </summary>
+    private static void RecordStageElapsed(string stage, long startedTimestamp)
+        => DownloadStageMetrics.Record(stage, (long)System.Diagnostics.Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds);
+
+    /// <summary>
+    /// Releases this generation's seed-search claim after an operational failure or an
+    /// unusable result, so a later permitted attempt in the same generation can try again.
+    /// </summary>
+    private async Task ReleaseSeedReservationAsync(
+        DownloadQueueItem item,
+        JsonObject payload,
+        int currentGeneration,
+        CancellationToken cancellationToken)
+    {
+        QueuePreResolutionPayload.ClearFallbackSeedReservation(payload, currentGeneration);
+        if (_queueRepository is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _queueRepository.ReleaseFallbackSeedReservationAsync(
+                item.QueueUuid, currentGeneration, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogDebug(ex, "Releasing the fallback-seed reservation for {QueueUuid} failed.", item.QueueUuid);
+        }
+    }
+
     private async Task<QueuePreResolutionPayload.ResolutionResult?> TryResolveFallbackSeedAtExhaustionAsync(
         DownloadQueueItem item,
         DownloadIntent intent,
@@ -1190,7 +1481,7 @@ public sealed class DownloadIntentService
         string preResolutionError,
         CancellationToken cancellationToken)
     {
-        if (_fallbackSearchService is null || !_settingsService.LoadSettings().FallbackSearch)
+        if (_fallbackSearchService is null)
         {
             return null;
         }
@@ -1208,23 +1499,54 @@ public sealed class DownloadIntentService
         var combinedHistory = ReadPayloadFallbackHistory(payload)
             .Concat(resolutionHistory)
             .ToList();
-        if (!FallbackFailureClassifier.IsPlanUnavailable(
-                fallbackPlan,
-                combinedHistory,
-                QueueSourceSettingsSnapshot.ReadFromPayload(payload),
-                currentGeneration,
-                IsAtmosSecondaryPayload(payload),
-                ReadPayloadString(payload, "ContentType", "contentType"),
-                ReadPayloadString(payload, "QualityBucket", "qualityBucket")))
+        var triedKeys = QueuePreResolutionPayload.ReadFallbackSeedTriedKeys(payload).ToList();
+        var attempted = QueuePreResolutionPayload.ReadFallbackSeedAttemptedStepIds(payload).ToList();
+        var seed = ReadFallbackSeedIfCurrent(payload, currentGeneration);
+        // Another consumer already holds this generation's alternate-release search slot.
+        if (QueuePreResolutionPayload.ReadFallbackSeedReservation(payload) is { } held
+            && held.Generation == currentGeneration)
         {
             return null;
         }
 
-        var triedKeys = QueuePreResolutionPayload.ReadFallbackSeedTriedKeys(payload).ToList();
-        var attempted = QueuePreResolutionPayload.ReadFallbackSeedAttemptedStepIds(payload).ToList();
-        var seed = ReadFallbackSeedIfCurrent(payload, currentGeneration);
+        // The one authorization rule, shared with the acquisition-exhaustion entry point:
+        // the LIVE switch (read now), no seed consumed for this stage, completed metadata
+        // recovery, retry budget, and conclusive original-plan exhaustion.
+        var liveSettings = _settingsService.LoadSettings();
+        if (!FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+                new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+                    FallbackSearchEnabled: liveSettings.FallbackSearch,
+                    Plan: fallbackPlan,
+                    History: combinedHistory,
+                    Snapshot: QueueSourceSettingsSnapshot.ReadFromPayload(payload),
+                    CurrentGeneration: currentGeneration,
+                    MultiQualityAtmosSecondary: IsAtmosSecondaryPayload(payload),
+                    ContentType: ReadPayloadString(payload, "ContentType", "contentType"),
+                    QualityBucket: ReadPayloadString(payload, "QualityBucket", "qualityBucket"),
+                    MetadataRecoveryComplete: QueuePreResolutionPayload.IsMetadataRecoveryComplete(payload),
+                    RetryAttemptCount: item.RetryAttemptCount,
+                    MaxRetries: liveSettings.MaxRetries,
+                    SeedAlreadyConsumed: seed is not null,
+                    // Atmos is deferred: its queued authorization keeps prior behavior.
+                    RequireIdentityRecovery: !IsAtmosIntent(payload))))
+        {
+            return null;
+        }
+
         if (seed is null)
         {
+            // Atomic claim before dispatching the search: two consumers (a queued resolution
+            // and a concurrent worker walk) must not both pay for one seed.
+            if (_queueRepository is not null
+                && !await _queueRepository.TryClaimFallbackSeedReservationAsync(
+                    item.QueueUuid, currentGeneration, cancellationToken))
+            {
+                return null;
+            }
+
+            QueuePreResolutionPayload.TryMarkFallbackSeedReservation(
+                payload, currentGeneration, DateTimeOffset.UtcNow);
+            var seedSearchStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 seed = await _fallbackSearchService.FindAlternateEditionSeedAsync(
@@ -1247,17 +1569,25 @@ public sealed class DownloadIntentService
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                await ReleaseSeedReservationAsync(item, payload, currentGeneration, cancellationToken);
                 return null;
             }
             catch (Exception ex) when (ex is not OperationCanceledException
                                        && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
             {
+                await ReleaseSeedReservationAsync(item, payload, currentGeneration, cancellationToken);
                 _logger.LogDebug(ex, "Fallback seed search failed for {QueueUuid}.", item.QueueUuid);
                 return null;
             }
 
+            finally
+            {
+                RecordStageElapsed("fallback_seed_search", seedSearchStarted);
+            }
+
             if (seed is null || string.IsNullOrWhiteSpace(seed.Id) || string.IsNullOrWhiteSpace(seed.Url))
             {
+                await ReleaseSeedReservationAsync(item, payload, currentGeneration, cancellationToken);
                 return null;
             }
 
@@ -1566,6 +1896,25 @@ public sealed class DownloadIntentService
     private static bool IsMatrixCatalogEngine(string? engine)
         => NormalizeEngineName(engine) is "deezer" or "apple" or "qobuz" or "tidal" or "amazon";
 
+    /// <summary>
+    /// A matrix answer that settles a step: a resolved identity or a conclusive negative.
+    /// Failed/unknown/missing answers are operational and leave the step unresolved.
+    /// </summary>
+    private static bool IsConclusiveMatrixOutcome(MatrixPlatformOutcome? outcome)
+        => outcome?.Status is MatrixPlatformOutcome.Resolved
+            or MatrixPlatformOutcome.CompletedEmpty
+            or MatrixPlatformOutcome.CompletedQualityUnavailable;
+
+    /// <summary>
+    /// A step with no answer at all: never looked up, or a pass ended without evidence. A
+    /// recorded operational failure is answered evidence and keeps the existing
+    /// retry/continue behavior; a conclusive answer settles the step.
+    /// </summary>
+    private static bool IsUnansweredMatrixStep(MatrixPlatformOutcome? outcome, Exception? matrixFailure)
+        => outcome is null
+            ? matrixFailure is null
+            : string.Equals(outcome.Status, MatrixPlatformOutcome.Unknown, StringComparison.OrdinalIgnoreCase);
+
     private static string? OriginalIntentIdFor(DownloadIntent intent, string engine)
         => NormalizeEngineName(engine) switch
         {
@@ -1638,13 +1987,15 @@ public sealed class DownloadIntentService
 
             if (candidates.Any(candidate => candidate.LookupStatus == EngineLookupStatus.CompletedEmpty))
             {
-                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedEmpty));
+                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedEmpty,
+                    LookupEvidence: candidates.SelectMany(candidate => candidate.LookupEvidence ?? []).ToArray()));
                 continue;
             }
 
             if (candidates.Any(candidate => candidate.LookupStatus == EngineLookupStatus.CompletedQualityUnavailable))
             {
-                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedQualityUnavailable));
+                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedQualityUnavailable,
+                    LookupEvidence: candidates.SelectMany(candidate => candidate.LookupEvidence ?? []).ToArray()));
                 continue;
             }
 
@@ -1985,6 +2336,40 @@ public sealed class DownloadIntentService
         ApplySourceUrlIdentity(intent);
         return intent;
     }
+
+    /// <summary>
+    /// Builds the identity-only preparation request for one queued row: the same reconstructed
+    /// intent dispatch uses, restricted to the platforms with no durable answer yet, with the
+    /// existing matrix target set (plan providers plus configured artwork/lyrics providers).
+    /// </summary>
+    internal static TrackIdentityResolutionRequest? BuildPreparationRequest(
+        DownloadQueueItem item,
+        DeezSpoTagSettings settings,
+        IReadOnlyCollection<string> targets)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        return BuildPreparationRequest(BuildIntentForQueuedResolution(item), settings, targets);
+    }
+
+    /// <summary>Same request from an already reconstructed intent.</summary>
+    internal static TrackIdentityResolutionRequest? BuildPreparationRequest(
+        DownloadIntent intent,
+        DeezSpoTagSettings settings,
+        IReadOnlyCollection<string> targets)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        ArgumentNullException.ThrowIfNull(settings);
+        var engines = BuildIdentityTargetsForDownload(settings, targets).ToArray();
+        return engines.Length == 0
+            ? null
+            : BuildIdentityResolutionRequest(intent, settings, engines, engines);
+    }
+
+    /// <summary>Turns a validated matrix result into the durable preparation evidence.</summary>
+    internal static MatrixPreparationProgress BuildPreparationProgress(
+        TrackIdentityResolution resolution,
+        string? stage)
+        => new(resolution, BuildMatrixPlatformOutcomes(resolution), stage);
 
     [ExcludeFromCodeCoverage]
     private static DownloadIntent BuildIntentFromQueueItem(DownloadQueueItem item)
@@ -4100,6 +4485,27 @@ public sealed class DownloadIntentService
         return resolution.QobuzUrl ?? ResolveSourceUrlFromIntentIdentity(intent, QobuzPlatform);
     }
 
+    /// <summary>
+    /// Re-applies identity from the durable queue payload after a preparation merge. Dispatch
+    /// uses the persisted row, never an in-memory snapshot whose merge was rejected.
+    /// </summary>
+    private static void ApplyDurableIdentity(DownloadIntent intent, JsonObject payload)
+    {
+        static string? Read(JsonObject source, string pascal, string camel)
+            => FirstNonEmpty(source[pascal]?.ToString(), source[camel]?.ToString());
+
+        intent.Isrc = FirstNonEmpty(intent.Isrc, Read(payload, "Isrc", "isrc")) ?? string.Empty;
+        intent.SpotifyId = FirstNonEmpty(intent.SpotifyId, Read(payload, "SpotifyId", "spotifyId")) ?? string.Empty;
+        intent.DeezerId = FirstNonEmpty(intent.DeezerId, Read(payload, "DeezerId", "deezerId")) ?? string.Empty;
+        intent.AppleId = FirstNonEmpty(intent.AppleId, Read(payload, "AppleId", "appleId")) ?? string.Empty;
+        intent.QobuzId = FirstNonEmpty(intent.QobuzId, Read(payload, "QobuzId", "qobuzId")) ?? string.Empty;
+        intent.TidalId = FirstNonEmpty(intent.TidalId, Read(payload, "TidalId", "tidalId")) ?? string.Empty;
+        intent.AmazonId = FirstNonEmpty(intent.AmazonId, Read(payload, "AmazonId", "amazonId")) ?? string.Empty;
+        intent.TidalAudioQuality = FirstNonEmpty(
+            intent.TidalAudioQuality,
+            Read(payload, "TidalAudioQuality", "tidalAudioQuality")) ?? string.Empty;
+    }
+
     private static void ApplyResolvedIdentity(DownloadIntent intent, TrackIdentityResolution resolution)
     {
         var isYouTube = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is not null;
@@ -4290,6 +4696,30 @@ public sealed class DownloadIntentService
             return;
         }
 
+        var artworkStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            await RecoverSavedIdentityDisplayArtworkCoreAsync(intent, settings, cancellationToken);
+        }
+        finally
+        {
+            RecordStageElapsed("artwork", artworkStarted);
+        }
+    }
+
+    private async Task RecoverSavedIdentityDisplayArtworkCoreAsync(
+        DownloadIntent intent,
+        DeezSpoTagSettings settings,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(intent.DisplayCoverUrl)
+            || string.IsNullOrWhiteSpace(intent.SpotifyId)
+                && string.IsNullOrWhiteSpace(intent.AppleId)
+                && string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId)))
+        {
+            return;
+        }
+
         string? cover = null;
         foreach (var provider in ArtworkFallbackHelper.ResolveOrder(settings))
         {
@@ -4356,8 +4786,7 @@ public sealed class DownloadIntentService
         if (isrc.Length > 0)
         {
             parts.Add("isrc:" + isrc);
-        }
-        if (!string.IsNullOrWhiteSpace(intent.ResolvedYouTubeSongId))
+        }        if (!string.IsNullOrWhiteSpace(intent.ResolvedYouTubeSongId))
         {
             parts.Add("song:" + intent.ResolvedYouTubeSongId.Trim());
         }

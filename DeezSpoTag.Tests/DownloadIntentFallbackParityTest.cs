@@ -21,6 +21,7 @@ using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -29,6 +30,37 @@ namespace DeezSpoTag.Tests;
 [Collection("Settings Config Isolation")]
 public sealed class DownloadIntentFallbackParityTest
 {
+    [Theory]
+    [InlineData(EngineLookupStatus.CompletedEmpty)]
+    [InlineData(EngineLookupStatus.CompletedQualityUnavailable)]
+    public void PreparationRetainsDefinitiveNegativeRouteAndCandidateEvidence(EngineLookupStatus status)
+    {
+        var routes = new[]
+        {
+            new LookupRouteEvidence("tidal:isrc", true, true, true,
+                Candidates: [new LookupCandidateEvidence("tidal:isrc", "wrong-track",
+                    LookupCandidateDisposition.DefinitivelyDifferent, "version_mismatch")])
+        };
+        var request = new TrackIdentityResolutionRequest("deezer", null, "Tena", "Darassa",
+            "Tena", "ZA56E2641472", 155000, DeezerId: "4386610211", TargetPlatforms: ["tidal"]);
+        var resolution = TrackIdentityResolution.Empty(request) with
+        {
+            Candidates = [new PlatformIdentityCandidate("tidal", null, null, "tidal-native", false,
+                LookupStatus: status, LookupEvidence: routes)]
+        };
+        var source = new QueueIdentityPreparationRequestSource();
+        var progress = source.ToPreparationProgress(resolution, null);
+        var payload = new JsonObject();
+        QueuePreResolutionPayload.ApplyMatrixPreparation(payload, progress, DateTimeOffset.UtcNow);
+        var saved = QueuePreResolutionPayload.ReadMatrixOutcome(payload, "tidal");
+        Assert.NotNull(saved);
+        var route = Assert.Single(saved!.LookupEvidence!);
+        Assert.Equal("tidal:isrc", route.RouteKey);
+        Assert.True(route.Completed);
+        Assert.True(route.Exhausted);
+        Assert.Equal("version_mismatch", Assert.Single(route.Candidates!).Reason);
+    }
+
     [Fact]
     public async Task SavedMultiQualitySecondary_ResolvesSelectedTidalAtmosWithoutEnablingStereoLadderQuality()
     {
@@ -524,7 +556,7 @@ public sealed class DownloadIntentFallbackParityTest
     /// the configured order starting at the known first step.
     /// </summary>
     [Fact]
-    public async Task SavedPlan_FirstStepAlreadyDispatchableStillRecordsMatrixForLaterMissingStep()
+    public async Task SavedPlan_FirstStepAlreadyDispatchableDispatchesWithoutMatrixForLaterMissingStep()
     {
         var root = Path.Join(Path.GetTempPath(), "matrix-before-dispatch-" + Path.GetRandomFileName());
         Directory.CreateDirectory(root);
@@ -549,12 +581,328 @@ public sealed class DownloadIntentFallbackParityTest
             Assert.Equal("tidal", result.Engine);
             Assert.Equal("LOSSLESS", result.Quality);
             Assert.Equal(0, result.AutoIndex);
+            // The later missing platform keeps preparing in the shared background flight; the
+            // ready Tidal step never waits for it and never runs a competing full matrix.
+            Assert.Equal(0, resolver.CallCount);
+            Assert.Equal(string.Empty, intent.QobuzId);
+            Assert.Null(result.MatrixOutcomes);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The metadata identity-recovery stage runs once for still-missing IDs after a retry,
+    /// persists its stage marker, and a later retry never searches the same platform again.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MetadataRecoveryRunsOnceForMissingIdsAndIsRetained()
+    {
+        var root = Path.Join(Path.GetTempPath(), "metadata-recovery-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingAcceptingQobuzResolver();
+            var service = CreateService(resolver);
+            var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+            var payload = new JsonObject
+            {
+                ["RetryGeneration"] = 1,
+                ["FallbackPlan"] = System.Text.Json.JsonSerializer.SerializeToNode(plan),
+                ["MatrixOutcomes"] = new JsonArray(new JsonObject
+                {
+                    ["Platform"] = "spotify",
+                    ["Status"] = MatrixPlatformOutcome.Resolved
+                })
+            };
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Equal("qobuz", result.Engine);
             Assert.Equal(1, resolver.CallCount);
-            Assert.Equal("74444082", intent.QobuzId);
-            Assert.Equal("74444082", result.QobuzId);
-            Assert.NotNull(result.MatrixOutcomes);
-            Assert.Equal(MatrixPlatformOutcome.Resolved,
-                result.MatrixOutcomes!.Single(outcome => outcome.Platform == "qobuz").Status);
+            Assert.True(
+                resolver.Requests.Count == 1 && resolver.Requests[0].TargetPlatforms!.SequenceEqual(["qobuz"]),
+                string.Join(" | ", resolver.Requests.Select(request =>
+                    string.Join(",", request.TargetPlatforms ?? []))));
+            Assert.Equal(QueuePreResolutionPayload.MetadataRecoveryComplete,
+                QueuePreResolutionPayload.ReadPreparationStage(payload));
+
+            // A later retry reloads the row: the known ID dispatches and the stage prevents
+            // any recovery search.
+            var replayIntent = CreateUnresolvedIntent();
+            replayIntent.QobuzId = "74444082";
+            var replay = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), replayIntent, payload, plan, CancellationToken.None])!;
+
+            Assert.Equal("qobuz", replay.Engine);
+            Assert.Equal(1, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// An operational failure during metadata recovery is not absence: the stage marker is
+    /// not written, so a later permitted retry can finish the recovery.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MetadataRecoveryOperationalFailureDoesNotBecomeAbsence()
+    {
+        var root = Path.Join(Path.GetTempPath(), "metadata-recovery-fail-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var service = CreateService(new CountingFailingIdentityResolver());
+            var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+            var payload = new JsonObject
+            {
+                ["RetryGeneration"] = 1,
+                ["MatrixOutcomes"] = new JsonArray(new JsonObject
+                {
+                    ["Platform"] = "spotify",
+                    ["Status"] = MatrixPlatformOutcome.Resolved
+                })
+            };
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+
+            _ = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, payload, plan, CancellationToken.None])!;
+
+            Assert.False(QueuePreResolutionPayload.IsMetadataRecoveryComplete(payload));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A lower-priority saved ID never overtakes a higher-priority unresolved step: with
+    /// Qobuz conclusively unavailable and Tidal unanswered, the Deezer ID is not used.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_UnresolvedHigherPriorityStepBlocksALowerPrioritySavedId()
+    {
+        var root = Path.Join(Path.GetTempPath(), "priority-block-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var service = CreateService(new ConclusiveQobuzUnresolvedTidalResolver());
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+            intent.TidalId = string.Empty;
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "HI_RES", [], "isrc"),
+                new("step-2", "deezer", "9", [], "direct_url")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.SourceUrl);
+            Assert.NotEqual("deezer", result.Engine);
+            Assert.Contains(result.FallbackHistory!, attempt => attempt.StepId == "step-1");
+            // The lower-priority Deezer step is walked for evidence but never dispatched.
+            Assert.Contains(result.FallbackHistory!, attempt =>
+                attempt.StepId == "step-2"
+                && (attempt.Detail ?? string.Empty).Contains("blocked behind unresolved", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A ready current step dispatches before metadata recovery: missing unrelated IDs never
+    /// delay an approved download.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_ReadyCurrentStepIsNotDelayedByMetadataRecovery()
+    {
+        var root = Path.Join(Path.GetTempPath(), "ready-no-recovery-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingAcceptingQobuzResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = "74444082";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "HI_RES", [], "isrc")
+            };
+            var payload = new JsonObject
+            {
+                ["RetryGeneration"] = 1,
+                ["MatrixOutcomes"] = new JsonArray(new JsonObject
+                {
+                    ["Platform"] = "spotify",
+                    ["Status"] = MatrixPlatformOutcome.Resolved
+                })
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Equal("qobuz", result.Engine);
+            // Recovery for the unrelated Tidal ID never ran.
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>Atmos is deferred: the new metadata-recovery stage never runs for an Atmos row.</summary>
+    [Fact]
+    public async Task SavedPlan_MetadataRecoveryDoesNotRunForAtmos()
+    {
+        var root = Path.Join(Path.GetTempPath(), "atmos-no-recovery-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingAcceptingQobuzResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+            var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+            var payload = new JsonObject
+            {
+                ["RetryGeneration"] = 1,
+                ["ContentType"] = "atmos",
+                ["MatrixOutcomes"] = new JsonArray(new JsonObject
+                {
+                    ["Platform"] = "spotify",
+                    ["Status"] = MatrixPlatformOutcome.Resolved
+                })
+            };
+
+            _ = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A current step with no identity joins the shared flight and waits only for that
+    /// platform: a saved lower-priority Deezer ID cannot overtake the unresolved Qobuz step.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MissingHigherPriorityStepJoinsSharedPreparationWithoutOvertaking()
+    {
+        var root = Path.Join(Path.GetTempPath(), "shared-prep-overtake-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver();
+            var service = CreateService(resolver);
+            var preparation = new BlockingPreparationCoordinator();
+            SetPrivateField(service, "_preparationCoordinator", preparation);
+            var intent = CreateUnresolvedIntent();
+            intent.DeezerId = "3466216111";
+            intent.QobuzId = string.Empty;
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "deezer", "9", [], "direct_url")
+            };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
+
+            var pending = (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, payload, plan, CancellationToken.None])!;
+            await preparation.WaitUntilRequestedAsync();
+            await Task.Delay(200);
+
+            Assert.False(pending.IsCompleted, "Deezer must not overtake the unresolved higher-priority Qobuz step");
+            preparation.Release(TrackIdentityResolution.Empty(preparation.LastRequest!) with
+            {
+                QobuzId = "74444082",
+                QobuzUrl = "https://play.qobuz.com/track/74444082",
+                Candidates = [new PlatformIdentityCandidate("qobuz", "74444082", "https://play.qobuz.com/track/74444082", "central", true)]
+            });
+
+            var result = await pending.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Null(result.Error);
+            Assert.Equal("qobuz", result.Engine);
+            Assert.Equal(1, preparation.CallCount);
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The validated identity from the shared flight is merged into the queue row before
+    /// dispatch, so a retry or restart reuses it instead of searching again.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_SharedPreparationPersistsIdentitiesBeforeDispatch()
+    {
+        var root = Path.Join(Path.GetTempPath(), "shared-prep-persist-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(root, "queue.db")}",
+                    ["DataDirectory"] = root
+                }).Build();
+            var repository = new DeezSpoTag.Services.Download.Queue.DownloadQueueRepository(
+                configuration, NullLogger<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>.Instance);
+            var item = CreateQueueItem() with
+            {
+                QueueUuid = "shared-prep-persist",
+                Engine = "qobuz",
+                PayloadJson = "{\"RecordingRevision\":\"rev-persist\",\"ResolutionStatus\":\"pending\"}"
+            };
+            await repository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+            var service = CreateService(new CountingCrossPlatformMatrixResolver());
+            SetPrivateField(service, "_queueRepository", repository);
+            SetPrivateField(service, "_preparationCoordinator", new ImmediateQobuzPreparationCoordinator());
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+            var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+            var payload = new JsonObject { ["AutoIndex"] = 0, ["RecordingRevision"] = "rev-persist" };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [item, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("qobuz", result.Engine);
+            var stored = await repository.GetByUuidAsync("shared-prep-persist", CancellationToken.None);
+            var storedPayload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
+            Assert.Equal("74444082", storedPayload["QobuzId"]?.ToString());
+            Assert.Equal("74444082", stored.QobuzTrackId);
         }
         finally
         {
@@ -1196,7 +1544,7 @@ public sealed class DownloadIntentFallbackParityTest
             var method = GetSavedPlanMethod();
 
             var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
-                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+                [item, intent, SeedEligiblePayload(), plan, CancellationToken.None])!;
 
             Assert.Null(result.Error);
             Assert.Equal("qobuz", result.Engine);
@@ -1401,7 +1749,7 @@ public sealed class DownloadIntentFallbackParityTest
             var method = GetSavedPlanMethod();
 
             var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
-                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+                [item, intent, SeedEligiblePayload(), plan, CancellationToken.None])!;
 
             if (liveSwitchOn)
             {
@@ -1468,7 +1816,7 @@ public sealed class DownloadIntentFallbackParityTest
             var method = GetSavedPlanMethod();
 
             var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
-                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+                [item, intent, SeedEligiblePayload(), plan, CancellationToken.None])!;
 
             Assert.NotNull(result.Error);
             Assert.Null(result.SourceUrl);
@@ -2098,6 +2446,165 @@ public sealed class DownloadIntentFallbackParityTest
                     null, System.Net.HttpStatusCode.Forbidden)));
     }
 
+    /// <summary>
+    /// The dispatch decision is released by the current step's validated identity, not by the
+    /// completion of unrelated catalog work: preparation answers Qobuz while another platform
+    /// is still in flight, and the walk dispatches Qobuz before that work finishes.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_DispatchesTheCurrentStepBeforeAnUnrelatedCatalogFinishes()
+    {
+        var root = Path.Join(Path.GetTempPath(), "causal-dispatch-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver();
+            var service = CreateService(resolver);
+            var preparation = new CausalPreparationCoordinator();
+            SetPrivateField(service, "_preparationCoordinator", preparation);
+            var intent = CreateUnresolvedIntent();
+            intent.QobuzId = string.Empty;
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "deezer", "9", [], "direct_url")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("qobuz", result.Engine);
+            // The unrelated catalog task was still running when Qobuz was dispatched.
+            Assert.True(preparation.UnrelatedCatalogStillRunning);
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class CausalPreparationCoordinator : IQueueIdentityPreparationCoordinator
+    {
+        public bool UnrelatedCatalogStillRunning { get; private set; }
+
+        public void Wake()
+        {
+        }
+
+        public Task<TrackIdentityResolution?> PrepareAsync(
+            TrackIdentityResolutionRequest request,
+            string recordingRevision,
+            CancellationToken callerToken)
+        {
+            // The unrelated Amazon lookup is still pending when Qobuz is handed back.
+            UnrelatedCatalogStillRunning = true;
+            return Task.FromResult<TrackIdentityResolution?>(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = "74444082",
+                QobuzUrl = "https://play.qobuz.com/track/74444082",
+                Candidates =
+                [
+                    new PlatformIdentityCandidate("qobuz", "74444082", "https://play.qobuz.com/track/74444082", "central", true)
+                ]
+            });
+        }
+    }
+
+    /// <summary>Qobuz is a conclusive negative; Tidal has no answer at all.</summary>
+    private sealed class ConclusiveQobuzUnresolvedTidalResolver : ITrackIdentityResolver
+    {
+        public Task<TrackIdentityResolution> ResolveAsync(
+            TrackIdentityResolutionRequest request,
+            CancellationToken cancellationToken)
+            => Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                Candidates =
+                [
+                    new PlatformIdentityCandidate(
+                        "qobuz", null, null, "qobuz-native", false,
+                        Reason: "no matching qobuz recording",
+                        LookupStatus: EngineLookupStatus.CompletedEmpty)
+                ]
+            });
+    }
+
+    private sealed class CountingAcceptingQobuzResolver : ITrackIdentityResolver
+    {
+        public int CallCount { get; private set; }
+        public TrackIdentityResolutionRequest? LastRequest { get; private set; }
+        public List<TrackIdentityResolutionRequest> Requests { get; } = new();
+
+        public Task<TrackIdentityResolution> ResolveAsync(
+            TrackIdentityResolutionRequest request,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            LastRequest = request;
+            Requests.Add(request);
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = "74444082",
+                QobuzUrl = "https://play.qobuz.com/track/74444082",
+                Candidates =
+                [
+                    new PlatformIdentityCandidate("qobuz", "74444082", "https://play.qobuz.com/track/74444082", "qobuz-native", true)
+                ]
+            });
+        }
+    }
+
+    private sealed class BlockingPreparationCoordinator : IQueueIdentityPreparationCoordinator
+    {
+        private readonly TaskCompletionSource<bool> _requested =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<TrackIdentityResolution?> _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int CallCount { get; private set; }
+        public TrackIdentityResolutionRequest? LastRequest { get; private set; }
+
+        public void Wake()
+        {
+        }
+
+        public Task<TrackIdentityResolution?> PrepareAsync(
+            TrackIdentityResolutionRequest request,
+            string recordingRevision,
+            CancellationToken callerToken)
+        {
+            CallCount++;
+            LastRequest = request;
+            _requested.TrySetResult(true);
+            return _release.Task.WaitAsync(callerToken);
+        }
+
+        public Task WaitUntilRequestedAsync() => _requested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        public void Release(TrackIdentityResolution resolution) => _release.TrySetResult(resolution);
+    }
+
+    private sealed class ImmediateQobuzPreparationCoordinator : IQueueIdentityPreparationCoordinator
+    {
+        public void Wake()
+        {
+        }
+
+        public Task<TrackIdentityResolution?> PrepareAsync(
+            TrackIdentityResolutionRequest request,
+            string recordingRevision,
+            CancellationToken callerToken)
+            => Task.FromResult<TrackIdentityResolution?>(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = "74444082",
+                QobuzUrl = "https://play.qobuz.com/track/74444082",
+                Candidates = [new PlatformIdentityCandidate("qobuz", "74444082", "https://play.qobuz.com/track/74444082", "central", true)]
+            });
+    }
+
     private sealed class AcceptingQobuzIdentityResolver : ITrackIdentityResolver
     {
         public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken token)
@@ -2111,6 +2618,18 @@ public sealed class DownloadIntentFallbackParityTest
                 ]
             });
     }
+
+    /// <summary>
+    /// An item past its first retry whose metadata identity recovery completed - the state
+    /// alternative-release discovery requires. Used only by tests that exercise seed discovery.
+    /// </summary>
+    private static JsonObject SeedEligiblePayload() => new()
+    {
+        ["AutoIndex"] = 0,
+        // Retry 1 is metadata recovery; alternative-release search starts at retry 2.
+        ["RetryGeneration"] = 2,
+        ["IdentityPreparationStage"] = QueuePreResolutionPayload.MetadataRecoveryComplete
+    };
 
     private static DownloadIntent CreateUnresolvedIntent() => new()
     {
@@ -2126,7 +2645,11 @@ public sealed class DownloadIntentFallbackParityTest
         AppleAlbumId: null, AppleArtistId: null, DurationMs: 180000,
         DestinationFolderId: null, QualityRank: null, QueueOrder: null,
         Status: "queued", PayloadJson: null, Progress: 0, Downloaded: 0,
-        Failed: 0, Error: null, CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow);
+        Failed: 0, Error: null, CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow)
+    {
+        // A generation-2 payload is two consumed retries: the persisted row carries them.
+        RetryAttemptCount = 2
+    };
 
     private static void SetPrivateField(object instance, string name, object value)
         => typeof(DownloadIntentService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(instance, value);

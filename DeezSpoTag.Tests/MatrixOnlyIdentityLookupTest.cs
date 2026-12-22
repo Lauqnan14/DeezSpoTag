@@ -75,6 +75,18 @@ public sealed class MatrixOnlyIdentityLookupTest
     }
 
     [Fact]
+    public void SavedPlan_DispatchesAReadyCurrentStepBeforeAnyMatrixPass()
+    {
+        var source = ViewSource("DeezSpoTag.Web/Services/DownloadIntentService.cs");
+        // The unconditional pre-loop full-matrix wait is gone: a current step that already has
+        // an approved ID dispatches, while a missing one joins the shared preparation flight.
+        Assert.Contains("var currentHasIdentity = currentStepEligible", source, StringComparison.Ordinal);
+        Assert.Contains("var currentIsMissing = currentStepEligible", source, StringComparison.Ordinal);
+        Assert.Contains("if (currentIsMissing && _preparationCoordinator is not null)", source, StringComparison.Ordinal);
+        Assert.Contains("_preparationCoordinator.PrepareAsync(", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void QobuzRouteBackoff_EscalatesWithConsecutiveFailures()
     {
         Assert.Equal(TimeSpan.FromMinutes(15),

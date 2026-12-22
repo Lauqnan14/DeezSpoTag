@@ -113,6 +113,12 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     public async Task<TrackIdentityResolution> ResolveAsync(
         TrackIdentityResolutionRequest request,
         CancellationToken cancellationToken)
+        => await ResolveAsync(request, null, cancellationToken);
+
+    public async Task<TrackIdentityResolution> ResolveAsync(
+        TrackIdentityResolutionRequest request,
+        Func<TrackIdentityResolution, CancellationToken, Task>? onValidatedProgress,
+        CancellationToken cancellationToken)
     {
         var state = IdentityState.FromRequest(request);
         SeedDirectIdentities(state, request);
@@ -124,6 +130,79 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         var targets = ResolveTargets(request);
         var candidates = new List<PlatformIdentityCandidate>();
         var resolutionTasks = new List<Task<IdentityResolutionAttempt>>();
+
+        // Progressive publication: each provider's accepted identity - or definitive
+        // negative - is handed to the caller as soon as that provider finishes, so a ready
+        // step need not wait for unrelated platforms. Snapshots are freshly built immutable
+        // records; a platform with no entry is unfinished, never an empty identity. A YouTube
+        // origin is excluded because its IDs are not trusted until the cross-validation below.
+        using var publishGate = new SemaphoreSlim(1, 1);
+        var publishedState = state.Clone();
+        var publishedCandidates = new List<PlatformIdentityCandidate>();
+        var publishedPositives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var publishedNegatives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var canPublish = onValidatedProgress is not null && !state.IsYouTubeSource;
+
+        async Task PublishAsync(IdentityState attemptState, IReadOnlyList<PlatformIdentityCandidate> attemptCandidates)
+        {
+            if (!canPublish)
+            {
+                return;
+            }
+
+            await publishGate.WaitAsync(cancellationToken);
+            try
+            {
+                var accepted = new List<PlatformIdentityCandidate>();
+                foreach (var candidate in attemptCandidates)
+                {
+                    if (string.IsNullOrWhiteSpace(candidate.Platform))
+                    {
+                        continue;
+                    }
+
+                    if (candidate.Accepted && !string.IsNullOrWhiteSpace(candidate.Id))
+                    {
+                        if (publishedPositives.Add(candidate.Platform))
+                        {
+                            accepted.Add(candidate);
+                        }
+                    }
+                    else if (candidate.LookupStatus is EngineLookupStatus.CompletedEmpty
+                             or EngineLookupStatus.CompletedQualityUnavailable)
+                    {
+                        // A definitive negative is also an answer: release a step waiting on
+                        // this platform instead of making it wait for unrelated providers.
+                        if (publishedNegatives.Add(candidate.Platform))
+                        {
+                            accepted.Add(candidate);
+                        }
+                    }
+                }
+
+                if (accepted.Count == 0)
+                {
+                    return;
+                }
+
+                publishedState.MergeMissingFrom(attemptState);
+                publishedCandidates.AddRange(accepted);
+                await onValidatedProgress!(
+                    publishedState.ToResolution(publishedCandidates.ToArray()),
+                    cancellationToken);
+            }
+            finally
+            {
+                publishGate.Release();
+            }
+        }
+
+        async Task<IdentityResolutionAttempt> WithProgressAsync(Task<IdentityResolutionAttempt> attemptTask)
+        {
+            var attempt = await attemptTask;
+            await PublishAsync(attempt.State, attempt.Candidates);
+            return attempt;
+        }
 
         if (ShouldResolve(targets, Spotify) && string.IsNullOrWhiteSpace(state.SpotifyId))
         {
@@ -166,7 +245,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 cancellationToken));
         }
 
-        var results = await Task.WhenAll(resolutionTasks);
+        var results = await Task.WhenAll(resolutionTasks.Select(WithProgressAsync));
         foreach (var result in results)
         {
             if (!state.IsYouTubeSource || result.Candidates.Any(candidate => candidate.Accepted)) state.MergeMissingFrom(result.State);
@@ -214,12 +293,16 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 state.Isrc = discoveredIds[0];
                 if (ShouldResolve(targets, Tidal) && string.IsNullOrWhiteSpace(state.TidalId))
                 {
+                    var before = candidates.Count;
                     await ResolveTidalAsync(state, candidates, cancellationToken,
                         request.RequiredPlatforms?.Contains(Tidal, StringComparer.OrdinalIgnoreCase) == true);
+                    await PublishAsync(state, candidates.Skip(before).ToArray());
                 }
                 if (ShouldResolve(targets, Amazon) && string.IsNullOrWhiteSpace(state.AmazonId))
                 {
+                    var before = candidates.Count;
                     await ResolveAmazonAsync(state, candidates, cancellationToken);
+                    await PublishAsync(state, candidates.Skip(before).ToArray());
                 }
             }
         }
@@ -1150,13 +1233,15 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             }
 
             AppleIdentityCandidate? appleCandidate = null;
-            if (HasAppleMetadataSearchSignal(state))
+            var searchedMetadata = HasAppleMetadataSearchSignal(state);
+            if (searchedMetadata)
             {
                 appleCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken, evidence);
             }
 
             appleCandidate ??= await TryResolveAppleCandidateByIsrcAsync(state, storefront, language, request.MediaUserToken, providerToken, evidence);
-            if (appleCandidate == null || ShouldSearchForExactAppleAlbum(state.Album, appleCandidate.AlbumName))
+            if (!searchedMetadata
+                && (appleCandidate == null || ShouldSearchForExactAppleAlbum(state.Album, appleCandidate.AlbumName)))
             {
                 var searchCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken, evidence);
                 if (searchCandidate != null

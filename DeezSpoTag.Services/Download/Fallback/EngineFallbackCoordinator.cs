@@ -497,9 +497,6 @@ public sealed class EngineFallbackCoordinator
         CancellationToken cancellationToken)
     {
         if (stepContext.PayloadForSerialization is not EngineQueueItemBase payload
-            || !_settingsService.LoadSettings().FallbackSearch
-            || payload.HasFallbackSeedForCurrentGeneration()
-            || !IsConfirmedUnavailable(planSteps, payload)
             || !planSteps.Any(step =>
                 IsMatrixCatalogEngine(step.Source)
                 && IsSavedStepEligible(effectiveSettings, step.Source, step.Quality, payload)))
@@ -507,7 +504,56 @@ public sealed class EngineFallbackCoordinator
             return false;
         }
 
+        // The one authorization rule, shared with the queued-resolution entry point. The LIVE
+        // switch is read here, so turning Fallback Search off takes effect before dispatch.
+        var liveSettings = _settingsService.LoadSettings();
+        if (payload.FallbackSeedReservation is { } heldReservation
+            && heldReservation.Generation == payload.RetryGeneration)
+        {
+            // Another consumer already holds this generation's search slot.
+            return false;
+        }
+
+        var authorizationPlan = planSteps
+            .Select(step => new FallbackPlanStep(
+                step.StepId, step.Source, step.Quality, Array.Empty<string>(), string.Empty))
+            .ToList();
+        if (!FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+                new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+                    FallbackSearchEnabled: liveSettings.FallbackSearch,
+                    Plan: authorizationPlan,
+                    History: payload.FallbackHistory,
+                    Snapshot: payload.SourceSettingsSnapshot,
+                    CurrentGeneration: payload.RetryGeneration,
+                    MultiQualityAtmosSecondary: payload.MultiQualityAtmosSecondary,
+                    ContentType: payload.ContentType,
+                    QualityBucket: payload.QualityBucket,
+                    MetadataRecoveryComplete:
+                        QueuePreResolutionPayload.IsMetadataRecoveryComplete(payload.IdentityPreparationStage),
+                    // This entry point has no separate attempt counter; a retry generation is
+                    // exactly one consumed retry stage.
+                    RetryAttemptCount: payload.RetryGeneration,
+                    MaxRetries: liveSettings.MaxRetries,
+                    SeedAlreadyConsumed: payload.HasFallbackSeedForCurrentGeneration(),
+                    // Atmos is deferred: its authorization keeps the pre-existing behavior.
+                    RequireIdentityRecovery: !payload.MultiQualityAtmosSecondary)))
+        {
+            return false;
+        }
+
         var baseRequest = stepContext.ResolutionRequest;
+        // Atomic claim before dispatching the search: two consumers (worker walk and a
+        // concurrent resolution) must not both pay for one seed.
+        if (!await _queueRepository.TryClaimFallbackSeedReservationAsync(
+                request.QueueUuid, payload.RetryGeneration, cancellationToken))
+        {
+            return false;
+        }
+
+        payload.FallbackSeedReservation = new FallbackSeedReservationMarker(
+            payload.RetryGeneration, DateTimeOffset.UtcNow);
+        // Coordinator-side stage timing: one record per dispatched seed search.
+        var seedSearchStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         FallbackSeed? seed;
         try
         {
@@ -531,18 +577,27 @@ public sealed class EngineFallbackCoordinator
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            await ReleaseSeedReservationAsync(request.QueueUuid, payload, cancellationToken);
             _activityLog.Warn($"Fallback seed search timed out for {request.QueueUuid}; continuing to exhaustion.");
             return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException
                                    && DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
         {
+            await ReleaseSeedReservationAsync(request.QueueUuid, payload, cancellationToken);
             _activityLog.Warn($"Fallback seed search failed for {request.QueueUuid}: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}; continuing to exhaustion.");
             return false;
+        }
+        finally
+        {
+            DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Record(
+                "fallback_seed_search",
+                (long)System.Diagnostics.Stopwatch.GetElapsedTime(seedSearchStarted).TotalMilliseconds);
         }
 
         if (seed is null || string.IsNullOrWhiteSpace(seed.Id) || string.IsNullOrWhiteSpace(seed.Url))
         {
+            await ReleaseSeedReservationAsync(request.QueueUuid, payload, cancellationToken);
             return false;
         }
 
@@ -681,26 +736,6 @@ public sealed class EngineFallbackCoordinator
 
         await PersistFallbackExhaustionAsync(request, payload, cancellationToken);
         return false;
-    }
-
-    private static bool IsConfirmedUnavailable(
-        List<(string Source, string? Quality, string StepId)> planSteps,
-        EngineQueueItemBase payload)
-    {
-        var plan = planSteps
-            .Select(step => new FallbackPlanStep(
-                step.StepId,
-                step.Source,
-                step.Quality,
-                Array.Empty<string>(),
-                string.Empty))
-            .ToList();
-        return FallbackFailureClassifier.IsPlanUnavailable(
-            plan,
-            payload.FallbackHistory,
-            payload.SourceSettingsSnapshot,
-            payload.RetryGeneration,
-            payload.MultiQualityAtmosSecondary, payload.ContentType, payload.QualityBucket);
     }
 
     private static bool IsSavedStepEligible(
@@ -889,6 +924,24 @@ public sealed class EngineFallbackCoordinator
 
     private static bool IsTerminalFallbackAttempt(FallbackAttempt attempt)
         => FallbackFailureClassifier.IsTerminal(attempt);
+
+    private async Task ReleaseSeedReservationAsync(
+        string queueUuid,
+        EngineQueueItemBase payload,
+        CancellationToken cancellationToken)
+    {
+        payload.FallbackSeedReservation = null;
+        try
+        {
+            await _queueRepository.ReleaseFallbackSeedReservationAsync(
+                queueUuid, payload.RetryGeneration, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogDebug(ex, "Releasing the fallback-seed reservation for {QueueUuid} failed.", queueUuid);
+        }
+    }
 
     private async Task<bool> TryAdvanceToStepAsync(
         FallbackAdvanceRequest request,

@@ -6,6 +6,7 @@ using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Apple;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
@@ -489,6 +490,281 @@ public sealed class QueuePreResolutionPayloadTest
         Assert.Equal("https://music.apple.com/us/song/444555666?i=444555666", appleRequest.ServiceUrl);
         Assert.Equal("Requested Album", appleRequest.AlbumName);
         Assert.Equal("111222333", apple.AppleId);
+    }
+
+    // ------------------------------------------------------------ matrix preparation evidence
+
+    [Fact]
+    public void TryMarkFallbackSeedReservation_SecondSameGenerationMarkIsRejectedAndClearRestores()
+    {
+        var payload = new JsonObject();
+        Assert.True(QueuePreResolutionPayload.TryMarkFallbackSeedReservation(payload, 2, DateTimeOffset.UtcNow));
+        Assert.False(QueuePreResolutionPayload.TryMarkFallbackSeedReservation(payload, 2, DateTimeOffset.UtcNow));
+        Assert.Equal(2, QueuePreResolutionPayload.ReadFallbackSeedReservation(payload)!.Generation);
+
+        Assert.True(QueuePreResolutionPayload.ClearFallbackSeedReservation(payload, 2));
+        Assert.Null(QueuePreResolutionPayload.ReadFallbackSeedReservation(payload));
+        Assert.False(QueuePreResolutionPayload.ClearFallbackSeedReservation(payload, 2));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_LegacyRevisionGainsFactsFingerprintWithoutRotating()
+    {
+        var payload = new JsonObject { ["RecordingRevision"] = "rev-legacy", ["Title"] = "Song" };
+
+        var revision = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        Assert.Equal("rev-legacy", revision);
+        // A legacy row records its facts fingerprint but keeps its existing token.
+        Assert.NotNull(QueuePreResolutionPayload.ReadRecordingRevisionFacts(payload));
+        Assert.Equal("rev-legacy", QueuePreResolutionPayload.ReadRecordingRevision(payload));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_PreparationFilledIdsDoNotRotate()
+    {
+        var payload = new JsonObject { ["Title"] = "Song", ["Artist"] = "Artist" };
+        var first = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", null, "Song", "Artist", "Album", null, null));
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(resolution with { QobuzId = "123", TidalId = "456", AmazonId = "B0X" }),
+            DateTimeOffset.UtcNow);
+        var second = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        // Provider identities are preparation outputs: they sharpen flights but never rotate
+        // a frozen revision.
+        Assert.Equal(first, second);
+        Assert.Equal(first, QueuePreResolutionPayload.ReadRecordingRevision(payload));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_IsrcFilledByPreparationDoesNotRotate()
+    {
+        var payload = new JsonObject { ["Title"] = "Song", ["Artist"] = "Artist" };
+        var first = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", null, "Song", "Artist", "Album", "ISRCNEW123", null));
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(resolution with { Isrc = "ISRCNEW123" }),
+            DateTimeOffset.UtcNow);
+        var second = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_ChangedFactsRotateTheToken()
+    {
+        var payload = new JsonObject { ["Title"] = "Song", ["Artist"] = "Artist", ["DurationSeconds"] = 180 };
+        var first = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        payload["Title"] = "Renamed Song";
+        var second = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        Assert.NotEqual(first, second);
+        Assert.Equal(second, QueuePreResolutionPayload.ReadRecordingRevision(payload));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_DerivesStableTokenAndPersistsIt()
+    {
+        var payload = new JsonObject
+        {
+            ["SourceUrl"] = "https://www.deezer.com/track/4456225102",
+            ["Isrc"] = "USA2P2699533",
+            ["DeezerId"] = "4456225102"
+        };
+
+        var first = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+        var second = QueuePreResolutionPayload.EnsureRecordingRevision(payload);
+
+        Assert.False(string.IsNullOrWhiteSpace(first));
+        Assert.Equal(first, second);
+        Assert.Equal(first, QueuePreResolutionPayload.ReadRecordingRevision(payload));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_DiffersForADifferentRecording()
+    {
+        var a = new JsonObject { ["Isrc"] = "USA2P2699533", ["DeezerId"] = "4456225102" };
+        var b = new JsonObject { ["Isrc"] = "QZW9K2623329", ["DeezerId"] = "4467821532" };
+
+        Assert.NotEqual(
+            QueuePreResolutionPayload.EnsureRecordingRevision(a),
+            QueuePreResolutionPayload.EnsureRecordingRevision(b));
+    }
+
+    [Fact]
+    public void EnsureRecordingRevision_DiffersBySourceAnchorWhenMetadataMatches()
+    {
+        var a = new JsonObject
+        {
+            ["Title"] = "Same", ["Artist"] = "Artist", ["DurationSeconds"] = 180, ["DeezerId"] = "111"
+        };
+        var b = new JsonObject
+        {
+            ["Title"] = "Same", ["Artist"] = "Artist", ["DurationSeconds"] = 180, ["DeezerId"] = "222"
+        };
+
+        // Identical metadata and no ISRC: the source identity still separates the recordings.
+        Assert.NotEqual(
+            QueuePreResolutionPayload.EnsureRecordingRevision(a),
+            QueuePreResolutionPayload.EnsureRecordingRevision(b));
+    }
+
+    [Fact]
+    public void ApplyMatrixPreparation_WritesValidatedIdentityAndStageWithoutTouchingResolution()
+    {
+        var now = DateTimeOffset.Parse("2026-12-20T08:00:00Z");
+        var payload = new JsonObject
+        {
+            ["RecordingRevision"] = "rev-1",
+            ["ResolutionStatus"] = "pending",
+            ["SpotifyId"] = "1XkM4rDtS1Jd5ZYFYRndAI",
+            ["DisplayCoverUrl"] = "https://cdn.example/owned.jpg"
+        };
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/2236149137", "Natamani", "Mb Dogg", "Akili yangu",
+            "QZHN82398772", 235000))
+            with { QobuzId = "999", AppleId = "apple-1", TidalId = "777", AmazonId = "B0TEST1234" };
+
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(
+                resolution,
+                [new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.Resolved)],
+                QueuePreResolutionPayload.OriginalPassComplete),
+            now);
+
+        Assert.Equal("1XkM4rDtS1Jd5ZYFYRndAI", payload["SpotifyId"]?.ToString());
+        Assert.Equal("999", payload["QobuzId"]?.ToString());
+        Assert.Equal("apple-1", payload["AppleId"]?.ToString());
+        Assert.Equal("777", payload["TidalId"]?.ToString());
+        Assert.Equal("B0TEST1234", payload["AmazonId"]?.ToString());
+        Assert.Equal(QueuePreResolutionPayload.OriginalPassComplete, QueuePreResolutionPayload.ReadPreparationStage(payload));
+        Assert.Equal(now, QueuePreResolutionPayload.ReadPreparationUpdatedAt(payload));
+        // Resolution status and artwork ownership belong to other writers.
+        Assert.Equal("pending", payload["ResolutionStatus"]?.ToString());
+        Assert.Equal("https://cdn.example/owned.jpg", payload["DisplayCoverUrl"]?.ToString());
+    }
+
+    [Fact]
+    public void ApplyMatrixPreparation_NeverDowngradesResolvedOutcomeOrRegressesStage()
+    {
+        var now = DateTimeOffset.Parse("2026-12-20T08:00:00Z");
+        var payload = new JsonObject
+        {
+            ["RecordingRevision"] = "rev-2",
+            ["MatrixOutcomes"] = new JsonArray(new JsonObject
+            {
+                ["Platform"] = "qobuz",
+                ["Status"] = MatrixPlatformOutcome.Resolved
+            }),
+            ["IdentityPreparationStage"] = QueuePreResolutionPayload.MetadataRecoveryComplete
+        };
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", null, "Song", "Artist", "Album", null, 180000)) with { QobuzId = "123" };
+
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(
+                resolution,
+                [new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.CompletedEmpty)],
+                QueuePreResolutionPayload.OriginalPassComplete),
+            now);
+
+        Assert.Equal(MatrixPlatformOutcome.Resolved,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "qobuz")!.Status);
+        Assert.Equal(QueuePreResolutionPayload.MetadataRecoveryComplete,
+            QueuePreResolutionPayload.ReadPreparationStage(payload));
+    }
+
+    [Fact]
+    public void ApplyMatrixPreparation_NeverAttachesAnotherTidalsQualityFacts()
+    {
+        var now = DateTimeOffset.Parse("2026-12-20T08:00:00Z");
+        var payload = new JsonObject
+        {
+            ["TidalId"] = "111",
+            ["TidalAudioQuality"] = "LOSSLESS",
+            ["TidalMediaTags"] = new JsonArray("DOLBY_ATMOS")
+        };
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", null, "Song", "Artist", "Album", "ISRC", 180000))
+            with
+            {
+                TidalId = "222",
+                TidalAudioQuality = "HI_RES",
+                TidalMediaTags = ["HIRES_LOSSLESS"]
+            };
+
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(resolution),
+            now);
+
+        // The saved Tidal recording wins the merge, so the other recording's facts must not
+        // be attached to it.
+        Assert.Equal("111", payload["TidalId"]?.ToString());
+        Assert.Equal("LOSSLESS", payload["TidalAudioQuality"]?.ToString());
+        Assert.Equal("DOLBY_ATMOS", payload["TidalMediaTags"]!.AsArray()[0]!.ToString());
+    }
+
+    [Fact]
+    public void ApplyMatrixPreparation_OperationalFailureNeverErasesConclusiveEvidence()
+    {
+        var now = DateTimeOffset.Parse("2026-12-20T08:00:00Z");
+        var payload = new JsonObject
+        {
+            ["MatrixOutcomes"] = new JsonArray(
+                new JsonObject { ["Platform"] = "qobuz", ["Status"] = MatrixPlatformOutcome.CompletedEmpty },
+                new JsonObject { ["Platform"] = "tidal", ["Status"] = MatrixPlatformOutcome.Resolved },
+                new JsonObject { ["Platform"] = "amazon", ["Status"] = MatrixPlatformOutcome.CompletedQualityUnavailable })
+        };
+        var resolution = TrackIdentityResolution.Empty(new TrackIdentityResolutionRequest(
+            "deezer", null, "Song", "Artist", "Album", "ISRC", 180000));
+
+        QueuePreResolutionPayload.ApplyMatrixPreparation(
+            payload,
+            new MatrixPreparationProgress(
+                resolution,
+                [
+                    new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.Failed, "provider_timeout"),
+                    new MatrixPlatformOutcome("tidal", MatrixPlatformOutcome.Failed, "provider_timeout"),
+                    new MatrixPlatformOutcome("amazon", MatrixPlatformOutcome.Unknown),
+                    new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.Failed, "provider_timeout")
+                ]),
+            now);
+
+        Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "qobuz")!.Status);
+        Assert.Equal(MatrixPlatformOutcome.Resolved,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "tidal")!.Status);
+        Assert.Equal(MatrixPlatformOutcome.CompletedQualityUnavailable,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "amazon")!.Status);
+        // A platform with no prior evidence still records the operational failure.
+        Assert.Equal(MatrixPlatformOutcome.Failed,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "deezer")!.Status);
+    }
+
+    [Fact]
+    public void ReadPreparationStage_IsEmptyForLegacyPayloadsWithoutErasingEvidence()
+    {
+        var payload = new JsonObject
+        {
+            ["ResolutionStatus"] = "resolved",
+            ["QobuzId"] = "123",
+            ["MatrixOutcomes"] = new JsonArray(new JsonObject { ["Platform"] = "qobuz", ["Status"] = "resolved" })
+        };
+
+        Assert.Null(QueuePreResolutionPayload.ReadPreparationStage(payload));
+        Assert.Single(QueuePreResolutionPayload.ReadMatrixOutcomes(payload));
+        Assert.Equal("123", payload["QobuzId"]?.ToString());
     }
 
     [Fact]

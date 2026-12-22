@@ -582,6 +582,144 @@ public sealed class FallbackFailureClassificationGuardrailTest
         => Assert.False(FallbackFailureClassifier.IsConclusiveAbsenceClass(errorClass));
 
     [Theory]
+    [InlineData(false, true, true, true, true, false)] // live switch off
+    [InlineData(true, false, true, true, true, false)] // metadata recovery incomplete
+    [InlineData(true, true, false, true, true, false)] // retry budget (generation 0)
+    [InlineData(true, true, true, false, true, false)] // seed already consumed
+    [InlineData(true, true, true, true, false, false)] // plan not conclusively exhausted
+    [InlineData(true, true, true, true, true, true)] // every condition holds
+    public void AlternativeReleaseSearchRequiresEveryCondition(
+        bool switchEnabled,
+        bool recoveryComplete,
+        bool retryBudget,
+        bool seedUnconsumed,
+        bool planConclusive,
+        bool expected)
+    {
+        var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+        var generation = retryBudget ? 2 : 0;
+        var history = new List<FallbackAttempt>
+        {
+            planConclusive
+                ? new("step-0", "skipped", "unavailable", "Confirmed missing recording", Generation: generation)
+                : new("step-0", "skipped", "provider_timeout", "qobuz provider timed out", Generation: generation)
+        };
+
+        var authorized = FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+            new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+                FallbackSearchEnabled: switchEnabled,
+                Plan: plan,
+                History: history,
+                Snapshot: null,
+                CurrentGeneration: generation,
+                MultiQualityAtmosSecondary: false,
+                ContentType: "stereo",
+                QualityBucket: null,
+                MetadataRecoveryComplete: recoveryComplete,
+                RetryAttemptCount: 2,
+                MaxRetries: 3,
+                SeedAlreadyConsumed: !seedUnconsumed));
+
+        Assert.Equal(expected, authorized);
+    }
+
+    [Fact]
+    public void DeferredAtmosPathKeepsItsAuthorizationBehavior()
+    {
+        var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+        var history = new List<FallbackAttempt>
+        {
+            new("step-0", "skipped", "unavailable", "Confirmed missing recording", Generation: 2)
+        };
+        var atmos = new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+            FallbackSearchEnabled: true,
+            Plan: plan,
+            History: history,
+            Snapshot: null,
+            CurrentGeneration: 2,
+            MultiQualityAtmosSecondary: true,
+            ContentType: "atmos",
+            QualityBucket: null,
+            MetadataRecoveryComplete: false,
+            RetryAttemptCount: 0,
+            MaxRetries: 3,
+            SeedAlreadyConsumed: false,
+            RequireIdentityRecovery: false);
+
+        // Atmos is deferred: the identity-recovery prerequisites do not change its behavior.
+        Assert.True(FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(atmos));
+        // The same evidence on the primary path requires recovery evidence and an attempt.
+        Assert.False(FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+            atmos with
+            {
+                MultiQualityAtmosSecondary = false,
+                ContentType = "stereo",
+                RequireIdentityRecovery = true
+            }));
+    }
+
+    [Theory]
+    [InlineData("provider_timeout")]
+    [InlineData("provider_transient")]
+    [InlineData("authentication_required")]
+    [InlineData("catalog_lookup_failed")]
+    [InlineData("identity_unresolved")]
+    public void OperationalFailuresNeverAuthorizeAlternativeReleaseSearchEvenAtRetryTwo(string errorClass)
+    {
+        // API 500/503, 429, timeout, unverified/expired session, cancellation, an ambiguous
+        // 404 and partial results all classify into these non-conclusive families.
+        var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "7", [], "isrc") };
+        var history = new List<FallbackAttempt>
+        {
+            new("step-0", "skipped", errorClass, "operational failure", Generation: 2)
+        };
+
+        Assert.False(FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+            new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+                FallbackSearchEnabled: true,
+                Plan: plan,
+                History: history,
+                Snapshot: null,
+                CurrentGeneration: 2,
+                MultiQualityAtmosSecondary: false,
+                ContentType: "stereo",
+                QualityBucket: null,
+                MetadataRecoveryComplete: true,
+                RetryAttemptCount: 2,
+                MaxRetries: 3,
+                SeedAlreadyConsumed: false)));
+    }
+
+    [Fact]
+    public void UnansweredHigherPriorityStepNeverAuthorizesAlternativeReleaseSearch()
+    {
+        var plan = new List<FallbackPlanStep>
+        {
+            new("step-0", "qobuz", "7", [], "isrc"),
+            new("step-1", "tidal", "HI_RES", [], "isrc")
+        };
+        var history = new List<FallbackAttempt>
+        {
+            new("step-1", "skipped", "unavailable", "Confirmed missing recording", Generation: 2)
+        };
+
+        Assert.False(FallbackFailureClassifier.IsAlternativeReleaseSearchAuthorized(
+            new FallbackFailureClassifier.AlternativeReleaseAuthorization(
+                FallbackSearchEnabled: true,
+                Plan: plan,
+                History: history,
+                Snapshot: null,
+                CurrentGeneration: 2,
+                MultiQualityAtmosSecondary: false,
+                ContentType: "stereo",
+                QualityBucket: null,
+                MetadataRecoveryComplete: true,
+                RetryAttemptCount: 2,
+                MaxRetries: 3,
+                SeedAlreadyConsumed: false)));
+    }
+
+    [Theory]
     [InlineData("unavailable")]
     [InlineData("quality_below_requested")]
     [InlineData("catalog_quality_below_requested")]

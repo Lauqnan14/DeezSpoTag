@@ -510,6 +510,10 @@ public partial class Program
         services.AddRazorPages();
         services.AddSingleton<DeezSpoTag.Web.Services.MediaServerLibraryPinUnlockService>();
         services.AddHttpClient(Options.DefaultName, client => client.Timeout = TimeSpan.FromSeconds(20));
+        // TEMPORARY INVESTIGATION DIAGNOSTIC (not for commit): inert unless DEEZSPOTAG_HTTP_TRACE is set.
+        services.ConfigureAll<Microsoft.Extensions.Http.HttpClientFactoryOptions>(options =>
+            options.HttpMessageHandlerBuilderActions.Add(builder =>
+                builder.AdditionalHandlers.Add(new DeezSpoTag.Web.Services.ProviderRequestTraceHandler())));
         // Cover-art proxy for allow-listed image CDNs. Redirects are not followed so an allowed
         // host cannot bounce the request to an internal address.
         services.AddHttpClient(Controllers.Api.ExternalImagesApiController.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(20))
@@ -808,6 +812,20 @@ public partial class Program
             services,
             StartupWorkerCategory.Deferred,
             "Post-download work queue after HTTP readiness.");
+        // One shared identity-preparation lifecycle: five-track lookahead for the queue and the
+        // injectable coordinator concurrent consumers join. It runs independently of the single
+        // audio worker and never downloads.
+        services.AddSingleton<DeezSpoTag.Web.Services.QueueIdentityPreparationService>();
+        // The injectable coordinator is the same hosted instance, so dispatch joins the
+        // background flights instead of running a competing matrix pass.
+        services.AddSingleton<DeezSpoTag.Web.Services.IQueueIdentityPreparationCoordinator>(
+            provider => provider.GetRequiredService<DeezSpoTag.Web.Services.QueueIdentityPreparationService>());
+        services.AddSingleton<DeezSpoTag.Web.Services.IQueueIdentityPreparationRequestSource,
+            DeezSpoTag.Web.Services.QueueIdentityPreparationRequestSource>();
+        AddDeferredHostedService<DeezSpoTag.Web.Services.QueueIdentityPreparationService>(
+            services,
+            StartupWorkerCategory.Deferred,
+            "Queue identity preparation after HTTP readiness.");
     }
 
     static void ConfigureIdentityServices(IServiceCollection services, string identityConnectionString)

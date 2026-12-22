@@ -15,6 +15,9 @@ public sealed record FallbackSeedMappedCandidate(
     string StepId,
     string? Quality);
 
+/// <summary>A durable alternate-release search claim for one retry generation.</summary>
+public sealed record FallbackSeedReservationMarker(int Generation, DateTimeOffset ClaimedAtUtc);
+
 public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
 {    public string Id { get; set; } = "";
     public string Engine { get; set; } = "";
@@ -157,6 +160,17 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     /// diagnosis while the current walk records and decides from its own generation only.
     /// </summary>
     public int RetryGeneration { get; set; }
+    /// <summary>
+    /// Semantic identity-preparation stage persisted with this payload ("original-complete",
+    /// "metadata-recovery-complete"). Separate from the operational <see cref="RetryGeneration"/>.
+    /// </summary>
+    public string IdentityPreparationStage { get; set; } = "";
+    /// <summary>
+    /// Atomic claim that one consumer is searching an alternate release for
+    /// <see cref="RetryGeneration"/>; written before the search and released on an
+    /// operational failure, so a duplicate search cannot be dispatched concurrently.
+    /// </summary>
+    public FallbackSeedReservationMarker? FallbackSeedReservation { get; set; }
     public string ResolutionStatus { get; set; } = "";
     public DateTimeOffset? ResolvedAtUtc { get; set; }
     public string ResolvedEngine { get; set; } = "";
@@ -343,6 +357,7 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
             ["sourceSettingsSnapshot"] = SourceSettingsSnapshot,
             ["multiQualityAtmosSecondary"] = MultiQualityAtmosSecondary,
             ["resolutionStatus"] = ResolutionStatus,
+            ["IdentityPreparationStage"] = IdentityPreparationStage,
             ["resolvedAtUtc"] = ResolvedAtUtc,
             ["resolvedEngine"] = ResolvedEngine,
             ["resolvedSourceUrl"] = ResolvedSourceUrl,

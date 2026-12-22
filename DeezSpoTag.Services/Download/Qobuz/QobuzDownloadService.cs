@@ -129,9 +129,14 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
             () => _apiClient, zarzSessions, zarzOptionsResolver,
-            (stage, elapsedMs, succeeded) => _logger.LogInformation(
-                "Qobuz acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
-                stage, elapsedMs, succeeded));
+            (stage, elapsedMs, succeeded) =>
+            {
+                _logger.LogInformation(
+                    "Qobuz acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
+                    stage, elapsedMs, succeeded);
+                DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Record(
+                    "acquisition_" + stage, elapsedMs);
+            });
     }
 
     public async Task<string> DownloadByUrlAsync(QobuzDownloadRequest request, CancellationToken cancellationToken)

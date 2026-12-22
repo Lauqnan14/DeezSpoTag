@@ -18,6 +18,7 @@ using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Queue;
@@ -794,6 +795,499 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         }
     };
 
+    /// <summary>
+    /// Connected primary-path proof: a queued row with a saved plan but no current-step ID is
+    /// prepared durably by the real shared preparation service, then the real queue worker
+    /// acquires it through the provider handler into a physical finalized file, and a fresh
+    /// repository reopen keeps the completed row and its file.
+    /// </summary>
+    /// <summary>
+    /// All ten acceptance-dataset tracks go through the real admission persistence primitives
+    /// regardless of library-duplicate state: supplied IDs persist with case, blank IDs stay
+    /// unresolved, and the ISRC is stored per row.
+    /// </summary>
+    [Fact]
+    public async Task TenTrackDataset_AdmittedThroughRealPrimitivesKeepsSeeds()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "dataset-admission-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        try
+        {
+            using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+                root, Path.Join(root, "library"));
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            settings.SaveSettings(current);
+
+            var intentService = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetIntentServiceField(intentService, "_settingsService", settings);
+            SetIntentServiceField(intentService, "_queueRepository", queue);
+            SetIntentServiceField(intentService, "_logger", NullLogger<DownloadIntentService>.Instance);
+
+            var engineSettings = new DeezSpoTagSettings { Service = "custom" };
+            engineSettings.DownloadEngineOrder.Enabled = true;
+            foreach (var engine in engineSettings.DownloadEngineOrder.Engines)
+            {
+                engine.Enabled = engine.Engine is "qobuz" or "amazon";
+                foreach (var quality in engine.Qualities)
+                {
+                    quality.Enabled = true;
+                }
+            }
+
+            var buildContext = typeof(DownloadIntentService)
+                .GetMethod("BuildEnqueueItemContext", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(QobuzQueueItem));
+            var insert = typeof(DownloadIntentService)
+                .GetMethod("InsertQueueItemAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(QobuzQueueItem));
+
+            var admitted = 0;
+            foreach (var (index, track) in DatasetTracks().Select((track, index) => (index, track)))
+            {
+                var payload = (QobuzQueueItem)BuildPayload("qobuz", $"dataset-{index:D2}", "0");
+                payload.QobuzId = track.QobuzId ?? string.Empty;
+                payload.TidalId = track.TidalId ?? string.Empty;
+                payload.AmazonId = track.AmazonId ?? string.Empty;
+                payload.SpotifyId = track.SpotifyId;
+                payload.DeezerId = track.DeezerId;
+                payload.Isrc = track.Isrc;
+                payload.Title = track.Title;
+                payload.Artist = track.Artist;
+                payload.ResolutionStatus = "pending";
+                payload.FallbackPlan =
+                [
+                    new("step-0", "qobuz", "6", [], "isrc")
+                ];
+
+                var context = buildContext.Invoke(intentService, [payload, null, false, null, engineSettings])!;
+                await (Task)insert.Invoke(intentService, [payload, context, "queued", CancellationToken.None])!;
+                admitted++;
+            }
+
+            Assert.Equal(10, admitted);
+            var stored = await queue.GetTasksAsync();
+            var datasetRows = stored.Where(row => row.QueueUuid.StartsWith("dataset-", StringComparison.Ordinal)).ToList();
+            Assert.Equal(10, datasetRows.Count);
+            foreach (var (index, track) in DatasetTracks().Select((track, index) => (index, track)))
+            {
+                var row = datasetRows.Single(row => row.QueueUuid == $"dataset-{index:D2}");
+                var payload = JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!;
+                // Supplied IDs persist exactly (case preserved); blanks stay unresolved.
+                Assert.Equal(track.SpotifyId, payload.SpotifyId);
+                Assert.Equal(track.DeezerId, payload.DeezerId);
+                Assert.Equal(track.QobuzId ?? string.Empty, payload.QobuzId);
+                Assert.Equal(track.TidalId ?? string.Empty, payload.TidalId);
+                Assert.Equal(track.AmazonId ?? string.Empty, payload.AmazonId);
+                Assert.Equal(track.Isrc, row.Isrc);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static (string Title, string Artist, string Isrc, string? SpotifyId, string? DeezerId, string? QobuzId, string? TidalId, string? AmazonId)[] DatasetTracks() =>
+    [
+        ("Natamani", "Mb Dogg, Dunga, Enika", "QZHN82398772", "1XkM4rDtS1Jd5ZYFYRndAI", "2236149137", null, null, null),
+        ("Tena", "Darassa, Marioo, Harmonize", "ZA56E2641472", "6EUuuSXbWg7BSsciqvWb8G", "4386610211", null, null, null),
+        ("Si Ni Mbegu", "Sailors 254", "USA2P2699533", "3222ZMAYBORbIrPBhc5uoT", "4456225102", null, null, null),
+        ("Common Mwananchi", "4Mr Frank White", "QT6EB2521562", "2GOD89bRWHJspmzgLze4CK", "3653028312", null, null, null),
+        ("Nimekumiss", "Malkia Karen, Rayvanny", "QZW9K2623329", "1p87oXWjYkmr9keh8s9aI3", "4467821532", null, null, null),
+        ("KANAIRO", "Matata", "QTAJG2639832", "6HtmJJTLBprPhsWrEpCKUD", "4466969692", "474717409", "586413275", "B0HVD36X5H"),
+        ("Nyanyaburi", "Winyo", "GBF9G2600002", "5Nkr2K5i8CmwJcKIRGQzy4", "4480020502", "476347074", "588022946", "B0HW8PHCBJ"),
+        ("Kagawa", "Alikiba", "ZA40S2601567", "6j0yDYJoo9sdTwPJGLsIiu", "4450291131", "472167201", "583926849", "B0HTFDV7X7"),
+        ("IZO", "Mbosso, Lava Lava, S2kizzy, Mfana Kah Gogo, Chino Kidd, Deestar ZA", "USA2P2702163", "4yXTXLRObQ6pN95HRQ1OK0", "4478041582", "476077736", "587757851", "B0HW4KTRTS"),
+        ("No Wahala", "Lony Bway", "QZW9K2618786", "5a7lHkiJ1WsJT3wmtNsIKA", "4464493702", "474177440", "586074262", "B0HV7SCXWG")
+    ];
+
+    /// <summary>
+    /// Connected causal proof through the real admission primitives: a row admitted with a
+    /// Spotify/Deezer seed and an unresolved Qobuz current step is resolved by the real shared
+    /// preparation flight (Qobuz answered while the unrelated Amazon lookup stays blocked),
+    /// then the real queue worker acquires it into a physical file. Exactly one Qobuz lookup
+    /// serves admission, preparation and the worker; Amazon is never searched.
+    /// </summary>
+    [Fact]
+    public async Task AdmittedSeedRow_DispatchesThroughSharedPreparationWhileUnrelatedCatalogIsBlocked()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "causal-admission-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        try
+        {
+            using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+                root, Path.Join(root, "library"));
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            current.EmbedMaxQualityCover = false;
+            var tags = current.Tags ?? new TagSettings();
+            tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+            current.Tags = tags;
+            current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+            current.SaveLyrics = false;
+            current.SyncedLyrics = false;
+            current.LrcType = string.Empty;
+            settings.SaveSettings(current);
+
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+
+            const string preparedId = "777001";
+            var id = "causal-qobuz";
+            var payload = (QobuzQueueItem)BuildPayload("qobuz", id, "0");
+            payload.QobuzId = string.Empty;
+            payload.SpotifyId = "6EUuuSXbWg7BSsciqvWb8G";
+            payload.DeezerId = "4386610211";
+            // The fixture is a 1-second sine wave: the delivered-audio validator compares the
+            // recording's expected duration, so the seed must match the fixture.
+            payload.DurationSeconds = 1;
+            payload.ResolutionStatus = "pending";
+            payload.FallbackPlan =
+            [
+                new("step-0", "qobuz", "6", [], "isrc"),
+                new("step-1", "amazon", "HD_FLAC", [], "asin")
+            ];
+            payload.FallbackHistory = [];
+            payload.RetryGeneration = 0;
+
+            // Real admission persistence: the context + insert the enqueue path runs.
+            var intentService = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            var resolver = new SeedThenBlockedResolver(preparedId);
+            var engineSettings = new DeezSpoTagSettings { Service = "custom" };
+            engineSettings.DownloadEngineOrder.Enabled = true;
+            foreach (var engine in engineSettings.DownloadEngineOrder.Engines)
+            {
+                engine.Enabled = engine.Engine is "qobuz" or "amazon";
+                foreach (var quality in engine.Qualities)
+                {
+                    quality.Enabled = true;
+                }
+            }
+
+            var configuration = harness.Configuration;
+            SetIntentServiceField(intentService, "_settingsService", settings);
+            SetIntentServiceField(intentService, "_queueRepository", queue);
+            SetIntentServiceField(intentService, "_trackIdentityResolver", resolver);
+            SetIntentServiceField(intentService, "_logger", NullLogger<DownloadIntentService>.Instance);
+
+            var buildContext = typeof(DownloadIntentService)
+                .GetMethod("BuildEnqueueItemContext", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(QobuzQueueItem));
+            var context = buildContext.Invoke(intentService, [payload, null, false, null, engineSettings])!;
+            var insert = typeof(DownloadIntentService)
+                .GetMethod("InsertQueueItemAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(QobuzQueueItem));
+            await (Task)insert.Invoke(intentService, [payload, context, "queued", CancellationToken.None])!;
+
+            var admitted = await queue.GetByUuidAsync(id)!;
+            Assert.NotNull(admitted);
+            var admittedPayload = JsonSerializer.Deserialize<QobuzQueueItem>(admitted!.PayloadJson!)!;
+            // Admission seeds: supplied IDs preserved (case included), unresolved stays blank.
+            Assert.Equal("6EUuuSXbWg7BSsciqvWb8G", admittedPayload.SpotifyId);
+            Assert.Equal("4386610211", admittedPayload.DeezerId);
+            Assert.Equal(string.Empty, admittedPayload.QobuzId);
+
+            // Real shared preparation owns the row's resolution.
+            var preparation = new QueueIdentityPreparationService(
+                queue,
+                settings,
+                new DownloadQueueWakeSignal(),
+                new OpenExecutionGate(),
+                resolver,
+                new QueueIdentityPreparationRequestSource(),
+                NullLogger<QueueIdentityPreparationService>.Instance);
+            SetIntentServiceField(intentService, "_preparationCoordinator", preparation);
+            await preparation.StartAsync(CancellationToken.None);
+            try
+            {
+                // The real saved-plan dispatch: joins the shared flight for the current step.
+                var savedPlanMethod = typeof(DownloadIntentService).GetMethod(
+                    "ResolveQueuedPayloadFromSavedPlanAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var savedPlan = payload.FallbackPlan.ToList();
+                var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)savedPlanMethod.Invoke(
+                    intentService,
+                    [admitted, CreateCausalIntent(), QueuePreResolutionPayload.ParseOrEmpty(admitted.PayloadJson), savedPlan, CancellationToken.None])!;
+
+                Assert.Equal("qobuz", result.Engine);
+                Assert.Contains(preparedId, result.SourceUrl, StringComparison.Ordinal);
+                // Causal: Qobuz was dispatched while the unrelated Amazon lookup was still
+                // held in flight (attempted once, never answered).
+                Assert.Equal(1, resolver.AmazonCallCount);
+                Assert.False(resolver.AmazonReleased);
+                Assert.True(resolver.QobuzCallCount == 1,
+                    $"qobuz lookups={resolver.QobuzCallCount} calls={resolver.CallsDescription}");
+                var resolvedRow = await queue.GetByUuidAsync(id)!;
+                Assert.Equal(preparedId, JsonSerializer.Deserialize<QobuzQueueItem>(resolvedRow!.PayloadJson!)!.QobuzId);
+            }
+            finally
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await preparation.StopAsync(deadline.Token);
+                preparation.Dispose();
+            }
+
+            // The queue background service persists the saved-plan result before dispatching;
+            // mirror that exact persist so the worker receives the resolved row as in production.
+            var resolvedPayloadItem = JsonSerializer.Deserialize<QobuzQueueItem>(
+                (await queue.GetByUuidAsync(id))!.PayloadJson!)!;
+            resolvedPayloadItem.ResolutionStatus = QueuePreResolutionPayload.Resolved;
+            resolvedPayloadItem.ResolvedEngine = "qobuz";
+            resolvedPayloadItem.ResolvedSourceUrl = $"https://play.qobuz.com/track/{preparedId}";
+            resolvedPayloadItem.ResolvedQuality = "6";
+            resolvedPayloadItem.QobuzResolutionSource = "provider";
+            resolvedPayloadItem.QobuzRequestedQuality = "6";
+            resolvedPayloadItem.QobuzResolvedQuality = "6";
+            await queue.UpdatePayloadAndEngineAsync(
+                id, "qobuz", JsonSerializer.Serialize(resolvedPayloadItem), CancellationToken.None);
+
+            // Real worker acquires the resolved row into a physical file.
+            var services = CreateServices(queue, settings, root);
+            // The shared fixture coordinator is uninitialized; this test reaches its failure
+            // walk (a real acquisition failure advances the saved plan), so give it the real
+            // settings/queue/activity collaborators it needs.
+            var coordinator = services.GetRequiredService<EngineFallbackCoordinator>();
+            typeof(EngineFallbackCoordinator)
+                .GetField("_settingsService", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, settings);
+            typeof(EngineFallbackCoordinator)
+                .GetField("_queueRepository", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, queue);
+            typeof(EngineFallbackCoordinator)
+                .GetField("_activityLog", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, new NullActivityLogWriter());
+            typeof(EngineFallbackCoordinator)
+                .GetField("_notifications", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, new DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink());
+            typeof(EngineFallbackCoordinator)
+                .GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, NullLogger<EngineFallbackCoordinator>.Instance);
+            var counts = new AcquisitionCounts();
+            var qobuz = await CreateQobuzServiceAsync(root, mediaBytes, counts);
+            var qobuzLog = new CapturingLogger<QobuzEngineProcessor>();
+            IQueueEngineProcessor processor = new QobuzEngineProcessor(services, qobuz, qobuzLog);
+            var processorServices = new ServiceCollection().AddSingleton(processor).BuildServiceProvider();
+            var appLog = new CapturingLogger<DeezSpoTagApp>();
+            var app = new DeezSpoTagApp(appLog,
+                new DeezSpoTagApp.Dependencies(settings, new DeezSpoTagListener(),
+                    services.GetRequiredService<DownloadRetryScheduler>(), queue,
+                    services.GetRequiredService<DownloadCancellationRegistry>(), new OpenExecutionGate()),
+                processorServices);
+            await app.ProcessQueueItemAsync((await queue.GetByUuidAsync(id))!, CancellationToken.None);
+
+            var completed = (await queue.GetByUuidAsync(id))!;
+            Assert.True(completed.Status == "completed",
+                $"status={completed.Status} error={completed.Error} logs=[app:{appLog.Messages} processor:{qobuzLog.Messages}]");
+            var filePath = ReadFilePath(completed.PayloadJson);
+            Assert.True(IOFile.Exists(filePath));
+            Assert.Equal(mediaBytes.Length, new FileInfo(filePath).Length);
+            // Consolidation: admission, preparation and the worker shared one Qobuz lookup;
+            // the unrelated Amazon lookup was attempted once and never answered.
+            Assert.Equal(1, resolver.QobuzCallCount);
+            Assert.Equal(1, resolver.AmazonCallCount);
+            Assert.False(resolver.AmazonReleased);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static DownloadIntent CreateCausalIntent() => new()
+    {
+        SourceService = "spotify",
+        SourceUrl = string.Empty,
+        SpotifyId = "6EUuuSXbWg7BSsciqvWb8G",
+        DeezerId = "4386610211",
+        Title = "Tena",
+        Artist = "Darassa, Marioo, Harmonize",
+        Album = "Tena",
+        Isrc = "ZA56E2641472",
+        DurationMs = 1000,
+        Quality = "6",
+        PreferredEngine = "qobuz"
+    };
+
+    private static void SetIntentServiceField(DownloadIntentService service, string name, object value)
+        => typeof(DownloadIntentService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, value);
+
+    /// <summary>Qobuz resolves immediately; Amazon stays blocked until released.</summary>
+    private sealed class SeedThenBlockedResolver(string qobuzId) : ITrackIdentityResolver
+    {
+        private readonly TaskCompletionSource<bool> _amazonGate =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _qobuzCalls;
+        private int _amazonCalls;
+        private readonly List<string> _calls = [];
+
+        public int QobuzCallCount => _qobuzCalls;
+        public int AmazonCallCount => _amazonCalls;
+        public bool AmazonReleased => _amazonGate.Task.IsCompleted;
+        public string CallsDescription => string.Join(" | ", _calls);
+
+        public void ReleaseAmazon() => _amazonGate.TrySetResult(true);
+
+        public async Task<TrackIdentityResolution> ResolveAsync(
+            TrackIdentityResolutionRequest request,
+            CancellationToken cancellationToken)
+        {
+            lock (_calls)
+            {
+                _calls.Add("[" + string.Join(",", request.TargetPlatforms ?? []) + "]");
+            }
+
+            foreach (var target in request.TargetPlatforms ?? [])
+            {
+                if (string.Equals(target, "amazon", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref _amazonCalls);
+                    await _amazonGate.Task.WaitAsync(cancellationToken);
+                }
+                else if (string.Equals(target, "qobuz", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref _qobuzCalls);
+                }
+            }
+
+            var resolution = TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = qobuzId,
+                QobuzUrl = $"https://play.qobuz.com/track/{qobuzId}",
+                SpotifyId = request.SpotifyId,
+                DeezerId = request.DeezerId,
+                Isrc = request.Isrc,
+                Candidates =
+                [
+                    new PlatformIdentityCandidate(
+                        "qobuz", qobuzId, $"https://play.qobuz.com/track/{qobuzId}", "qobuz-native", true)
+                ]
+            };
+            return resolution;
+        }
+    }
+
+    [Fact]
+    public async Task PreparedIdentityFlowsThroughTheRealWorkerToAPhysicalFile()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "prep-worker-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Reset();
+        try
+        {
+            using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+                root, Path.Join(root, "library"));
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            current.EmbedMaxQualityCover = false;
+            var tags = current.Tags ?? new TagSettings();
+            tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+            current.Tags = tags;
+            current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+            current.SaveLyrics = false;
+            current.SyncedLyrics = false;
+            current.LrcType = string.Empty;
+            settings.SaveSettings(current);
+
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+
+            const string preparedId = "777001";
+            var id = "prepared-qobuz";
+            var payload = (QobuzQueueItem)BuildPayload("qobuz", id, "0");
+            payload.QobuzId = string.Empty;
+            payload.ResolutionStatus = "pending";
+            payload.FallbackPlan = [new("step-0", "qobuz", "6", [], "isrc")];
+            payload.FallbackHistory = [];
+            payload.RetryGeneration = 0;
+            await SeedRowAsync(queue, "qobuz", id, "queued", JsonSerializer.Serialize(payload), unverified: false);
+
+            // Real preparation: window planner, request adapter, resolver callback and the
+            // transactional identity merge into the queue row.
+            var resolver = new PreparedQobuzIdentityResolver(preparedId);
+            var preparation = new QueueIdentityPreparationService(
+                queue,
+                settings,
+                new DownloadQueueWakeSignal(),
+                new OpenExecutionGate(),
+                resolver,
+                new QueueIdentityPreparationRequestSource(),
+                NullLogger<QueueIdentityPreparationService>.Instance);
+            await preparation.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitUntilAsync(
+                    async () => (await queue.GetByUuidAsync(id, CancellationToken.None))!.QobuzTrackId == preparedId,
+                    "preparation to persist the validated Qobuz identity");
+            }
+            finally
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await preparation.StopAsync(deadline.Token);
+                preparation.Dispose();
+            }
+
+            // Real worker -> engine processor -> provider handler -> physical file.
+            var services = CreateServices(queue, settings, root);
+            var counts = new AcquisitionCounts();
+            var qobuz = await CreateQobuzServiceAsync(root, mediaBytes, counts);
+            IQueueEngineProcessor processor = new QobuzEngineProcessor(
+                services, qobuz, new CapturingLogger<QobuzEngineProcessor>());
+            var processorServices = new ServiceCollection().AddSingleton(processor).BuildServiceProvider();
+            var app = new DeezSpoTagApp(new CapturingLogger<DeezSpoTagApp>(),
+                new DeezSpoTagApp.Dependencies(settings, new DeezSpoTagListener(),
+                    services.GetRequiredService<DownloadRetryScheduler>(), queue,
+                    services.GetRequiredService<DownloadCancellationRegistry>(), new OpenExecutionGate()),
+                processorServices);
+
+            await app.ProcessQueueItemAsync((await queue.GetByUuidAsync(id))!, CancellationToken.None);
+
+            var completed = (await queue.GetByUuidAsync(id))!;
+            Assert.Equal("completed", completed.Status);
+            var filePath = ReadFilePath(completed.PayloadJson);
+            Assert.True(IOFile.Exists(filePath));
+            Assert.Equal(mediaBytes.Length, new FileInfo(filePath).Length);
+            Assert.Equal(1, counts.Media);
+            // The prepared identity is what the acquisition handler actually received.
+            Assert.True(
+                counts.Requests.Any(uri => uri.Contains(preparedId, StringComparison.Ordinal)),
+                "prepared ID not observed in acquisition requests: " + string.Join("\n", counts.Requests));
+            // One identity search, not a duplicate per worker pass.
+            Assert.Equal(1, resolver.CallCount);
+
+            // Stage timings were recorded end-to-end: the row's wait and the real engine's
+            // acquisition stages are observable in the shared metrics.
+            var stages = DownloadStageMetrics.Snapshot().Select(sample => sample.Stage).ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("queue_wait", stages);
+            Assert.Contains(stages, stage => stage.StartsWith("acquisition_", StringComparison.Ordinal));
+
+            var reopened = new DownloadQueueRepository(harness.Configuration,
+                NullLogger<DownloadQueueRepository>.Instance);
+            var reopenedRow = (await reopened.GetByUuidAsync(id))!;
+            Assert.Equal("completed", reopenedRow.Status);
+            Assert.True(IOFile.Exists(ReadFilePath(reopenedRow.PayloadJson)));
+        }
+        finally
+        {
+            DeezSpoTag.Services.Download.Shared.DownloadStageMetrics.Reset();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1158,6 +1652,48 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         public int Tickets;
         public int Descriptors;
         public int Media;
+        public List<string> Requests { get; } = new();
+    }
+
+    /// <summary>Answers one validated Qobuz identity and counts how many times it searched.</summary>
+    private sealed class PreparedQobuzIdentityResolver(string qobuzId) : ITrackIdentityResolver
+    {
+        private int _calls;
+
+        public int CallCount => _calls;
+
+        public Task<TrackIdentityResolution> ResolveAsync(
+            TrackIdentityResolutionRequest request,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = qobuzId,
+                QobuzUrl = $"https://play.qobuz.com/track/{qobuzId}",
+                Candidates =
+                [
+                    new PlatformIdentityCandidate(
+                        "qobuz", qobuzId, $"https://play.qobuz.com/track/{qobuzId}", "qobuz-native", true)
+                ]
+            });
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, string because, int timeoutMs = 20_000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (await condition())
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+
+        throw new TimeoutException($"Timed out waiting for {because}.");
     }
 
     private static async Task<AmazonDownloadService> CreateAmazonServiceAsync(
@@ -1217,6 +1753,9 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            counts.Requests.Add(request.RequestUri + "\n" + (request.Content is null
+                ? string.Empty
+                : request.Content.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult()));
             var path = request.RequestUri!.AbsolutePath;
             if (path.EndsWith("/tickets", StringComparison.Ordinal))
             {

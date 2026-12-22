@@ -19,6 +19,7 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("Settings Config Isolation")]
 public sealed class PublicApiUpdateServiceTest
 {
     [Fact]

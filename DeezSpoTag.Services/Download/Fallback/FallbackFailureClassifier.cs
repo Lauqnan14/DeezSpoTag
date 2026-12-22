@@ -894,6 +894,74 @@ public static class FallbackFailureClassifier
         });
     }
 
+    /// <summary>
+    /// Everything both alternative-release entry points (queued resolution and acquisition
+    /// exhaustion) must agree on before one alternate-edition search may be dispatched.
+    /// </summary>
+    public sealed record AlternativeReleaseAuthorization(
+        bool FallbackSearchEnabled,
+        IReadOnlyList<FallbackPlanStep> Plan,
+        IReadOnlyList<FallbackAttempt> History,
+        QueueSourceSettingsSnapshot? Snapshot,
+        int CurrentGeneration,
+        bool MultiQualityAtmosSecondary,
+        string? ContentType,
+        string? QualityBucket,
+        bool MetadataRecoveryComplete,
+        int RetryAttemptCount,
+        int MaxRetries,
+        bool SeedAlreadyConsumed,
+        /// <summary>
+        /// Whether the shared identity-recovery prerequisites apply. The deferred Atmos path
+        /// keeps its pre-existing authorization behavior; the primary path is strict.
+        /// </summary>
+        bool RequireIdentityRecovery = true);
+
+    /// <summary>
+    /// The single authorization rule for alternative-release (Fallback Search) discovery.
+    /// All of these must hold: the LIVE switch is enabled (read at call time, so disabling it
+    /// takes effect before any dispatch), no seed was already consumed for this permitted
+    /// stage, the bounded metadata identity-recovery stage completed, the configured retry
+    /// budget permits that stage, and the applicable original plan is conclusively exhausted
+    /// in the current generation. Operational failures, timeouts, rate limits, session
+    /// problems, cancellation, ambiguous 404s and partial/unanswered lookups never satisfy
+    /// the last condition - retry count alone never authorizes a search.
+    /// </summary>
+    public static bool IsAlternativeReleaseSearchAuthorized(AlternativeReleaseAuthorization authorization)
+    {
+        ArgumentNullException.ThrowIfNull(authorization);
+        return authorization.FallbackSearchEnabled
+               && !authorization.SeedAlreadyConsumed
+               && (!authorization.RequireIdentityRecovery
+                   || (authorization.MetadataRecoveryComplete
+                       && RetryBudgetPermitsAlternativeReleaseSearch(
+                           authorization.CurrentGeneration,
+                           authorization.RetryAttemptCount,
+                           authorization.MaxRetries)))
+               && IsPlanUnavailable(
+                   authorization.Plan,
+                   authorization.History,
+                   authorization.Snapshot,
+                   authorization.CurrentGeneration,
+                   authorization.MultiQualityAtmosSecondary,
+                   authorization.ContentType,
+                   authorization.QualityBucket);
+    }
+
+    /// <summary>
+    /// The alternative-release stage is the second retry stage: retry 1 runs metadata
+    /// recovery, retry 2 may search an alternative release. It never exceeds the user's
+    /// configured budget, and a generation without a consumed attempt is not a stage.
+    /// </summary>
+    public static bool RetryBudgetPermitsAlternativeReleaseSearch(
+        int retryGeneration,
+        int retryAttemptCount,
+        int maxRetries)
+        => maxRetries > 0
+           && retryGeneration >= 2
+           && retryAttemptCount >= 1
+           && retryAttemptCount <= maxRetries;
+
     private static bool HasUsablePlanEvidence(
         IReadOnlyList<FallbackPlanStep> plan,
         IReadOnlyList<FallbackAttempt> history)
