@@ -3346,7 +3346,7 @@ public sealed class TidalDownloadService
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 probeStopwatch.Stop();
                 probeFailure ??= ex;

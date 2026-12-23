@@ -1751,19 +1751,20 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
     private sealed class ZarzAcquisitionHandler(byte[] media, string provider, AcquisitionCounts counts)
         : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            counts.Requests.Add(request.RequestUri + "\n" + (request.Content is null
+            var requestBody = request.Content is null
                 ? string.Empty
-                : request.Content.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult()));
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            counts.Requests.Add(request.RequestUri + "\n" + requestBody);
             var path = request.RequestUri!.AbsolutePath;
             if (path.EndsWith("/tickets", StringComparison.Ordinal))
             {
                 counts.Tickets++;
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent("{\"ticket\":\"fixture-ticket\"}", Encoding.UTF8, "application/json")
-                });
+                };
             }
             if (path.EndsWith(provider == "amazon" ? "/dl/amazeamazeamaze" : "/dl/qbz", StringComparison.Ordinal))
             {
@@ -1771,18 +1772,18 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
                 var body = provider == "amazon"
                     ? "{\"audio\":{\"url\":\"https://audio.invalid/track.flac\",\"codec\":\"flac\"}}"
                     : "{\"url\":\"https://audio.invalid/track.flac\",\"bit_depth\":24,\"sampling_rate\":48000,\"quality_label\":\"6\"}";
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json")
-                });
+                };
             }
             if (request.RequestUri.Host == "audio.invalid")
             {
                 counts.Media++;
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new ByteArrayContent(media)
-                });
+                };
             }
             throw new InvalidOperationException($"Unexpected synthetic request: {request.RequestUri}");
         }
