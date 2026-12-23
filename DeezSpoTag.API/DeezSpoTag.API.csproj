@@ -12,6 +12,9 @@
   <ItemGroup>
     <PackageReference Include="Swashbuckle.AspNetCore" Version="11.0.1" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.16" />
+    <!-- Transitive via JwtBearer -> Microsoft.IdentityModel.*; 10.0.2 is affected by
+         GHSA-jhxf-6qff-p2jg (CVE-2026-128145). Fixed in 10.0.16. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

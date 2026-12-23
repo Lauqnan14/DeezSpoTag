@@ -13,7 +13,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY DeezSpoTag.Web/Tools/shazam_related/ ./
 RUN npm run build && npm test
 
-FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_SDK_VERSION}@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
+FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_SDK_VERSION}@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS build
 WORKDIR /src
 
 COPY . .
@@ -27,14 +27,14 @@ RUN --mount=type=secret,id=sixlabors_license,required=true \
 FROM docker:cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS docker-cli
 
 
-FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS youtube-proof-runtime
+FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4 AS youtube-proof-runtime
 COPY --from=youtube-node /usr/local/ /usr/local/
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates python3 make g++ pkg-config libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev && rm -rf /var/lib/apt/lists/*
 COPY scripts/setup-youtube-playback-runtime.sh /setup/setup-youtube-playback-runtime.sh
 RUN bash /setup/setup-youtube-playback-runtime.sh /opt/youtube-playback-runtime \
     && cd /opt/youtube-playback-runtime/server && npm prune --omit=dev --no-audit --no-fund
 
-FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS youtube-tools
+FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4 AS youtube-tools
 COPY --from=youtube-node /usr/local/bin/node /usr/local/bin/node
 COPY --from=youtube-proof-runtime /opt/youtube-playback-runtime /app/Tools/youtube_playback_runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg8 libgif7 librsvg2-2 && rm -rf /var/lib/apt/lists/*
@@ -49,7 +49,7 @@ RUN apt-get update -o Acquire::Retries=5 \
     && /opt/youtube-venv/bin/python3 -m pip uninstall --yes pip \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4 AS runtime
 WORKDIR /app
 ARG DEEZSPOTAG_BUILD_VERSION=dev
 ARG DEEZSPOTAG_FETCH_MODELS_DURING_BUILD=1
