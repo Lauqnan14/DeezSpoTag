@@ -465,7 +465,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(MelodayBothModeScheduling|MelodayDjIntegration|MelodayGuardrail|MelodayRatingFilter|MoodGenreIntelligence)Test$' ;;
       scripts/genre/merge_regional_taxonomy.py)
         add_tests_matching '^(GenreEra|GenreResearchGeo)Test$' ;;
-      scripts/genre/world_geography.py|scripts/genre/un-m49-*.tsv)
+      scripts/genre/world_geography.py|scripts/genre/test_world_geography.py|scripts/genre/un-m49-*.tsv)
         add_tests_matching '^GenreResearchGeoTest$' ;;
       DeezSpoTag.Web/Views/Shared/_GenreIntelligence.cshtml)
         add_tests_matching '^(GenreIntelligenceAutoTagTest|GenreVocabularySurfaceTest|GenreRegionUiGuardrailTest)$' ;;
