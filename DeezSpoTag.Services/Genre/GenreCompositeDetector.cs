@@ -120,13 +120,50 @@ public static class GenreCompositeDetector
             return false;
         }
 
+        return TryBuildReviewComponents(
+            raw, catalog, normalization, separators, skipRootWholeTermGuard: false, out components);
+    }
+
+    /// <summary>
+    /// Offers an explicitly selected taxonomy row for component review. The
+    /// selected source may itself be one recognised term ("Funk / Soul"), so
+    /// this explicit decision skips the root whole-term guard only. Recursive
+    /// components keep the atomic-aware recognition that protects R&amp;B.
+    /// </summary>
+    public static bool TrySplitTaxonomyValueForReview(
+        string? rawValue,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot? normalization,
+        IReadOnlyList<char> separators,
+        out IReadOnlyList<PersonalGenreReviewComponent> components)
+    {
+        components = [];
+        var raw = (rawValue ?? string.Empty).Trim();
+        if (raw.Length == 0)
+        {
+            return false;
+        }
+
+        return TryBuildReviewComponents(
+            raw, catalog, normalization, separators, skipRootWholeTermGuard: true, out components);
+    }
+
+    private static bool TryBuildReviewComponents(
+        string raw,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot? normalization,
+        IReadOnlyList<char> separators,
+        bool skipRootWholeTermGuard,
+        out IReadOnlyList<PersonalGenreReviewComponent> components)
+    {
+        components = [];
         var groups = BuildReviewSeparatorGroups(separators);
         if (groups.Count == 0)
         {
             return false;
         }
 
-        var pieces = SplitIntoPieces(raw, catalog, normalization, groups);
+        var pieces = SplitIntoPieces(raw, catalog, normalization, groups, skipRootWholeTermGuard);
         if (pieces.Count < 2)
         {
             return false;
@@ -243,7 +280,8 @@ public static class GenreCompositeDetector
         string raw,
         PersonalGenreCatalog catalog,
         GenreNormalizationSnapshot? normalization,
-        IReadOnlyList<char[]> groups)
+        IReadOnlyList<char[]> groups,
+        bool skipRootWholeTermGuard = false)
     {
         var pieces = new List<string>();
         var segments = GenreValueTokenizer.Tokenize(
@@ -258,10 +296,17 @@ public static class GenreCompositeDetector
                 && !value.Contains(';')
                 && GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization));
         var separatorChars = groups.SelectMany(group => group).Distinct().ToArray();
+        // The explicit-source bypass belongs to the selected source as a whole.
+        // Once the tokenizer produced several list segments, each segment is an
+        // ordinary value again: "R&B, Soul" must keep R&B atomic instead of
+        // carving its first segment into "R" and "B".
+        var skipRootGuard = skipRootWholeTermGuard && segments.Count == 1;
         foreach (var segment in segments)
         {
             var segmentPieces = new List<string>();
-            SplitAtomicAware(segment, catalog, normalization, groups, segmentPieces, depth: 0);
+            SplitAtomicAware(
+                segment, catalog, normalization, groups, segmentPieces, depth: 0,
+                skipRootGuard);
             foreach (var piece in segmentPieces)
             {
                 // A leading separator (the "&" starting a list tail such as
@@ -360,14 +405,20 @@ public static class GenreCompositeDetector
         GenreNormalizationSnapshot? normalization,
         IReadOnlyList<char[]> separatorGroups,
         List<string> output,
-        int depth)
+        int depth,
+        bool skipRootWholeTermGuard = false)
     {
         var trimmed = value.Trim();
         if (trimmed.Length == 0)
         {
             return;
         }
-        if (depth > 8 || GenreTermRecognizer.IsWholeValueRecognized(trimmed, catalog, normalization))
+        // An explicit taxonomy-row review may split a source that is itself one
+        // known term. Only the root is exempt; recursive components keep the
+        // atomic-aware recognition that protects R&B.
+        if (depth > 8
+            || (!(skipRootWholeTermGuard && depth == 0)
+                && GenreTermRecognizer.IsWholeValueRecognized(trimmed, catalog, normalization)))
         {
             output.Add(trimmed);
             return;

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
@@ -242,6 +243,61 @@ public sealed class GenreSemanticTagIoTest : IDisposable
         var values = Values(ReadBack(path), PersonalGenreTaxonKind.Genre);
         Assert.Equal(extension == ".flac" ? new[] { "Trap, Drill" } : new[] { "Trap", "Drill" }, values);
     }
+
+    // ---------------------------------------------------------------- storage list decoding
+
+    [Theory]
+    [InlineData(".mp3", ", ", "Electronic,Hip Hop,Dance", "Electronic|Hip Hop|Dance")]
+    [InlineData(".m4a", ", ", "Electronic,Hip Hop,Dance", "Electronic|Hip Hop|Dance")]
+    [InlineData(".mp3", ", ", "Trap; Drill", "Trap|Drill")]
+    [InlineData(".flac", "", "R&B, Slow Jams", "R&B, Slow Jams")]
+    [InlineData(".flac", "; ", "Electronic; Hip Hop", "Electronic|Hip Hop")]
+    [InlineData(".flac", ", ", "Electronic, Hip Hop, Dance", "Electronic|Hip Hop|Dance")]
+    public void StorageDecodingSplitsOnlyStorageSeparators(
+        string extension, string separator, string raw, string expected)
+    {
+        var actual = GenreValueTokenizer.DecodeStorageList(
+            raw, new(extension, separator, IsExactCatalogTerm));
+        Assert.Equal(expected.Split('|'), actual);
+    }
+
+    [Fact]
+    public void StorageDecodingProtectsALiteralCommaNameAloneAndInsideAList()
+    {
+        Assert.Equal(
+            new[] { "Folk, World, & Country" },
+            GenreValueTokenizer.DecodeStorageList(
+                "Folk, World, & Country", new(".mp3", ", ", IsExactCatalogTerm)));
+
+        Assert.Equal(
+            new[] { "Folk, World, & Country", "Rock" },
+            GenreValueTokenizer.DecodeStorageList(
+                "Folk, World, & Country,Rock", new(".mp3", ", ", IsExactCatalogTerm)));
+    }
+
+    [Fact]
+    public void StorageDecodingDoesNotTreatAPunctuationStrippedMatchAsALiteralName()
+    {
+        // "Country, Folk" reduces to the "Country Folk" term's key, but the
+        // stored spelling is a list, not that literal name.
+        Assert.Equal(
+            new[] { "Country", "Folk" },
+            GenreValueTokenizer.DecodeStorageList(
+                "Country, Folk", new(".mp3", ", ", IsExactCatalogTerm)));
+    }
+
+    [Fact]
+    public void StorageDecodingRetainsAmpersandAndSlashComposites()
+    {
+        Assert.Equal(
+            new[] { "R&B", "R&B/Swing", "Drum & Bass" },
+            GenreValueTokenizer.DecodeStorageList(
+                "R&B,R&B/Swing,Drum & Bass", new(".mp3", ", ", IsExactCatalogTerm)));
+    }
+
+    private static bool IsExactCatalogTerm(string value)
+        => PersonalGenreCatalog.Default.TryMatch(value, out _, out var match)
+            && string.Equals(match.MatchedValue.Trim(), value.Trim(), StringComparison.OrdinalIgnoreCase);
 
     // ---------------------------------------------------------------- PlanFields
 

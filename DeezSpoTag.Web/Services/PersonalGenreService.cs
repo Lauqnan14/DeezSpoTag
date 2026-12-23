@@ -54,6 +54,8 @@ public sealed class PersonalGenreService
     private readonly DeezSpoTag.Services.Library.ArtistLocationOverrideStore? _artistLocationOverrides;
     private readonly TaggingProfileService? _taggingProfiles;
     private readonly Action? _beforeCommitFailure;
+    private readonly Func<PersonalGenreStore.WriteScope, CancellationToken, Task>? _beforeRepairSave;
+    private readonly SemaphoreSlim _commaListRepairGate = new(1, 1);
 
     public PersonalGenreService(
         PersonalGenreStore store,
@@ -63,7 +65,8 @@ public sealed class PersonalGenreService
         ArtistLocation.ArtistLocationResolver? artistLocations = null,
         DeezSpoTag.Services.Library.ArtistLocationOverrideStore? artistLocationOverrides = null,
         TaggingProfileService? taggingProfiles = null,
-        Action? beforeCommitFailure = null)
+        Action? beforeCommitFailure = null,
+        Func<PersonalGenreStore.WriteScope, CancellationToken, Task>? beforeRepairSave = null)
     {
         _store = store;
         _repository = repository;
@@ -73,6 +76,7 @@ public sealed class PersonalGenreService
         _artistLocationOverrides = artistLocationOverrides;
         _taggingProfiles = taggingProfiles;
         _beforeCommitFailure = beforeCommitFailure;
+        _beforeRepairSave = beforeRepairSave;
     }
 
     public async Task<IReadOnlyList<PersonalGenreTaxon>> GetTaxonomyAsync(
@@ -115,26 +119,28 @@ public sealed class PersonalGenreService
     /// combined values the taxonomy still cannot settle stay pending.
     /// Best-effort bookkeeping: a failure here never fails the caller.
     /// </summary>
-    internal async Task ReconcilePendingProposalsAsync(CancellationToken cancellationToken = default)
+    internal async Task ReconcilePendingProposalsAsync(
+        CancellationToken cancellationToken = default,
+        PersonalGenreStore.WriteScope? scope = null)
     {
         try
         {
-            var pending = await _store.GetCompositeProposalsAsync("pending", cancellationToken);
+            var pending = await _store.GetCompositeProposalsAsync("pending", cancellationToken, scope);
             if (pending.Count == 0)
             {
                 return;
             }
 
-            var settings = await _store.GetSettingsAsync(cancellationToken);
+            var settings = await _store.GetSettingsAsync(cancellationToken, scope);
             var catalog = new PersonalGenreCatalog(
-                await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+                await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
             var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
             var blockedKeys = normalization.BlockList
                 .Select(GenreTagAliasNormalizer.ToLookupKey)
                 .Where(key => key.Length > 0)
                 .ToHashSet(StringComparer.Ordinal);
             var decidedKeys = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var decision in await _store.GetDecisionsAsync(cancellationToken))
+            foreach (var decision in await _store.GetDecisionsAsync(cancellationToken, scope))
             {
                 if (decision.Enabled)
                 {
@@ -172,13 +178,13 @@ public sealed class PersonalGenreService
                 if (blockedKeys.Contains(key))
                 {
                     await _store.SetCompositeProposalStatusAsync(
-                        proposal.Signature, PersonalGenreCompositeProposal.BlockedStatus, cancellationToken);
+                        proposal.Signature, PersonalGenreCompositeProposal.BlockedStatus, cancellationToken, scope);
                     continue;
                 }
 
                 if (decidedKeys.Contains(key))
                 {
-                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken, scope);
                     continue;
                 }
 
@@ -189,7 +195,7 @@ public sealed class PersonalGenreService
                 var pieces = raw.Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                 if (pieces.Length > 1 && pieces.All(piece => IsSettledPiece(piece)))
                 {
-                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken, scope);
                     continue;
                 }
 
@@ -222,7 +228,7 @@ public sealed class PersonalGenreService
                 {
                     if (writeBoth)
                     {
-                        await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                        await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken, scope);
                     }
 
                     continue;
@@ -233,7 +239,7 @@ public sealed class PersonalGenreService
                     || normalization.AliasMap.ContainsKey(key)
                     || normalization.AtomicKeys.Contains(key))
                 {
-                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken, scope);
                 }
             }
         }
@@ -316,11 +322,173 @@ public sealed class PersonalGenreService
         {
             throw new ArgumentException("This value is no longer offered for a split review.");
         }
+
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        await ApplySplitComponentDecisionsAsync(
+            settings, proposal.RawValue, sources, components, decisions, expectedRevision, scope, cancellationToken);
+
+        if (!await _store.SetCompositeProposalOutcomeAsync(
+                signature, "accepted", decisions, cancellationToken, scope))
+        {
+            return false;
+        }
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Read-only preview of an explicit normalization review for one saved
+    /// Genre/Style taxonomy row. Nothing is written: no proposal, no preference
+    /// and no taxonomy record. The returned revision is the one approval must
+    /// echo back.
+    /// </summary>
+    public async Task<PersonalGenreTaxonNormalizationReview?> GetTaxonNormalizationReviewAsync(
+        string taxonId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(taxonId))
+        {
+            return null;
+        }
+
+        // Settings and catalog must describe one revision. A save between the
+        // reads would let the preview offer components that the approval
+        // revision no longer describes, so retry a bounded number of times and
+        // then reject instead of pairing mismatched reads.
+        for (var attempt = 0; ; attempt++)
+        {
+            var (settings, revision) = await _store.GetSettingsWithRevisionAsync(cancellationToken);
+            var custom = await _store.GetCustomTaxaAsync(cancellationToken);
+            var confirmed = await _store.GetSettingsRevisionAsync(cancellationToken);
+            if (!string.Equals(revision, confirmed, StringComparison.Ordinal))
+            {
+                if (attempt < 2)
+                {
+                    continue;
+                }
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed while the review was prepared. Reload and try again.");
+            }
+
+            var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
+            if (!catalog.TryGetById(taxonId, out var source))
+            {
+                return null;
+            }
+            if (source.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+            {
+                throw new ArgumentException(
+                    "Only Genre and Style taxonomy rows can be normalized.", nameof(taxonId));
+            }
+
+            var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+            if (!GenreCompositeDetector.TrySplitTaxonomyValueForReview(
+                    source.Name, catalog, normalization, ConfiguredSeparators(settings), out var components))
+            {
+                throw new ArgumentException(
+                    $"'{source.Name}' has no separator-bearing components that can be reviewed.");
+            }
+
+            return new PersonalGenreTaxonNormalizationReview(
+                source.Id,
+                new PersonalGenreSplitReview(source.Id, source.Name, components, true),
+                revision ?? string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// Approves a taxonomy normalization review in one revision-checked write.
+    /// The saved row is the authority for source spelling, kind and components;
+    /// the caller only supplies one decision per previewed component.
+    /// </summary>
+    public async Task<bool> ApplyTaxonNormalizationAsync(
+        string taxonId,
+        IReadOnlyList<PersonalGenreComponentDecision> decisions,
+        string expectedRevision,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(taxonId))
+        {
+            return false;
+        }
+        if (decisions is null || decisions.Count == 0)
+        {
+            throw new ArgumentException("Every component needs a decision.", nameof(decisions));
+        }
+        if (string.IsNullOrWhiteSpace(expectedRevision))
+        {
+            throw new ArgumentException(
+                "A taxonomy normalization needs the revision from its preview.", nameof(expectedRevision));
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        var current = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+        if (!string.Equals(current, expectedRevision, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "Personal Genre settings changed in another tab or host. Reload before saving.");
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
+        if (!catalog.TryGetById(taxonId, out var source))
+        {
+            return false;
+        }
+        if (source.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+        {
+            throw new ArgumentException(
+                "Only Genre and Style taxonomy rows can be normalized.", nameof(taxonId));
+        }
+
+        var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+        if (!GenreCompositeDetector.TrySplitTaxonomyValueForReview(
+                source.Name, catalog, normalization, ConfiguredSeparators(settings), out var components))
+        {
+            throw new ArgumentException(
+                $"'{source.Name}' has no separator-bearing components that can be reviewed.");
+        }
+
+        await ApplySplitComponentDecisionsAsync(
+            settings, source.Name, [source.Name], components, decisions, expectedRevision, scope, cancellationToken);
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// The one validation and persistence path for an approved component review.
+    /// Flagged proposals and taxonomy rows differ only in where the source and the
+    /// components came from and in whether a proposal outcome is written by the
+    /// caller; everything that touches the vocabulary happens here.
+    /// </summary>
+    private async Task ApplySplitComponentDecisionsAsync(
+        PersonalGenreSettings settings,
+        string aggregateSource,
+        IReadOnlyList<string> sources,
+        IReadOnlyList<PersonalGenreReviewComponent> components,
+        IReadOnlyList<PersonalGenreComponentDecision> decisions,
+        string? expectedRevision,
+        PersonalGenreStore.WriteScope scope,
+        CancellationToken cancellationToken)
+    {
         if (decisions.Count != components.Count)
         {
             throw new ArgumentException("Every component needs exactly one decision.");
         }
 
+        var custom = await _store.GetCustomTaxaAsync(cancellationToken, scope);
+        var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
         var parts = new List<string>();
         var newTaxa = new List<PersonalGenreTaxon>();
         var newConsolidations = new List<PersonalGenreConsolidation>();
@@ -412,19 +580,23 @@ public sealed class PersonalGenreService
             await _store.UpsertCustomTaxonAsync(taxon, cancellationToken, scope);
         }
 
-        var sources = (proposal.SourceValues ?? [proposal.RawValue])
-            .Concat([proposal.RawValue])
-            .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
         var sourceKeys = sources.Select(GenreTagAliasNormalizer.ToLookupKey)
             .ToHashSet(StringComparer.Ordinal);
+        // A stored list is not one composite: its individual tags are normalized
+        // and flagged on their own. Replacing the aggregate rule with another
+        // whole-list rule would recreate the defect, so only the aggregate key is
+        // retired and no joined-list rule is written.
+        var isStoredList = DecodeStoredListValues(aggregateSource, catalog).Count > 1;
+        var retiredKeys = isStoredList
+            ? new HashSet<string>(StringComparer.Ordinal)
+                { GenreTagAliasNormalizer.ToLookupKey(aggregateSource) }
+            : sourceKeys;
         var splitRules = (settings.SplitRules ?? [])
-            .Where(rule => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            .Where(rule => !retiredKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
             .ToList();
         // An all-blocked review records the decision but writes no split rule: an
         // empty rule would be meaningless, and no component was silently dropped.
-        if (parts.Count > 0)
+        if (parts.Count > 0 && !isStoredList)
         {
             splitRules.AddRange(sources.Select(source =>
                 new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true)));
@@ -443,17 +615,6 @@ public sealed class PersonalGenreService
                 GenreTagBlockList = blocked
             },
             cancellationToken, scope, expectedRevision, isInternalSave: true);
-
-        if (!await _store.SetCompositeProposalOutcomeAsync(
-                signature, "accepted", decisions, cancellationToken, scope))
-        {
-            return false;
-        }
-
-        _beforeCommitFailure?.Invoke();
-        await scope.CommitAsync(cancellationToken);
-        await RefreshNormalizationAsync(cancellationToken);
-        return true;
     }
 
     private static IReadOnlyList<char> ConfiguredSeparators(PersonalGenreSettings settings)
@@ -856,14 +1017,16 @@ public sealed class PersonalGenreService
         string signature,
         string raw,
         GenreNormalizationSnapshot normalization,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PersonalGenreStore.WriteScope? scope = null,
+        bool reopenBlocked = true)
     {
-        if (!await _store.IsCompositeProposalSuppressedAsync(signature, cancellationToken))
+        if (!await _store.IsCompositeProposalSuppressedAsync(signature, cancellationToken, scope))
         {
             return false;
         }
 
-        var blocked = (await _store.GetCompositeProposalsAsync("blocked", cancellationToken))
+        var blocked = (await _store.GetCompositeProposalsAsync("blocked", cancellationToken, scope))
             .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
         if (blocked is null)
         {
@@ -876,12 +1039,12 @@ public sealed class PersonalGenreService
             .Any(source => normalization.BlockList.Any(entry =>
                 string.Equals(GenreTagAliasNormalizer.ToLookupKey(entry),
                     GenreTagAliasNormalizer.ToLookupKey(source), StringComparison.Ordinal)));
-        if (stillBlocked || key.Length == 0)
+        if (stillBlocked || key.Length == 0 || !reopenBlocked)
         {
             return true;
         }
 
-        await _store.ReopenBlockedProposalAsync(signature, cancellationToken);
+        await _store.ReopenBlockedProposalAsync(signature, cancellationToken, scope);
         return false;
     }
 
@@ -1285,6 +1448,17 @@ public sealed class PersonalGenreService
             preferenceRowsImported++;
         }
 
+        // An older export can still carry whole-list aggregate rules and
+        // proposals. Run the same repair inside this import transaction so a
+        // configuration imported after the startup marker cannot reintroduce
+        // the defect. Import is already atomic, so no backup or marker is added.
+        await ApplyCommaListRepairAsync(
+            scope,
+            takeBackup: false,
+            invokeCommitHook: false,
+            beforeSave: null,
+            cancellationToken);
+
         // The whole import shares one transaction. Reject a graph that would break
         // every later catalog read before anything becomes durable.
         await _store.EnsureEffectiveGraphIsSafeAsync(scope, configuration.Settings.TermEdits, cancellationToken);
@@ -1657,11 +1831,29 @@ public sealed class PersonalGenreService
     /// the whole value must not be atomic, and every proposed part must resolve
     /// to a known Genre or Style. Nothing is applied until the user approves it.
     /// </summary>
-    internal async Task RecordCompositeProposalsAsync(
+    internal Task RecordCompositeProposalsAsync(
         PersonalGenreSettings settings,
         GenreSemanticSnapshot snapshot,
         CancellationToken cancellationToken,
         Action<string>? onFinding = null)
+        => RecordCompositeProposalsCoreAsync(
+            settings, snapshot, cancellationToken, onFinding, swallowErrors: true);
+
+    /// <summary>
+    /// The learning body shared by a tag run and by save-time processing of an
+    /// existing flagged list. A caller that is already handling one stored entry
+    /// sets <paramref name="swallowErrors"/> to false so a failure keeps the
+    /// aggregate entry instead of silently dropping it after a partial write.
+    /// </summary>
+    private async Task RecordCompositeProposalsCoreAsync(
+        PersonalGenreSettings settings,
+        GenreSemanticSnapshot snapshot,
+        CancellationToken cancellationToken,
+        Action<string>? onFinding,
+        bool swallowErrors,
+        PersonalGenreStore.WriteScope? scope = null,
+        List<PersonalGenreSplitRule>? pendingSplitRules = null,
+        bool reopenBlocked = true)
     {
         if (snapshot.Observations.Count == 0)
         {
@@ -1671,7 +1863,7 @@ public sealed class PersonalGenreService
         try
         {
             var catalog = new PersonalGenreCatalog(
-                await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+                await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
             var normalization = GenreNormalizationSnapshot.Create(settings, catalog: catalog);
             // Collect every observation before writing. A later observation of the same
             // signature must add its field and spelling variant, not be skipped by a
@@ -1684,7 +1876,7 @@ public sealed class PersonalGenreService
             var autoCandidates = new Dictionary<string, (string Raw, HashSet<string> Sources, HashSet<PersonalGenreTaxonKind> Fields)>(StringComparer.Ordinal);
             // A saved decision for a Mood/Style overlap (including Both) ends
             // the review: the value is no longer flagged on every run.
-            var savedDecisionKeys = (await _store.GetDecisionsAsync(cancellationToken))
+            var savedDecisionKeys = (await _store.GetDecisionsAsync(cancellationToken, scope))
                 .Where(item => item.Enabled)
                 .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.SourceValue))
                 .Where(key => key.Length > 0)
@@ -1694,14 +1886,13 @@ public sealed class PersonalGenreService
                              or PersonalGenreTaxonKind.Style
                              or PersonalGenreTaxonKind.Mood))
             {
-                // Mood observations arrive already tokenized per piece (a MOOD
-                // value written as "Love, Mellow" reads as two observations
-                // sharing that OriginalValue). Judge each piece, not the joined
-                // original, or resolved moods get flagged as one unknown term.
-                var raw = ((observation.InputField == PersonalGenreTaxonKind.Mood
-                        ? observation.RawValue
-                        : observation.OriginalValue ?? observation.RawValue)
-                    ?? string.Empty).Trim();
+                // Observations arrive already tokenized per piece (a stored list
+                // such as "Love, Mellow" reads as several observations sharing
+                // that OriginalValue). Judge each piece, not the joined original,
+                // or a whole list becomes one unknown term and Auto-Split can
+                // persist it as a global list rule. OriginalValue stays
+                // provenance for the file value the token came from.
+                var raw = (observation.RawValue ?? string.Empty).Trim();
                 if (raw.Length == 0)
                 {
                     continue;
@@ -1775,9 +1966,10 @@ public sealed class PersonalGenreService
                     {
                         autoResults[candidateKey] = await ApplyAutoSplitCandidateAsync(
                             candidate.Raw, candidate.Sources, catalog, normalization,
-                            ConfiguredSeparators(settings), settings.PreserveUnmappedTags, cancellationToken);
+                            ConfiguredSeparators(settings), settings.PreserveUnmappedTags, cancellationToken,
+                            scope, pendingSplitRules);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (swallowErrors && ex is not OperationCanceledException)
                     {
                         // Auto-split is learning bookkeeping, never a tag-run failure.
                         _logger.LogWarning(ex, "Auto-split could not be recorded for '{Raw}'.", candidate.Raw);
@@ -1789,7 +1981,7 @@ public sealed class PersonalGenreService
             foreach (var (signature, group) in groups)
             {
                 if (await IsSuppressedForObservationAsync(
-                        signature, group.RawValue, normalization, cancellationToken))
+                        signature, group.RawValue, normalization, cancellationToken, scope, reopenBlocked))
                 {
                     continue;
                 }
@@ -1807,7 +1999,7 @@ public sealed class PersonalGenreService
                     group.Fields.ToArray(),
                     SourceValues: group.Sources.ToArray(),
                     Kind: group.Kind),
-                    cancellationToken);
+                    cancellationToken, scope);
             }
 
             // A qualified composite that auto-split could not apply (for
@@ -1825,7 +2017,8 @@ public sealed class PersonalGenreService
 
                 var candidate = autoCandidates[candidateKey];
                 var signature = PersonalGenreCompositeProposal.UnknownKind + ":" + candidateKey;
-                if (await IsSuppressedForObservationAsync(signature, candidate.Raw, normalization, cancellationToken))
+                if (await IsSuppressedForObservationAsync(
+                        signature, candidate.Raw, normalization, cancellationToken, scope, reopenBlocked))
                 {
                     continue;
                 }
@@ -1839,7 +2032,7 @@ public sealed class PersonalGenreService
                     candidate.Fields.Select(field => field.ToString()).ToArray(),
                     SourceValues: candidate.Sources.ToArray(),
                     Kind: PersonalGenreCompositeProposal.UnknownKind),
-                    cancellationToken);
+                    cancellationToken, scope);
             }
 
             // An applied auto-split closes the whole-value proposal. Known and
@@ -1862,19 +2055,23 @@ public sealed class PersonalGenreService
                     {
                         await _store.UpsertCompositeProposalAsync(
                             AutoSplitRemainderProposal(piece, group.Fields.ToArray()),
-                            cancellationToken);
+                            cancellationToken, scope);
                     }
 
                     await _store.SetCompositeProposalOutcomeAsync(
-                        signature, "accepted", outcome.Decisions, cancellationToken);
+                        signature, "accepted", outcome.Decisions, cancellationToken, scope);
                 }
             }
 
             // Anything recorded by earlier runs that the taxonomy has since
-            // learned settles now, instead of lingering in Flagged Tags.
-            await ReconcilePendingProposalsAsync(cancellationToken);
+            // learned settles now, instead of lingering in Flagged Tags. A
+            // caller that owns a write scope defers this until after its commit.
+            if (scope is null)
+            {
+                await ReconcilePendingProposalsAsync(cancellationToken);
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (swallowErrors && ex is not OperationCanceledException)
         {
             // Proposal bookkeeping is optional and must never fail the tag run.
             _logger.LogWarning(ex, "Could not record genre composite proposals.");
@@ -1957,7 +2154,9 @@ public sealed class PersonalGenreService
         GenreNormalizationSnapshot normalization,
         IReadOnlyList<char> separators,
         bool preserveUnmappedTags,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PersonalGenreStore.WriteScope? scope = null,
+        List<PersonalGenreSplitRule>? pendingSplitRules = null)
     {
         if (!GenreCompositeDetector.TryAutoSplitKnownTags(
                 raw, catalog, normalization, separators, out var pieces))
@@ -1984,10 +2183,44 @@ public sealed class PersonalGenreService
             .Select(GenreTagAliasNormalizer.ToLookupKey)
             .ToHashSet(StringComparer.Ordinal);
 
+        if (scope is not null)
+        {
+            // A caller that already owns a transaction collects the rule instead
+            // of opening a second, independently committed write scope.
+            if (pendingSplitRules is null)
+            {
+                throw new InvalidOperationException(
+                    "A scoped auto-split must supply the collection for its pending split rules.");
+            }
+
+            var scopedSettings = await _store.GetSettingsAsync(cancellationToken, scope);
+            var effectiveRules = (scopedSettings.SplitRules ?? []).Concat(pendingSplitRules).ToList();
+            if (effectiveRules.Any(rule =>
+                    sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+                || (scopedSettings.Consolidations ?? []).Any(rule =>
+                    rule.Enabled && sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+                || GenreTagAliasNormalizer.IsKeptCombined(raw, normalization.AliasMap))
+            {
+                return new AutoSplitOutcome(false, true, hasUnknownPieces, decisions, unknownPieces);
+            }
+
+            foreach (var source in sourceValues)
+            {
+                var key = GenreTagAliasNormalizer.ToLookupKey(source);
+                if (!pendingSplitRules.Any(rule =>
+                        string.Equals(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue), key, StringComparison.Ordinal)))
+                {
+                    pendingSplitRules.Add(new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true));
+                }
+            }
+
+            return new AutoSplitOutcome(true, true, hasUnknownPieces, decisions, unknownPieces);
+        }
+
         // Skip-checks and the write itself use the settings as stored right now,
         // so a rule another host saved in the meantime always wins.
-        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
-        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        await using var ownedScope = await _store.BeginWriteScopeAsync(cancellationToken);
+        var settings = await _store.GetSettingsAsync(cancellationToken, ownedScope);
         if ((settings.SplitRules ?? []).Any(rule =>
                 sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
             || (settings.Consolidations ?? []).Any(rule =>
@@ -2000,11 +2233,11 @@ public sealed class PersonalGenreService
         var splitRules = (settings.SplitRules ?? []).ToList();
         splitRules.AddRange(sourceValues.Select(source =>
             new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true)));
-        var revision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+        var revision = await _store.GetSettingsRevisionAsync(cancellationToken, ownedScope);
         await _store.SaveSettingsAsync(
             settings with { SplitRules = splitRules },
-            cancellationToken, scope, revision, isInternalSave: true);
-        await scope.CommitAsync(cancellationToken);
+            cancellationToken, ownedScope, revision, isInternalSave: true);
+        await ownedScope.CommitAsync(cancellationToken);
         await RefreshNormalizationAsync(cancellationToken);
         return new AutoSplitOutcome(true, true, hasUnknownPieces, decisions, unknownPieces);
     }
@@ -2029,8 +2262,7 @@ public sealed class PersonalGenreService
             return noChange;
         }
 
-        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
-        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        var settings = await _store.GetSettingsAsync(cancellationToken);
         if (!settings.AutoSplitKnownTags)
         {
             return noChange;
@@ -2039,6 +2271,27 @@ public sealed class PersonalGenreService
         var catalog = new PersonalGenreCatalog(
             await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
         var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+
+        // An older flagged entry can hold a whole stored list. Judge its tags
+        // one by one through the same learning path as a fresh observation,
+        // then close the aggregate. Never turn the list itself into a rule.
+        var individualValues = DecodeStoredListValues(proposal.RawValue, catalog);
+        if (individualValues.Count > 1 && ProposalAppliesToGenreOrStyle(proposal))
+        {
+            return await ApplyAutoSplitToListProposalAsync(
+                proposal, individualValues, settings, cancellationToken);
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        if (!settings.AutoSplitKnownTags)
+        {
+            return noChange;
+        }
+
+        catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+        normalization = GenreNormalizationSnapshot.Create(settings, catalog);
         if (!GenreCompositeDetector.TryAutoSplitKnownTags(
                 proposal.RawValue, catalog, normalization, ConfiguredSeparators(settings), out var pieces))
         {
@@ -2091,6 +2344,737 @@ public sealed class PersonalGenreService
         await scope.CommitAsync(cancellationToken);
         await RefreshNormalizationAsync(cancellationToken);
         return new PersonalGenreAutoSplitOutcome(true, unknownPieces.Count > 0, unknownPieces, parts);
+    }
+
+    /// <summary>
+    /// Decodes a stored proposal value into the individual tags a container
+    /// list held. Comma and semicolon are treated as storage separators, and a
+    /// segment is kept whole only when it is a literal catalog spelling: a
+    /// punctuation-stripped lookup match is not proof of one name.
+    /// </summary>
+    private static List<string> DecodeStoredListValues(
+        string? rawValue,
+        PersonalGenreCatalog catalog)
+    {
+        var value = rawValue?.Trim() ?? string.Empty;
+        if (value.Length == 0)
+        {
+            return [];
+        }
+
+        var atomic = new Func<string, bool>(candidate =>
+        {
+            var trimmed = candidate.Trim();
+            if (trimmed.Length == 0 || trimmed.IndexOf(';') >= 0)
+            {
+                return false;
+            }
+
+            return catalog.TryMatch(trimmed, out _, out var match)
+                && string.Equals(match.MatchedValue.Trim(), trimmed, StringComparison.OrdinalIgnoreCase);
+        });
+        return GenreValueTokenizer.DecodeStorageList(
+            value,
+            new GenreValueTokenizer.StorageDecodingContext(
+                Extension: null,
+                Separator: ",",
+                IsAtomic: atomic));
+    }
+
+    private static IReadOnlyList<PersonalGenreTaxonKind> ParseProposalFields(
+        PersonalGenreCompositeProposal proposal)
+    {
+        var fields = new List<PersonalGenreTaxonKind>();
+        foreach (var field in proposal.Fields ?? [])
+        {
+            if (Enum.TryParse<PersonalGenreTaxonKind>(field, ignoreCase: true, out var kind)
+                && !fields.Contains(kind))
+            {
+                fields.Add(kind);
+            }
+        }
+
+        return fields;
+    }
+
+    private static bool ProposalAppliesToGenreOrStyle(PersonalGenreCompositeProposal proposal)
+    {
+        var fields = ParseProposalFields(proposal);
+        return fields.Count == 0
+            || fields.Any(field => field is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style);
+    }
+
+    /// <summary>
+    /// Save-time processing of one existing flagged list: every decoded tag is
+    /// judged by the ordinary learning path, so a known tag normalizes, a
+    /// genuine composite obeys Auto-Split and an unknown tag is flagged on its
+    /// own. The aggregate entry is closed only after all of them were processed.
+    /// </summary>
+    private async Task<PersonalGenreAutoSplitOutcome> ApplyAutoSplitToListProposalAsync(
+        PersonalGenreCompositeProposal proposal,
+        IReadOnlyList<string> values,
+        PersonalGenreSettings settings,
+        CancellationToken cancellationToken)
+    {
+        var fields = ParseProposalFields(proposal);
+        if (fields.Count == 0)
+        {
+            fields = [PersonalGenreTaxonKind.Genre];
+        }
+
+        var observations = new List<GenreTagObservation>(values.Count * fields.Count);
+        var order = 0;
+        foreach (var value in values)
+        {
+            foreach (var field in fields)
+            {
+                observations.Add(new GenreTagObservation(value, field, order++)
+                {
+                    OriginalValue = proposal.RawValue
+                });
+            }
+        }
+
+        await RecordCompositeProposalsCoreAsync(
+            settings,
+            new GenreSemanticSnapshot(observations, DateTimeOffset.UtcNow),
+            cancellationToken,
+            onFinding: null,
+            swallowErrors: false);
+
+        if (!await CloseProcessedListProposalAsync(proposal.Signature, cancellationToken))
+        {
+            return new PersonalGenreAutoSplitOutcome(false, false, [], []);
+        }
+
+        var valueKeys = values
+            .Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+        var unknownPieces = (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .Where(item => valueKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(item.RawValue)))
+            .Select(item => item.RawValue)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return new PersonalGenreAutoSplitOutcome(true, unknownPieces.Length > 0, unknownPieces, values);
+    }
+
+    private async Task<bool> CloseProcessedListProposalAsync(
+        string signature,
+        CancellationToken cancellationToken)
+    {
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        var closed = await _store.SetCompositeProposalOutcomeAsync(
+            signature, "accepted", [], cancellationToken, scope);
+        if (!closed)
+        {
+            // Reconciliation may already have settled the aggregate; that still
+            // means its individual tags were processed. A row that is still
+            // pending is never dropped.
+            var stillPending = (await _store.GetCompositeProposalsAsync(
+                    "pending", cancellationToken, scope))
+                .Any(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
+            if (stillPending)
+            {
+                await scope.RollbackAsync(CancellationToken.None);
+                return false;
+            }
+        }
+
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// The marker of the one-time repair of stored comma-joined list aggregates.
+    /// It lives in the existing <c>personal_genre_migration</c> table, so a
+    /// repaired database is never repaired again and a rolled-back one retries.
+    /// </summary>
+    public const string CommaListRepairMigrationName = "genre-comma-list-repair-v2";
+
+    /// <summary>
+    /// Repairs existing Normalized Tags and Flagged Tags that hold whole
+    /// comma-joined lists.
+    ///
+    /// One write scope covers both lists and the migration marker: the
+    /// aggregate split rules are removed, each individual tag is processed
+    /// through the ordinary learning path (known tags normalize, enabled
+    /// Auto-Split applies to genuine composites, remaining unknowns are flagged
+    /// individually) and the obsolete whole-list proposals are removed. A
+    /// failure rolls the whole scope back, so the prior lists stay intact and
+    /// the marker stays absent. The database is backed up with SQLite's backup
+    /// API before the first mutation; a backup failure means no repair.
+    /// </summary>
+    public async Task RepairCommaJoinedListsAsync(CancellationToken cancellationToken = default)
+    {
+        await _commaListRepairGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (await _store.HasMigrationAsync(CommaListRepairMigrationName, cancellationToken))
+            {
+                return;
+            }
+
+            await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+            if (await _store.HasMigrationAsync(CommaListRepairMigrationName, cancellationToken, scope))
+            {
+                await scope.RollbackAsync(CancellationToken.None);
+                return;
+            }
+
+            var outcome = await ApplyCommaListRepairAsync(
+                scope,
+                takeBackup: true,
+                invokeCommitHook: true,
+                beforeSave: _beforeRepairSave,
+                cancellationToken);
+
+            var detail = JsonSerializer.Serialize(new
+            {
+                backup = outcome.BackupPath,
+                repairedLists = outcome.RepairedLists,
+                removedAggregateRules = outcome.RemovedRules,
+                removedAggregateProposals = outcome.RemovedProposals,
+                autoSplitRulesAdded = outcome.AutoSplitRulesAdded,
+                pendingBefore = outcome.PendingBefore,
+                pendingAfter = outcome.PendingAfter,
+                preserved = outcome.Preserved,
+                unresolved = outcome.Unresolved
+            });
+
+            // The marker is written in the same transaction as both list
+            // updates. Losing a cross-host race rolls this attempt back whole.
+            if (!await _store.TryMarkMigrationAsync(
+                    CommaListRepairMigrationName, detail, cancellationToken, scope))
+            {
+                await scope.RollbackAsync(CancellationToken.None);
+                return;
+            }
+
+            await scope.CommitAsync(cancellationToken);
+            if (outcome.RepairedLists > 0 || outcome.AutoSplitRulesAdded > 0)
+            {
+                // Refresh only after commit: publishing the cache before the
+                // preferences are durable would advertise a rolled-back repair.
+                await RefreshNormalizationAsync(cancellationToken);
+            }
+
+            if (outcome.Unresolved.Count > 0)
+            {
+                _logger.LogInformation(
+                    "Comma-list repair left {Count} stored entries unresolved for review: {Entries}",
+                    outcome.Unresolved.Count, string.Join("; ", outcome.Unresolved));
+            }
+        }
+        finally
+        {
+            _commaListRepairGate.Release();
+        }
+    }
+
+    private sealed record CommaListAggregateRepair(
+        string RawValue,
+        IReadOnlyList<string> Values,
+        IReadOnlyList<PersonalGenreTaxonKind> Fields);
+
+    private sealed record CommaListRepairPlan(
+        IReadOnlyList<CommaListAggregateRepair> Aggregates,
+        IReadOnlyList<string> Preserved,
+        IReadOnlyList<string> Unresolved,
+        IReadOnlySet<string> RuleKeysToRemove,
+        IReadOnlySet<string> ProposalSignaturesToRemove,
+        IReadOnlyList<GenreTagObservation> Observations);
+
+    private sealed record CommaListRepairOutcome(
+        string? BackupPath,
+        int RepairedLists,
+        int RemovedRules,
+        int RemovedProposals,
+        int AutoSplitRulesAdded,
+        int PendingBefore,
+        int PendingAfter,
+        IReadOnlyList<string> Preserved,
+        IReadOnlyList<string> Unresolved);
+
+    /// <summary>
+    /// The shared repair body. The startup repair calls it with a backup and the
+    /// migration marker; an import calls it without either so the imported
+    /// configuration can never reintroduce an aggregate entry after the marker.
+    /// </summary>
+    private async Task<CommaListRepairOutcome> ApplyCommaListRepairAsync(
+        PersonalGenreStore.WriteScope scope,
+        bool takeBackup,
+        bool invokeCommitHook,
+        Func<PersonalGenreStore.WriteScope, CancellationToken, Task>? beforeSave,
+        CancellationToken cancellationToken)
+    {
+        var (settings, revision) = await _store.GetSettingsWithRevisionAsync(cancellationToken, scope);
+        if (settings.DataIssues.Count > 0)
+        {
+            // Preferences that could not be read are not an empty configuration.
+            throw new InvalidOperationException(
+                "Stored Personal Genre preferences are unreadable ("
+                + string.Join(", ", settings.DataIssues)
+                + "); the comma-list repair is refused.");
+        }
+
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
+        var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+        var decisions = await _store.GetDecisionsAsync(cancellationToken, scope);
+        var proposals = await _store.GetCompositeProposalsAsync(null, cancellationToken, scope);
+        var separators = ConfiguredSeparators(settings);
+        var plan = BuildCommaListRepairPlan(
+            settings, catalog, normalization, decisions, proposals, separators);
+
+        string? backupPath = null;
+        if (takeBackup && plan.Aggregates.Count > 0)
+        {
+            // A failed backup throws here, before any list was changed.
+            backupPath = await _store.BackupDatabaseAsync(null, cancellationToken);
+        }
+
+        var pendingBefore = proposals.Count(item =>
+            string.Equals(item.Status, "pending", StringComparison.Ordinal));
+        var pendingRules = new List<PersonalGenreSplitRule>();
+        if (plan.Observations.Count > 0)
+        {
+            await RecordCompositeProposalsCoreAsync(
+                settings,
+                new GenreSemanticSnapshot(plan.Observations, DateTimeOffset.UtcNow),
+                cancellationToken,
+                onFinding: null,
+                swallowErrors: false,
+                scope: scope,
+                pendingSplitRules: pendingRules,
+                // A blocked child whose block was removed is still an explicit
+                // earlier decision; repair never reopens it as a new flag.
+                reopenBlocked: false);
+        }
+
+        var remainingRules = (settings.SplitRules ?? [])
+            .Where(rule => rule is null
+                || !plan.RuleKeysToRemove.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            .ToList();
+        foreach (var rule in pendingRules)
+        {
+            var key = GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue);
+            if (!remainingRules.Any(existing => string.Equals(
+                    GenreTagAliasNormalizer.ToLookupKey(existing.SourceValue), key, StringComparison.Ordinal)))
+            {
+                remainingRules.Add(rule);
+            }
+        }
+
+        if (!SameSplitRules(settings.SplitRules ?? [], remainingRules))
+        {
+            if (beforeSave is not null)
+            {
+                await beforeSave(scope, cancellationToken);
+            }
+
+            await _store.SaveSettingsAsync(
+                settings with { SplitRules = remainingRules },
+                cancellationToken, scope, revision, isInternalSave: true);
+            if (invokeCommitHook)
+            {
+                // Injected failure point: the rules are written, the flag
+                // cleanup and the marker are not. The test proves both roll back.
+                _beforeCommitFailure?.Invoke();
+            }
+        }
+
+        var removedProposals = 0;
+        foreach (var signature in plan.ProposalSignaturesToRemove)
+        {
+            if (await _store.RemoveObsoleteListProposalAsync(signature, scope, cancellationToken))
+            {
+                removedProposals++;
+            }
+        }
+
+        var pendingAfter = (await _store.GetCompositeProposalsAsync(
+            "pending", cancellationToken, scope)).Count;
+        return new CommaListRepairOutcome(
+            backupPath,
+            plan.Aggregates.Count,
+            plan.RuleKeysToRemove.Count,
+            removedProposals,
+            pendingRules.Count,
+            pendingBefore,
+            pendingAfter,
+            plan.Preserved,
+            plan.Unresolved);
+    }
+
+    private static bool SameSplitRules(
+        IReadOnlyList<PersonalGenreSplitRule> left,
+        IReadOnlyList<PersonalGenreSplitRule> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < left.Count; index++)
+        {
+            if (left[index] is null || right[index] is null)
+            {
+                if (left[index] is not null || right[index] is not null)
+                {
+                    return false;
+                }
+                continue;
+            }
+
+            if (!string.Equals(left[index].SourceValue, right[index].SourceValue, StringComparison.Ordinal)
+                || left[index].Enabled != right[index].Enabled
+                || left[index].KeepCombined != right[index].KeepCombined
+                || !left[index].Parts.SequenceEqual(right[index].Parts, StringComparer.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Classifies stored rule/proposal entries that hold a comma-joined list.
+    ///
+    /// A value is only treated as a list when the shared storage decoder yields
+    /// more than one tag and at least one tag is evidence (a known/blocked/
+    /// decided term). An entry with no evidence at all could be one unknown
+    /// literal name containing a comma, so it is reported unresolved and left
+    /// exactly as found for review.
+    ///
+    /// Only real evidence of an explicit decision preserves an entry: a
+    /// keep-combined or disabled rule, a mapping/block/ignore/consolidation for
+    /// the exact source, an alias, or manual map/add/block component decisions.
+    /// An "accepted" proposal status is not such evidence: accepted rows
+    /// normally carry identity-only decisions (or none for older rows), and
+    /// they are repaired like pending ones.
+    /// </summary>
+    private static CommaListRepairPlan BuildCommaListRepairPlan(
+        PersonalGenreSettings settings,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot normalization,
+        IReadOnlyList<PersonalGenreDecision> decisions,
+        IReadOnlyList<PersonalGenreCompositeProposal> proposals,
+        IReadOnlyList<char> separators)
+    {
+        static HashSet<string> Keys(IEnumerable<string?> values) => values
+            .Select(value => GenreTagAliasNormalizer.ToLookupKey(value ?? string.Empty))
+            .Where(key => key.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var decisionKeys = Keys(decisions.Select(item => item.SourceValue));
+        var splitKeys = Keys((settings.SplitRules ?? []).Select(item => item?.SourceValue));
+        var consolidationKeys = Keys((settings.Consolidations ?? []).Select(item => item.SourceValue));
+        var blockedKeys = Keys(normalization.BlockList);
+        var proposalKeys = Keys(proposals.Select(item => item.RawValue));
+        // Status "accepted" is the outcome of processing a list, not proof that
+        // a user chose to keep the aggregate: an accepted row normally carries
+        // only identity decisions (or none at all for older rows). Only a
+        // whole-value outcome that *is* an explicit decision protects it, and
+        // a component decision protects it only when the user actually mapped,
+        // added or blocked something. Keep-combined and disabled rules are
+        // handled by the rule loop; exact-source mappings, blocks, ignores and
+        // consolidations are handled by the decision keys below.
+        var explicitProposalKeys = proposals
+            .Where(item => item.Status is "kept" or "ignored" or "blocked")
+            .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.RawValue))
+            .Where(key => key.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
+        var manualProposalKeys = proposals
+            .Where(item => (item.ComponentDecisions ?? []).Any(decision =>
+                decision.Action is PersonalGenreComponentDecision.Map or PersonalGenreComponentDecision.Add
+                // Blocking a term the saved block list already blocks is what
+                // Auto-Split itself records, so it is an automatic outcome,
+                // not evidence of a manual choice.
+                || (decision.Action == PersonalGenreComponentDecision.Block
+                    && !blockedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(decision.Raw)))))
+            .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.RawValue))
+            .Where(key => key.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var aggregates = new List<CommaListAggregateRepair>();
+        var preserved = new List<string>();
+        var unresolved = new List<string>();
+        var ruleKeysToRemove = new HashSet<string>(StringComparer.Ordinal);
+        var proposalSignaturesToRemove = new HashSet<string>(StringComparer.Ordinal);
+
+        bool HasAnchor(IReadOnlyList<string> values) => values.Any(value =>
+        {
+            var key = GenreTagAliasNormalizer.ToLookupKey(value);
+            return key.Length > 0
+                && (catalog.TryMatch(value, out _)
+                    || normalization.AliasMap.ContainsKey(key)
+                    || normalization.AtomicKeys.Contains(key)
+                    || decisionKeys.Contains(key)
+                    || splitKeys.Contains(key)
+                    || consolidationKeys.Contains(key)
+                    || blockedKeys.Contains(key)
+                    || proposalKeys.Contains(key));
+        });
+
+        string? PreservationReason(string key, bool isRule)
+        {
+            if (key.Length == 0)
+            {
+                return "empty identity";
+            }
+
+            if (decisionKeys.Contains(key))
+            {
+                return "mapping or decision for the exact source";
+            }
+
+            if (consolidationKeys.Contains(key))
+            {
+                return "consolidation for the exact source";
+            }
+
+            if (blockedKeys.Contains(key))
+            {
+                return "blocked exact source";
+            }
+
+            if (normalization.AliasMap.ContainsKey(key))
+            {
+                return "alias for the exact source";
+            }
+
+            if (explicitProposalKeys.Contains(key))
+            {
+                return "explicit whole-value proposal outcome";
+            }
+
+            if (manualProposalKeys.Contains(key))
+            {
+                return "manual component decisions";
+            }
+
+            if (!isRule && splitKeys.Contains(key) && !ruleKeysToRemove.Contains(key))
+            {
+                return "existing approved split rule";
+            }
+
+            return null;
+        }
+
+        void Inspect(
+            string rawValue,
+            IReadOnlyList<PersonalGenreTaxonKind> fields,
+            bool isRule,
+            string? signature)
+        {
+            var key = GenreTagAliasNormalizer.ToLookupKey(rawValue);
+            var values = DecodeRepairListValues(rawValue, catalog, separators);
+            if (values.Count <= 1)
+            {
+                return;
+            }
+
+            var reason = PreservationReason(key, isRule);
+            if (reason is not null)
+            {
+                preserved.Add($"{rawValue}: {reason}");
+                return;
+            }
+
+            if (!HasAnchor(values))
+            {
+                unresolved.Add($"{rawValue}: undecodable list boundary");
+                return;
+            }
+
+            // Every decoded tag is processed by the same normalization path, so
+            // retiring the aggregate keeps each tag's effective outcome: known
+            // tags normalize, genuine composites obey Auto-Split, the rest stay
+            // flagged individually. The stored rule's parts are not authoritative
+            // (they were produced by the same buggy split this repairs).
+            aggregates.Add(new CommaListAggregateRepair(rawValue, values, fields));
+            if (isRule)
+            {
+                ruleKeysToRemove.Add(key);
+            }
+            else if (signature is not null)
+            {
+                proposalSignaturesToRemove.Add(signature);
+            }
+        }
+
+        foreach (var rule in settings.SplitRules ?? [])
+        {
+            if (rule is null)
+            {
+                continue;
+            }
+
+            if (rule.KeepCombined)
+            {
+                preserved.Add($"{rule.SourceValue}: keep-combined rule");
+                continue;
+            }
+
+            if (!rule.Enabled)
+            {
+                preserved.Add($"{rule.SourceValue}: disabled rule");
+                continue;
+            }
+
+            // A rule has no stored field identity; an empty list asks the
+            // observation loop to infer it from the tags themselves.
+            Inspect(rule.SourceValue, [], isRule: true, signature: null);
+        }
+
+        foreach (var proposal in proposals)
+        {
+            if (!string.Equals(proposal.Status, "pending", StringComparison.Ordinal)
+                || !ProposalAppliesToGenreOrStyle(proposal))
+            {
+                continue;
+            }
+
+            var fields = ParseProposalFields(proposal);
+            if (fields.Count == 0)
+            {
+                fields = [PersonalGenreTaxonKind.Genre];
+            }
+
+            Inspect(
+                proposal.RawValue,
+                fields,
+                isRule: false,
+                signature: proposal.Signature);
+        }
+
+        // Existing child rows are evidence, not work: a token that already has a
+        // proposal of any status is left exactly as recorded. Skipping it keeps
+        // its own field identity authoritative over the aggregate's field union
+        // and avoids inflating its occurrence count. The union stored on an old
+        // aggregate proposal cannot be undone; it is used only when neither the
+        // token's taxonomy identity nor a child row supplies better evidence.
+        var childProposals = proposals
+            .Where(item => !proposalSignaturesToRemove.Contains(item.Signature))
+            .GroupBy(item => GenreTagAliasNormalizer.ToLookupKey(item.RawValue), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+
+        var observations = new List<GenreTagObservation>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var order = 0;
+        foreach (var aggregate in aggregates)
+        {
+            var fallbackFields = aggregate.Fields.Count > 0
+                ? aggregate.Fields
+                : InferListFields(aggregate.Values, childProposals, catalog);
+            foreach (var value in aggregate.Values)
+            {
+                var key = GenreTagAliasNormalizer.ToLookupKey(value);
+                if (key.Length == 0
+                    || decisionKeys.Contains(key)
+                    || splitKeys.Contains(key)
+                    || consolidationKeys.Contains(key)
+                    || blockedKeys.Contains(key)
+                    || childProposals.ContainsKey(key))
+                {
+                    // Known/blocked/ignored/kept children and saved decisions
+                    // must not become new pending flags.
+                    continue;
+                }
+
+                // Per-token evidence (what the tag actually is) outranks the
+                // aggregate's stored union; the union is only the fallback.
+                var fields = TokenFieldEvidence(value, catalog) ?? fallbackFields;
+                foreach (var field in fields)
+                {
+                    if (seen.Add(key + "\u001f" + field))
+                    {
+                        observations.Add(new GenreTagObservation(value, field, order++)
+                        {
+                            OriginalValue = aggregate.RawValue
+                        });
+                    }
+                }
+            }
+        }
+
+        return new CommaListRepairPlan(
+            aggregates, preserved, unresolved, ruleKeysToRemove, proposalSignaturesToRemove, observations);
+    }
+
+    /// <summary>
+    /// The field a tag actually belongs to, when the taxonomy settles it. A
+    /// value that is not exactly one Genre/Style/Mood returns null so the
+    /// caller can fall back to stored evidence.
+    /// </summary>
+    private static IReadOnlyList<PersonalGenreTaxonKind>? TokenFieldEvidence(
+        string value,
+        PersonalGenreCatalog catalog)
+    {
+        if (catalog.TryMatch(value, out var taxon)
+            && taxon.Kind is PersonalGenreTaxonKind.Genre
+                or PersonalGenreTaxonKind.Style
+                or PersonalGenreTaxonKind.Mood)
+        {
+            return [taxon.Kind];
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A field guess for a list whose tokens have no individual identity: use
+    /// the one kind every known token and existing child row agrees on, or the
+    /// neutral Genre field when they do not agree. A rule carries no stored
+    /// field list, so this is the only evidence available for it.
+    /// </summary>
+    private static IReadOnlyList<PersonalGenreTaxonKind> InferListFields(
+        IReadOnlyList<string> values,
+        IReadOnlyDictionary<string, PersonalGenreCompositeProposal> childProposals,
+        PersonalGenreCatalog catalog)
+    {
+        var kinds = new List<PersonalGenreTaxonKind>();
+        void Add(IEnumerable<PersonalGenreTaxonKind>? evidence)
+        {
+            foreach (var kind in evidence ?? [])
+            {
+                if (!kinds.Contains(kind))
+                {
+                    kinds.Add(kind);
+                }
+            }
+        }
+
+        foreach (var value in values)
+        {
+            Add(TokenFieldEvidence(value, catalog));
+            if (childProposals.TryGetValue(GenreTagAliasNormalizer.ToLookupKey(value), out var child))
+            {
+                Add(ParseProposalFields(child));
+            }
+        }
+
+        return kinds.Count == 1 ? kinds : [PersonalGenreTaxonKind.Genre];
+    }
+
+    /// <summary>
+    /// Decodes one stored list for repair with the shared storage tokenizer,
+    /// then drops leading composite separators (the "&amp;" of "&amp; Country"
+    /// belongs to the previous join) and duplicate labels.
+    /// </summary>
+    private static List<string> DecodeRepairListValues(
+        string rawValue,
+        PersonalGenreCatalog catalog,
+        IReadOnlyList<char> separators)
+    {
+        var separatorChars = separators.Count == 0 ? ['/', '\\', '&'] : separators.ToArray();
+        return DecodeStoredListValues(rawValue, catalog)
+            .Select(value => value.Trim().TrimStart(separatorChars).Trim())
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private async Task<GenreIntelligenceFileResolution> ResolveAndStoreAsync(
@@ -2407,3 +3391,14 @@ public sealed class PersonalGenreService
            && left.InputField == right.InputField
            && left.Action == right.Action;
 }
+
+/// <summary>
+/// A read-only normalization preview for one saved taxonomy row. The revision is
+/// the settings revision the preview was computed from and must be echoed by the
+/// approval, so a change made in another tab or host is rejected instead of
+/// silently applied to a different vocabulary state.
+/// </summary>
+public sealed record PersonalGenreTaxonNormalizationReview(
+    string SourceTaxonId,
+    PersonalGenreSplitReview Review,
+    string Revision);

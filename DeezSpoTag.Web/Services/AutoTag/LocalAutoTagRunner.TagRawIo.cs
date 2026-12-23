@@ -175,12 +175,55 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         file.Save();
     }
 
-    private static List<string> ReadExistingGenre(string filePath)
+    /// <summary>
+    /// Storage context for one Genre/Style field. The atomic recognizer is
+    /// limited to literal catalog spellings: a comma-containing value is one
+    /// stored name only when the catalog matched that exact spelling, never
+    /// merely a punctuation-stripped lookup key. Genre Intelligence aliases,
+    /// blocklists and composite decisions stay out of ordinary writes.
+    /// </summary>
+    internal static GenreValueTokenizer.StorageDecodingContext CreateStorageDecodingContext(
+        string extension,
+        string? separator,
+        Func<string, bool>? isAtomic = null)
+        => new(
+            extension,
+            separator,
+            value => isAtomic?.Invoke(value) == true || IsLiteralStoredGenreName(value));
+
+    private static bool IsLiteralStoredGenreName(string value)
+    {
+        var trimmed = value?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0
+            || !DeezSpoTag.Services.Genre.PersonalGenreCatalog.Default.TryMatch(trimmed, out _, out var match))
+        {
+            return false;
+        }
+
+        return string.Equals(match.MatchedValue.Trim(), trimmed, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Decodes stored container lists into individual values. The container's
+    /// own list separators are storage, not a Genre Intelligence decision.
+    /// </summary>
+    internal static List<string> DecodeStoredGenreValues(
+        IEnumerable<string>? values,
+        GenreValueTokenizer.StorageDecodingContext storage)
+        => (values ?? Enumerable.Empty<string>())
+            .SelectMany(value => GenreValueTokenizer.DecodeStorageList(value, storage))
+            .ToList();
+
+    private static List<string> ReadExistingGenre(
+        string filePath,
+        GenreValueTokenizer.StorageDecodingContext storage)
     {
         try
         {
             using var file = TagLib.File.Create(filePath);
-            return SanitizeGenres(file.Tag.Genres ?? Array.Empty<string>());
+            return SanitizeGenres(
+                DecodeStoredGenreValues(file.Tag.Genres, storage),
+                isAtomic: storage.IsAtomic);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -346,21 +389,25 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             {
                 // Genre compares against the stored genres; Style now compares
                 // against its own stored tokens (same helper, same casing
-                // adoption) instead of the unrelated Genre list.
+                // adoption) instead of the unrelated Genre list. Stored values
+                // are decoded from their container list encoding first, so an
+                // aggregate string does not defeat the set comparison.
+                var storage = CreateStorageDecodingContext(
+                    context.Extension, context.Separator, context.GenreIsAtomic);
                 IEnumerable<string?> existingForOrder;
                 if (tag == SupportedTag.Style)
                 {
                     existingForOrder = NormalizeStyleValues(
-                        ReadStoredStyleTokens(context.File, context.Extension, rawName, context.GenreIsAtomic ?? (static _ => false)),
+                        ReadStoredStyleTokens(context.File, context.Extension, rawName, storage),
                         context.Separator,
                         context.GenreAliasMap,
                         context.GenreBlockList,
                         context.SplitCompositeGenres,
-                        context.GenreIsAtomic, context.GenreSpellingConventions);
+                        storage.IsAtomic, context.GenreSpellingConventions);
                 }
                 else
                 {
-                    existingForOrder = context.File.Tag?.Genres;
+                    existingForOrder = DecodeStoredGenreValues(context.File.Tag?.Genres, storage);
                 }
                 values = PreserveGenreOrderWhenSetEqual(values, existingForOrder);
             }

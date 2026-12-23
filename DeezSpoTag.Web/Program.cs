@@ -2611,6 +2611,30 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 app.Lifetime.ApplicationStopping);
             RecordStartupCheckpoint(startupState, app.Logger, "genre normalization ready");
         }
+
+        // Repair stored comma-joined list aggregates after the normalization
+        // migrations and before any hosted tagging worker starts (this method is
+        // awaited before app.Run()). The repair is one transaction over both
+        // lists plus its marker, so a failure leaves the previous state whole and
+        // the next start retries; it never lets a worker learn from a half repair.
+        var personalGenre = scope.ServiceProvider.GetService<DeezSpoTag.Web.Services.PersonalGenreService>();
+        if (personalGenre is not null)
+        {
+            try
+            {
+                await personalGenre.RepairCommaJoinedListsAsync(app.Lifetime.ApplicationStopping);
+                RecordStartupCheckpoint(startupState, app.Logger, "genre comma-list repair ready");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                app.Logger.LogWarning(
+                    ex,
+                    "Genre comma-list repair did not complete. Both stored lists are either unchanged "
+                    + "or fully repaired together, because the repair and its marker share one transaction. "
+                    + "An uncommitted repair retries on the next start; committed changes reach the "
+                    + "tag writers through the next normalization revision check.");
+            }
+        }
     }
 
     static async Task RunStartupMigrationsAsync(IServiceProvider services, ILogger logger)

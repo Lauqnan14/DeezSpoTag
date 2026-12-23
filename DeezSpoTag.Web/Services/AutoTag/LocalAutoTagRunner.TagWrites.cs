@@ -1352,19 +1352,25 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         // These values are already normalized and blocked below. Do not let a
         // format-specific writer reapply catalog spellings after capitalization.
         var preparedWriteContext = tagWriteContext with { SemanticValuesPrepared = true };
+        // Container list separators are storage, not a Genre Intelligence
+        // decision: decode stored/joined lists before deduplication and merge.
+        // The atomic recognizer protects literal comma-bearing names without
+        // enabling alias, blocklist or composite processing.
+        var storage = CreateStorageDecodingContext(
+            context.Extension, context.Separator, context.GenreIsAtomic);
         var genres = SanitizeGenres(
-            context.CoreTrack.Album?.Genre ?? new List<string>(),
+            DecodeStoredGenreValues(context.CoreTrack.Album?.Genre, storage),
             context.GenreAliasMap,
             context.GenreBlockList,
             context.SplitCompositeGenres,
-            context.GenreIsAtomic, context.GenreSpellingConventions);
+            storage.IsAtomic, context.GenreSpellingConventions);
         var styles = NormalizeStyleValues(
-            context.SourceTrack.Styles,
+            DecodeStoredGenreValues(context.SourceTrack.Styles, storage),
             context.Separator,
             context.GenreAliasMap,
             context.GenreBlockList,
             context.SplitCompositeGenres,
-            context.GenreIsAtomic, context.GenreSpellingConventions);
+            storage.IsAtomic, context.GenreSpellingConventions);
         var moods = ResolveSourceMoodLabels(context.SourceTrack);
         (genres, styles, moods) = ApplyHandlingOptions(genres, styles, moods, context.Config.StylesOptions);
         // Computed once here; the single Mood writer consumes exactly this
@@ -1373,7 +1379,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         if (context.EnabledTags.Contains(GenreTag) && context.EffectiveTagSettings.Genre && genres.Count > 0)
         {
-            var existingGenres = ReadExistingGenre(context.FilePath);
+            var existingGenres = ReadExistingGenre(context.FilePath, storage);
             var incoming = context.Config.MergeGenres && context.Config.CapitalizeGenres
                 ? genres.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
             if (context.Config.MergeGenres)
@@ -1383,7 +1389,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     context.GenreAliasMap,
                     context.GenreBlockList,
                     context.SplitCompositeGenres,
-                    context.GenreIsAtomic, context.GenreSpellingConventions);
+                    storage.IsAtomic, context.GenreSpellingConventions);
                 var genreSet = new HashSet<string>(genres, StringComparer.OrdinalIgnoreCase);
                 genres.AddRange(existing.Where(genreSet.Add));
             }
@@ -1393,7 +1399,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 context.GenreAliasMap,
                 context.GenreBlockList,
                 context.SplitCompositeGenres,
-                context.GenreIsAtomic, context.GenreSpellingConventions);
+                storage.IsAtomic, context.GenreSpellingConventions);
             if (context.Config.CapitalizeGenres)
             {
                 genres = CapitalizeWithExplicitSpellings(genres, context.GenreAliasMap, context.GenreBlockList, incoming);
@@ -1415,12 +1421,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         var styleTagName = ResolveStylesTagName(context.Config, context.Extension);
         var storedStyles = NormalizeStyleValues(
-            ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
+            ReadStoredStyleTokens(file, context.Extension, styleTagName, storage),
             context.Separator,
             context.GenreAliasMap,
             context.GenreBlockList,
             context.SplitCompositeGenres,
-            context.GenreIsAtomic, context.GenreSpellingConventions);
+            storage.IsAtomic, context.GenreSpellingConventions);
         var mergeStyles = MergeStylesEnabled(context.Config);
         // An Audiomack Mood/Style move is pending confirmation: the candidate
         // labels must survive this first save even when Style would otherwise
@@ -1537,13 +1543,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             ? styleTagName
             : ResolveFieldRawName(SupportedTag.Style, format, context.Config);
         using var file = TagLib.File.Create(context.FilePath);
+        var storage = CreateStorageDecodingContext(
+            context.Extension, context.Separator, context.GenreIsAtomic);
         var storedStyles = NormalizeStyleValues(
-            ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
+            ReadStoredStyleTokens(file, context.Extension, styleTagName, storage),
             context.Separator,
             context.GenreAliasMap,
             context.GenreBlockList,
             context.SplitCompositeGenres,
-            context.GenreIsAtomic, context.GenreSpellingConventions);
+            storage.IsAtomic, context.GenreSpellingConventions);
         var remainingStyles = RemoveConfirmedMoodLabels(storedStyles, confirmedLabels);
         if (remainingStyles.Count == storedStyles.Count)
         {
@@ -1606,9 +1614,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             .ToList();
 
     private static IEnumerable<string> ReadStoredStyleTokens(
-        TagLib.File file, string extension, string styleTagName, Func<string, bool> isAtomic)
+        TagLib.File file,
+        string extension,
+        string styleTagName,
+        GenreValueTokenizer.StorageDecodingContext storage)
         => ReadRawTagValues(file, extension, styleTagName)
-            .SelectMany(value => GenreValueTokenizer.Tokenize(value, extension, normalizationEnabled: false, isAtomic: isAtomic));
+            .SelectMany(value => GenreValueTokenizer.DecodeStorageList(value, storage));
 
     /// <summary>
     /// Capitalizes only ordinary spellings. A value with an explicit Original

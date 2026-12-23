@@ -235,6 +235,31 @@ public sealed class PersonalGenreApiController : ControllerBase
         }
     }
 
+    /// <summary>
+    /// Read-only preview of the normalization review for one saved Genre/Style
+    /// taxonomy row. It writes nothing; the returned revision must be echoed by
+    /// the approval.
+    /// </summary>
+    [HttpGet("taxonomy/{taxonId}/normalization-review")]
+    public async Task<IActionResult> GetTaxonNormalizationReview(
+        string taxonId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var review = await _service.GetTaxonNormalizationReviewAsync(taxonId, cancellationToken);
+            return review is null ? NotFound() : Ok(review);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings(CancellationToken cancellationToken)
     {
@@ -465,17 +490,35 @@ public sealed class PersonalGenreApiController : ControllerBase
     /// <summary>
     /// Applies one independent decision per component of a split review in a single
     /// revision-checked write. A missing component is a validation error, never an
-    /// implicit drop.
+    /// implicit drop. Exactly one source discriminator identifies the review: the
+    /// proposal signature for flagged values, or the taxonomy row id for an
+    /// explicit normalization.
     /// </summary>
     [HttpPost("composite-proposals/apply-split")]
     public async Task<IActionResult> ApplySplit(
         [FromBody] PersonalGenreSplitApplyRequest request,
         CancellationToken cancellationToken)
     {
-        if (request is null || string.IsNullOrWhiteSpace(request.Signature)
-            || request.Components is null || request.Components.Count == 0)
+        if (request is null || request.Components is null || request.Components.Count == 0)
         {
-            return BadRequest(new { error = "A split review needs a proposal and a decision for every component." });
+            return BadRequest(new { error = "A split review needs a source and a decision for every component." });
+        }
+
+        var hasSignature = !string.IsNullOrWhiteSpace(request.Signature);
+        var hasSourceTaxon = !string.IsNullOrWhiteSpace(request.SourceTaxonId);
+        if (hasSignature == hasSourceTaxon)
+        {
+            return BadRequest(new
+            {
+                error = "A split review needs exactly one source: a proposal signature or a taxonomy row."
+            });
+        }
+        if (hasSourceTaxon && string.IsNullOrWhiteSpace(request.ExpectedRevision))
+        {
+            return BadRequest(new
+            {
+                error = "A taxonomy normalization needs the revision returned by its preview."
+            });
         }
 
         var decisions = request.Components.Select(component => new PersonalGenreComponentDecision(
@@ -489,8 +532,11 @@ public sealed class PersonalGenreApiController : ControllerBase
             component.Regions)).ToArray();
         try
         {
-            var applied = await _service.ApplySplitDecisionsAsync(
-                request.Signature, decisions, request.ExpectedRevision, cancellationToken);
+            var applied = hasSourceTaxon
+                ? await _service.ApplyTaxonNormalizationAsync(
+                    request.SourceTaxonId!, decisions, request.ExpectedRevision!, cancellationToken)
+                : await _service.ApplySplitDecisionsAsync(
+                    request.Signature!, decisions, request.ExpectedRevision, cancellationToken);
             return applied ? Ok() : NotFound();
         }
         catch (ArgumentException ex)
@@ -1158,8 +1204,13 @@ public sealed class PersonalGenreCompositeProposalDecision
 /// <summary>One independent decision in an approved split review.</summary>
 public sealed class PersonalGenreSplitApplyRequest
 {
+    /// <summary>Flagged-proposal discriminator. Mutually exclusive with SourceTaxonId.</summary>
     public string? Signature { get; set; }
 
+    /// <summary>Taxonomy-row discriminator. Mutually exclusive with Signature.</summary>
+    public string? SourceTaxonId { get; set; }
+
+    /// <summary>Required for a taxonomy row: the revision its preview returned.</summary>
     public string? ExpectedRevision { get; set; }
 
     public List<PersonalGenreComponentDecisionRequest>? Components { get; set; }

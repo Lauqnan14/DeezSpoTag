@@ -1101,4 +1101,70 @@ public sealed class GenreNormalizationMigrationTest : IDisposable
         // Reading again must not have quietly marked it loaded either.
         Assert.False(provider.IsLoaded);
     }
+
+    [Fact]
+    public async Task CommaListRepairRunsAfterNormalizationMigrations_AndRepairsBothLists()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            NormalizeGenreTags: true,
+            SplitRules: [new PersonalGenreSplitRule("House, Soul", ["House", "Soul"])]));
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            PersonalGenreCompositeProposal.UnknownKind + ":"
+                + GenreTagAliasNormalizer.ToLookupKey("House, Mystery"),
+            "House, Mystery",
+            [],
+            Kind: PersonalGenreCompositeProposal.UnknownKind));
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        var service = new DeezSpoTag.Web.Services.PersonalGenreService(
+            store,
+            new DeezSpoTag.Services.Library.LibraryRepository(
+                new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(_directory, "library.db")
+                }).Build(),
+                NullLogger<DeezSpoTag.Services.Library.LibraryRepository>.Instance),
+            NullLogger<DeezSpoTag.Web.Services.PersonalGenreService>.Instance,
+            provider);
+
+        await service.RepairCommaJoinedListsAsync();
+
+        Assert.True(await store.HasMigrationAsync(
+            DeezSpoTag.Web.Services.PersonalGenreService.CommaListRepairMigrationName));
+        Assert.Empty((await store.GetSettingsAsync()).SplitRules ?? []);
+        var pending = Assert.Single(await store.GetCompositeProposalsAsync("pending"));
+        Assert.Equal("Mystery", pending.RawValue);
+    }
+
+    /// <summary>
+    /// The repair must be awaited in startup after the normalization migrations
+    /// and before the host starts its workers, or a worker could learn from a
+    /// half-repaired database.
+    /// </summary>
+    [Fact]
+    public void CommaListRepairIsWiredAfterNormalizationAndBeforeWorkersStart()
+    {
+        var program = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory, "..", "..", "..", "..",
+            "DeezSpoTag.Web", "Program.cs"));
+
+        // Top-level statements run before the method declarations appear in
+        // the file, so check the call order and then the body of the method
+        // that startup awaits.
+        var initializeCall = program.IndexOf("await InitializeApplicationAsync(app);", StringComparison.Ordinal);
+        var hostRun = program.IndexOf("await app.RunAsync();", StringComparison.Ordinal);
+        Assert.True(initializeCall >= 0, "startup initialization call missing");
+        Assert.True(hostRun > initializeCall, "startup initialization must complete before workers start");
+
+        var bodyStart = program.IndexOf("static async Task InitializeApplicationAsync", StringComparison.Ordinal);
+        var bodyEnd = program.IndexOf("static async Task RunStartupMigrationsAsync", StringComparison.Ordinal);
+        Assert.True(bodyStart >= 0 && bodyEnd > bodyStart, "startup initialization body missing");
+        var body = program[bodyStart..bodyEnd];
+        var normalization = body.IndexOf("MigrateAndPrimeAsync", StringComparison.Ordinal);
+        var repair = body.IndexOf("RepairCommaJoinedListsAsync", StringComparison.Ordinal);
+
+        Assert.True(normalization >= 0, "normalization migration call missing from startup");
+        Assert.True(repair > normalization, "comma-list repair must run after normalization migrations");
+    }
 }

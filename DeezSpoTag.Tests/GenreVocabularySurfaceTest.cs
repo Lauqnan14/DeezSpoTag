@@ -57,7 +57,7 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
             const source=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/personal-genre.js','utf8');
             const start=source.indexOf('    function renderCompositeReview()');assert(start>=0);
             const end=source.indexOf('\n    function ',start+10);assert(end>start);
-            const functions=['renderCompositeReview','renderPicker','pickerOptions','pickerOptionHtml','linkedPickerField','bindTaxonomy','bindMaintenance','handleVocabularyTokenClick'];
+            const functions=['renderCompositeReview','renderTaxonNormalizationReview','renderPicker','pickerOptions','pickerOptionHtml','linkedPickerField','bindTaxonomy','bindMaintenance','handleVocabularyTokenClick'];
             const fn=functions.map(name=>{const begin=source.indexOf('    function '+name+'(');
                 const finish=source.indexOf('\n    function ',begin+10);return source.slice(begin,finish);}).join('\n');
             const body={innerHTML:''};

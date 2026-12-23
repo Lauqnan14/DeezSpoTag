@@ -30,6 +30,11 @@
         splitMapOpen: {},
         // Set while the shared Add/Update Taxonomy editor is open from a review.
         reviewEditor: null,
+        // Explicit taxonomy normalization is a transient review, never a
+        // persisted proposal. The source element restores focus on close.
+        taxonomyNormalizationReview: null,
+        taxonomyNormalizationBusy: false,
+        taxonomyNormalizationSource: null,
         // Which already-saved normalization rule is being edited inline.
         savedRuleEdit: null,
         // Normalized Tags starts collapsed in browse mode; edit mode and
@@ -316,13 +321,7 @@
         } catch {
             state.compositeProposals = [];
         }
-        const pending = new Set(state.compositeProposals.map(item => item.signature));
-        Object.keys(state.splitDecisions).forEach(key => {
-            if (!pending.has(key.split('|')[0])) delete state.splitDecisions[key];
-        });
-        Object.keys(state.splitMapOpen).forEach(key => {
-            if (!pending.has(key.split('|')[0])) delete state.splitMapOpen[key];
-        });
+        pruneReviewDecisions();
         renderCompositeReview();
     }
 
@@ -566,18 +565,21 @@
         const body = byId('pgCompositeReviewBody');
         if (!body) return;
         const saved = renderSavedNormalizationPreferences();
+        const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
+        const columns = editing ? 9 : 6;
         // Unknown detection is independent of the combined-value setting.
         const items = state.compositeProposals || [];
         if (!items.length) {
             body.innerHTML = saved;
+            renderTaxonNormalizationReview();
             return;
         }
 
-        const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
-        const columns = editing ? 9 : 6;
-        const heading = '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
-            'Flagged Tags <small>' + items.length + ' value' +
-            (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>';
+        const heading = items.length
+            ? '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
+                'Flagged Tags <small>' + items.length + ' value' +
+                (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>'
+            : '';
         const rows = items.map(item => {
             if (editing && item.splitSuggested && typeof renderSplitReview === 'function') {
                 return renderSplitReview(item, columns);
@@ -641,6 +643,7 @@
                     actions + '</div></td></tr>';
         }).join('');
         body.innerHTML = heading + rows + saved;
+        renderTaxonNormalizationReview();
         if (typeof applySplitMapFilters === 'function') applySplitMapFilters();
     }
 
@@ -708,7 +711,8 @@
     }
 
     function applySplitMapFilters() {
-        (byId('pgCompositeReviewBody')?.querySelectorAll?.('.pg-split-map') || []).forEach(panel => {
+        ['pgCompositeReviewBody', 'pgTaxonNormalizeReviewBody'].flatMap(id =>
+            [...(byId(id)?.querySelectorAll?.('.pg-split-map') || [])]).forEach(panel => {
             const query = (state.splitMapQueries[panel.dataset.pgSplitMap] || '').trim().toLowerCase();
             let shown = 0;
             const options = panel.querySelectorAll('.pg-picker-option');
@@ -779,7 +783,8 @@
         return '<tr class="gi-split-review-row"><td colspan="' + columns + '">' +
             '<div class="pg-split-review" data-pg-split-signature="' + escapeAttribute(item.signature) + '">' +
             '<div class="pg-split-review__head"><strong class="gi-term-name">' + escapeHtml(item.rawValue) +
-            '</strong><span class="genre-intelligence-badge genre-intelligence-badge-pending">Split review</span>' +
+            '</strong><span class="genre-intelligence-badge genre-intelligence-badge-pending">' +
+            (item.taxonomySource ? 'Normalize review' : 'Split review') + '</span>' +
             '<span class="helper">' + decided + ' of ' + components.length + ' components decided · nothing written yet</span></div>' +
             '<div class="pg-split-components">' + cards + '</div>' +
             '<div class="pg-split-preview">' +
@@ -790,21 +795,35 @@
             '<div><span class="download-section-title">Blocked components</span>' + splitChips(preview.blocked, 'blocked') + '</div>' +
             '</div>' +
             '<div class="pg-split-approve"><span class="helper" role="status">' + escapeHtml(status) + '</span>' +
+            (item.taxonomySource
+                ? '<button type="button" class="action-btn action-btn-sm" data-pg-split-cancel="' +
+                    escapeAttribute(item.signature) + '">Cancel</button>'
+                : '') +
             '<button type="button" class="action-btn action-btn-sm gi-btn--primary" data-pg-split-approve="' +
-            escapeAttribute(item.signature) + '"' + (blocked ? ' disabled="disabled"' : '') + '>Approve split</button>' +
+            escapeAttribute(item.signature) + '"' + (blocked ? ' disabled="disabled"' : '') + '>' +
+            (item.taxonomySource ? 'Approve normalization' : 'Approve split') + '</button>' +
             '</div></div></td></tr>';
     }
 
     function findSplitContext(key) {
         const parts = String(key || '').split('|');
-        const item = (state.compositeProposals || []).find(proposal => proposal.signature === parts[0]);
+        const transient = taxonomyReviewItem();
+        const item = (state.compositeProposals || []).find(proposal => proposal.signature === parts[0])
+            || (transient && transient.signature === parts[0] ? transient : null);
         const index = Number(parts[1]);
         const component = item?.components?.[index];
         return item && component ? { item, index, component } : null;
     }
 
     async function approveSplit(signature) {
-        const item = (state.compositeProposals || []).find(proposal => proposal.signature === signature);
+        const active = state.taxonomyNormalizationReview;
+        const taxonomyReview = active && signature === taxonomySignature(active.sourceTaxonId)
+            ? active : null;
+        // A double click must not send the same taxonomy approval twice.
+        if (taxonomyReview && state.taxonomyNormalizationBusy) return;
+        const item = taxonomyReview
+            ? taxonomyReviewItem()
+            : (state.compositeProposals || []).find(proposal => proposal.signature === signature);
         if (!item || !item.splitSuggested) return;
         const components = item.components || [];
         const unresolved = components.filter((component, index) =>
@@ -827,6 +846,43 @@
                 regions: decision.regions || null
             };
         });
+
+        if (taxonomyReview) {
+            // The transient signature is a UI key only. The approval carries the
+            // saved taxon id and the revision the preview was computed from.
+            if (hasDirtyVocabularyDrafts()) {
+                setStatus('Save vocabulary edits before approving this normalization.', 'error');
+                return;
+            }
+            state.taxonomyNormalizationBusy = true;
+            const sourceTaxonId = taxonomyReview.sourceTaxonId;
+            try {
+                await requestJson(apiBase + '/composite-proposals/apply-split', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        sourceTaxonId: sourceTaxonId,
+                        expectedRevision: taxonomyReview.revision,
+                        components: decisions
+                    })
+                });
+                state.settings = await requestJson(apiBase + '/settings');
+                renderSettings({ preserveDrafts: true });
+                await reloadTaxonomy();
+                await loadCompositeProposals();
+                clearTaxonomyReviewDecisions(sourceTaxonId);
+                state.taxonomyNormalizationReview = null;
+                renderCompositeReview();
+                restoreNormalizationFocus(sourceTaxonId);
+                setStatus('Normalization approved. The saved split now applies to Genre and Style values.', 'success');
+            } catch (error) {
+                // Keep every choice and the review so the user can retry or cancel.
+                setStatus(error.message || 'The normalization could not be saved.', 'error');
+            } finally {
+                state.taxonomyNormalizationBusy = false;
+            }
+            return;
+        }
+
         try {
             await requestJson(apiBase + '/composite-proposals/apply-split', {
                 method: 'POST',
@@ -878,8 +934,11 @@
     }
 
     function bindSplitReview() {
-        const host = byId('pgCompositeReviewBody');
-        host?.addEventListener('click', event => {
+        // The flagged-tag review and the explicit taxonomy review share these
+        // handlers; only the host table differs.
+        const reviewHosts = [byId('pgCompositeReviewBody'), byId('pgTaxonNormalizeReviewBody')]
+            .filter(Boolean);
+        const onSplitReviewClick = event => {
             if (!byId('personalGenrePage')?.classList.contains('pg-editing')) return;
             const option = event.target.closest?.('.pg-split-map-options [data-pg-option-value]');
             if (option) {
@@ -912,7 +971,8 @@
                 if (action === 'map') {
                     state.splitMapOpen[key] = state.splitMapOpen[key] !== true;
                     renderCompositeReview();
-                    host.querySelectorAll('[data-pg-split-map]').forEach(panel => {
+                    ['pgCompositeReviewBody', 'pgTaxonNormalizeReviewBody'].flatMap(id =>
+                        [...(byId(id)?.querySelectorAll?.('[data-pg-split-map]') || [])]).forEach(panel => {
                         if (panel.dataset.pgSplitMap === key) {
                             panel.querySelector('.pg-split-map-search')?.focus();
                         }
@@ -938,21 +998,31 @@
                 return;
             }
 
+            const cancel = event.target.closest?.('[data-pg-split-cancel]');
+            if (cancel) {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelTaxonNormalization();
+                return;
+            }
+
             const approve = event.target.closest?.('[data-pg-split-approve]');
             if (approve) {
                 event.preventDefault();
                 event.stopPropagation();
                 void approveSplit(approve.dataset.pgSplitApprove);
             }
-        });
+        };
+        reviewHosts.forEach(host => host.addEventListener('click', onSplitReviewClick));
 
-        host?.addEventListener('input', event => {
+        const onSplitReviewInput = event => {
             if (!event.target.matches?.('.pg-split-map-search')) return;
             const panel = event.target.closest('[data-pg-split-map]');
             if (!panel) return;
             state.splitMapQueries[panel.dataset.pgSplitMap] = event.target.value;
             applySplitMapFilters();
-        });
+        };
+        reviewHosts.forEach(host => host.addEventListener('input', onSplitReviewInput));
 
         // The Mood/Style overlap choice is shared settings, saved through the
         // settings endpoint like the separators. Flagged overlaps depend on
@@ -1049,12 +1119,13 @@
             }
         });
 
-        host?.addEventListener('toggle', event => {
+        const onNormalizedToggle = event => {
             const details = event.target.closest?.('.gi-normalized-tags-details');
             if (!details || state.normalizedTagsExpanded === details.open) return;
             state.normalizedTagsExpanded = details.open === true;
             renderCompositeReview();
-        }, true);
+        };
+        reviewHosts.forEach(host => host.addEventListener('toggle', onNormalizedToggle, true));
 
         byId('pgReviewEditorCancel')?.addEventListener('click', () => {
             if (!state.reviewEditor) {
@@ -1066,6 +1137,152 @@
             renderCompositeReview();
             setStatus('Addition canceled. That component is still unresolved.', 'success');
         });
+    }
+
+    // ---------- Explicit taxonomy normalization: transient, never a proposal ----------
+
+    /// A taxonomy review reuses the flagged-tag review UI and its decision keys.
+    /// Its signature is a UI key only; the approval sends the saved taxon id.
+    function taxonomySignature(sourceTaxonId) {
+        return 'taxonomy:' + sourceTaxonId;
+    }
+
+    function enabledCompositeSeparators() {
+        return state.settings?.compositeSeparators || ['/', '\\', '&'];
+    }
+
+    /// The Normalize action is offered for the two kinds a split can write and
+    /// only when the name contains a separator the settings currently enable.
+    /// The server stays authoritative: it explains when no review can be built.
+    function canNormalizeTaxon(item) {
+        if (!item || !item.name) return false;
+        const kind = String(item.kind || '').toLowerCase();
+        if (kind !== 'genre' && kind !== 'style') return false;
+        // R&B and its variants are single terms. The ampersand is part of the
+        // name, never a separator to review.
+        const name = String(item.name).trim().toLowerCase();
+        if (name.includes('r&b') || name.includes('rhythm and blues') || name === 'rhythm & blues') return false;
+        return enabledCompositeSeparators().some(separator => String(item.name).includes(separator));
+    }
+
+    function normalizeTaxonAction(item) {
+        if (!canNormalizeTaxon(item)) return '';
+        return '<button class="action-btn action-btn-sm" type="button" data-pg-normalize-taxon="' +
+            escapeAttribute(item.id) + '">Normalize</button>';
+    }
+
+    function taxonomyReviewItem() {
+        const active = state.taxonomyNormalizationReview;
+        if (!active || !active.review) return null;
+        return { ...active.review, signature: taxonomySignature(active.sourceTaxonId), taxonomySource: true };
+    }
+
+    /// The explicit review lives in the vocabulary editor, beside the term
+    /// fields it normalizes, and reuses the flagged-tag review markup.
+    function renderTaxonNormalizationReview() {
+        const host = byId('pgTaxonNormalizeReviewBody');
+        if (!host) return;
+        const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
+        const transient = editing ? taxonomyReviewItem() : null;
+        host.innerHTML = transient ? renderSplitReview(transient, 9) : '';
+    }
+
+    /// A row edit is marked on the row until Save vocabulary sweeps it, and the
+    /// shared editors hold their own open drafts. Opening or approving a review
+    /// must not overwrite any of them through a reload or a render.
+    function hasDirtyVocabularyDrafts() {
+        if (state.reviewEditor || state.savedRuleEdit) return true;
+        const dirtyRow = '[data-pg-taxon][data-pg-edited="true"]';
+        return Boolean(document.querySelector?.('#pgTaxonomyBody ' + dirtyRow)
+            || byId('pgTaxonomyBody')?.querySelector?.(dirtyRow));
+    }
+
+    function clearTaxonomyReviewDecisions(sourceTaxonId) {
+        const signature = taxonomySignature(sourceTaxonId);
+        [state.splitDecisions, state.splitMapOpen, state.splitMapQueries].forEach(collection => {
+            Object.keys(collection || {}).forEach(key => {
+                if (key.split('|')[0] === signature) delete collection[key];
+            });
+        });
+    }
+
+    /// Decisions survive a proposal reload while their review is active, and are
+    /// dropped once it closes. They never touch another review's keys.
+    function pruneReviewDecisions() {
+        const pending = new Set((state.compositeProposals || []).map(item => item.signature));
+        if (state.taxonomyNormalizationReview) {
+            pending.add(taxonomySignature(state.taxonomyNormalizationReview.sourceTaxonId));
+        }
+        [state.splitDecisions, state.splitMapOpen].forEach(collection => {
+            Object.keys(collection || {}).forEach(key => {
+                if (!pending.has(key.split('|')[0])) delete collection[key];
+            });
+        });
+    }
+
+    /// The action button is re-created when the table re-renders, so a stored
+    /// element that is no longer connected is replaced by the matching new one.
+    function restoreNormalizationFocus(sourceTaxonId) {
+        const source = state.taxonomyNormalizationSource;
+        state.taxonomyNormalizationSource = null;
+        if (source && source.isConnected !== false) {
+            source.focus?.();
+            return;
+        }
+        byId('pgTaxonomyBody')?.querySelector?.(
+            '[data-pg-normalize-taxon="' + sourceTaxonId + '"]')?.focus?.();
+    }
+
+    async function openTaxonNormalization(taxonId, sourceElement) {
+        if (!taxonId || state.taxonomyNormalizationBusy) return;
+        if (hasDirtyVocabularyDrafts()) {
+            setStatus('Save vocabulary edits before opening a normalization review.', 'error');
+            return;
+        }
+        state.taxonomyNormalizationBusy = true;
+        state.taxonomyNormalizationSource = sourceElement
+            || byId('pgTaxonomyBody')?.querySelector?.('[data-pg-normalize-taxon="' + taxonId + '"]')
+            || null;
+        try {
+            const payload = await requestJson(
+                apiBase + '/taxonomy/' + encodeURIComponent(taxonId) + '/normalization-review');
+            const review = payload && payload.review;
+            if (!review || review.splitSuggested !== true
+                || !Array.isArray(review.components) || review.components.length < 2) {
+                state.taxonomyNormalizationSource = null;
+                setStatus('No normalization review is available for that term.', 'error');
+                return;
+            }
+            if (state.taxonomyNormalizationReview) {
+                clearTaxonomyReviewDecisions(state.taxonomyNormalizationReview.sourceTaxonId);
+            }
+            const sourceTaxonId = payload.sourceTaxonId || taxonId;
+            state.taxonomyNormalizationReview = {
+                sourceTaxonId: sourceTaxonId,
+                revision: payload.revision || '',
+                review: { ...review, signature: taxonomySignature(sourceTaxonId) }
+            };
+            const taxon = (state.taxonomy || []).find(entry => entry.id === sourceTaxonId);
+            if (taxon) fillTaxonForm(taxon);
+            renderCompositeReview();
+            setStatus('Review the components, then approve or cancel. Nothing is written yet.', 'success');
+        } catch (error) {
+            state.taxonomyNormalizationSource = null;
+            setStatus(error.message || 'The normalization review could not be opened.', 'error');
+        } finally {
+            state.taxonomyNormalizationBusy = false;
+        }
+    }
+
+    function cancelTaxonNormalization() {
+        const active = state.taxonomyNormalizationReview;
+        if (!active) return;
+        const sourceTaxonId = active.sourceTaxonId;
+        clearTaxonomyReviewDecisions(sourceTaxonId);
+        state.taxonomyNormalizationReview = null;
+        renderCompositeReview();
+        restoreNormalizationFocus(sourceTaxonId);
+        setStatus('Normalization review canceled. Nothing was saved.', 'success');
     }
 
     function readRegionDirectory(regions) {
@@ -1412,6 +1629,11 @@
             // A save opened from a split review must return to that review with
             // only its own component resolved; capture it before the form resets.
             const review = state.reviewEditor;
+            // An add from the explicit taxonomy review is not created here.
+            // Approval owns creation, so this form must neither pre-create the
+            // taxon nor bump the settings revision the preview is pinned to.
+            const taxonomyReviewAdd = Boolean(review && state.taxonomyNormalizationReview
+                && review.signature === taxonomySignature(state.taxonomyNormalizationReview.sourceTaxonId));
             if (!state.settings) {
                 setStatus('Genre settings are not loaded. Reload the vocabulary before saving.', 'error');
                 return;
@@ -1421,21 +1643,29 @@
             // blocked genres are saved every time, even when no vocabulary
             // term is being added or updated, so editing either on its own
             // never requires an ID or name.
-            try {
-                await saveSettings(collectSettings());
-            } catch (error) {
-                setStatus(error.message, 'error');
-                return;
+            if (!taxonomyReviewAdd) {
+                try {
+                    await saveSettings(collectSettings());
+                } catch (error) {
+                    setStatus(error.message, 'error');
+                    return;
+                }
             }
 
             const id = byId('pgTaxonId').value.trim();
             const name = byId('pgTaxonName').value.trim();
             if (!id && !name) {
+                if (taxonomyReviewAdd) {
+                    setStatus('Enter an ID and Original name to add this component.', 'error');
+                    return;
+                }
                 setStatus('Writing rules and blocked genres saved.', 'success');
                 return;
             }
             if (!id || !name) {
-                setStatus('Enter both ID and Original name to add or update a vocabulary term; writing rules and blocked genres were saved.', 'error');
+                setStatus(taxonomyReviewAdd
+                    ? 'Enter both ID and Original name to add this component.'
+                    : 'Enter both ID and Original name to add or update a vocabulary term; writing rules and blocked genres were saved.', 'error');
                 return;
             }
 
@@ -1471,7 +1701,7 @@
                 aliases: splitCsv(byId('pgTaxonAliases').value),
                 regions: collectTaxonRegions()
             };
-            if (existing) {
+            if (existing && !taxonomyReviewAdd) {
                 const edit = draftFor(existing.id);
                 edit.originalName = name;
                 edit.kind = kindToNumber(byId('pgTaxonKind').value);
@@ -1495,10 +1725,15 @@
             }
 
             try {
-                await requestJson(apiBase + '/taxonomy/custom', {
-                    method: 'POST',
-                    body: JSON.stringify(payload)
-                });
+                // The explicit taxonomy review records the proposed term and
+                // lets approval create it atomically with the split rule. Any
+                // other flow still creates the taxon before recording its outcome.
+                if (!taxonomyReviewAdd) {
+                    await requestJson(apiBase + '/taxonomy/custom', {
+                        method: 'POST',
+                        body: JSON.stringify(payload)
+                    });
+                }
                 if (review) {
                     state.splitDecisions[splitKey(review.signature, review.index, review.raw)] = {
                         action: 'add',
@@ -1512,10 +1747,12 @@
                 }
                 resetTaxonForm();
                 if (review) closeReviewEditor();
-                await reloadTaxonomy();
+                if (!taxonomyReviewAdd) await reloadTaxonomy();
                 if (review) {
                     renderCompositeReview();
-                    setStatus('Added "' + name + '" and returned to the split review.', 'success');
+                    setStatus(taxonomyReviewAdd
+                        ? 'Added "' + name + '" to the review. Approve the normalization to create it.'
+                        : 'Added "' + name + '" and returned to the split review.', 'success');
                 } else {
                     setStatus('Custom taxon "' + name + '" saved.', 'success');
                 }
@@ -1593,6 +1830,13 @@
                     pickerRemove.closest('[data-pg-taxon]'),
                     pickerRemove.dataset.pgRemovePicker,
                     pickerRemove.dataset.pgPickerValue);
+                return;
+            }
+
+            const normalize = event.target.closest('[data-pg-normalize-taxon]');
+            if (normalize) {
+                event.preventDefault();
+                void openTaxonNormalization(normalize.dataset.pgNormalizeTaxon, normalize);
                 return;
             }
 
@@ -2302,6 +2546,7 @@
     function renderTaxonomyRow(item) {
         const actions = '<div class="genre-intelligence-row-actions genre-intelligence-edit-only">' +
             '<button class="action-btn action-btn-sm" type="button" data-pg-edit-taxon="' + escapeAttribute(item.id) + '">Update</button>' +
+            normalizeTaxonAction(item) +
             (item.editable === true
                 ? '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-taxon="' + escapeAttribute(item.id) + '">Delete</button>'
                 : '') +

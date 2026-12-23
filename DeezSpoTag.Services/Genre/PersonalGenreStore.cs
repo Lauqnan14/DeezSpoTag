@@ -880,6 +880,109 @@ ON CONFLICT(name) DO NOTHING;
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Marks a one-time migration and reports whether this caller wrote the
+    /// marker. A concurrent repair that already marked the migration makes this
+    /// return false, so the loser can roll back instead of committing a second
+    /// set of changes.
+    /// </summary>
+    public async Task<bool> TryMarkMigrationAsync(
+        string name, string? detail, CancellationToken cancellationToken, WriteScope scope)
+    {
+        await using var command = new SqliteCommand("""
+INSERT INTO personal_genre_migration (name, applied_at_utc, detail)
+VALUES (@name, @appliedAt, @detail)
+ON CONFLICT(name) DO NOTHING;
+""", scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("appliedAt", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("detail", (object?)detail ?? DBNull.Value);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// The resolved file path of the library database, or null when the
+    /// connection is not a plain file (in-memory or URI).
+    /// </summary>
+    public string? GetDatabasePath()
+    {
+        if (string.IsNullOrWhiteSpace(_connectionString))
+        {
+            return null;
+        }
+
+        var dataSource = new SqliteConnectionStringBuilder(_connectionString).DataSource?.Trim();
+        if (string.IsNullOrWhiteSpace(dataSource)
+            || string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+            || dataSource.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return Path.GetFullPath(dataSource);
+    }
+
+    /// <summary>
+    /// Copies the resolved library database with SQLite's online backup API and
+    /// verifies the copy is readable before returning its path.
+    ///
+    /// The copy is taken from the live database, so it is a consistent snapshot
+    /// even while other connections are open. A caller that intends to mutate
+    /// stored preferences must treat a failure here as "do not repair": there is
+    /// no silent fallback to an unbacked write.
+    /// </summary>
+    public async Task<string> BackupDatabaseAsync(
+        string? destinationPath = null,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        var databasePath = GetDatabasePath()
+            ?? throw new InvalidOperationException(
+                "The library database is not a file, so it cannot be backed up.");
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            var directory = Path.Combine(Path.GetDirectoryName(databasePath)!, "genre-repair-backups");
+            destinationPath = Path.Combine(
+                directory,
+                $"genre-comma-list-repair-{DateTime.UtcNow:yyyyMMdd'T'HHmmssfff}-{Guid.NewGuid():N}.db");
+        }
+
+        destinationPath = Path.GetFullPath(destinationPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        var destinationConnectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = destinationPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString();
+        await using (var source = await OpenAsync(cancellationToken))
+        await using (var destination = new SqliteConnection(destinationConnectionString))
+        {
+            await destination.OpenAsync(cancellationToken);
+            source.BackupDatabase(destination);
+        }
+
+        // A backup file that exists but cannot be read would let the repair
+        // proceed with no way back, so readability is part of taking it.
+        var verifyConnectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = destinationPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString();
+        await using var verify = new SqliteConnection(verifyConnectionString);
+        await verify.OpenAsync(cancellationToken);
+        await using var check = new SqliteCommand("PRAGMA integrity_check;", verify);
+        var result = Convert.ToString(await check.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"The genre repair backup at '{destinationPath}' is not readable: {result}.");
+        }
+
+        return destinationPath;
+    }
+
     public const string LockLibraryIdentityName = "personal-genre-lock-catalog-id-v1";
 
     public async Task<string> GetLockLibraryIdentityAsync(CancellationToken cancellationToken = default)
@@ -1170,16 +1273,18 @@ SELECT
     public const string DecisionMigrationName = "style-construction-decisions-v1";
 
     public async Task<IReadOnlyList<PersonalGenreDecision>> GetDecisionsAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 SELECT id, source_value, target_taxon_id, input_field, priority, enabled, action, origin_kind
 FROM personal_genre_decision
 ORDER BY priority DESC, id;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var output = new List<PersonalGenreDecision>();
         while (await reader.ReadAsync(cancellationToken))
@@ -3146,17 +3251,19 @@ LIMIT 1;
 
     public async Task<bool> IsCompositeProposalSuppressedAsync(
         string signature,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         await using var command = new SqliteCommand(
             """
             SELECT 1 FROM personal_genre_composite_proposal
             WHERE signature = @signature AND status IN ('accepted', 'kept', 'ignored', 'blocked')
             LIMIT 1;
             """,
-            connection);
+            connection, scope?.Transaction);
         command.Parameters.AddWithValue("signature", signature);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
@@ -3241,16 +3348,37 @@ LIMIT 1;
     /// never reopened by this method.
     /// </summary>
     public async Task<bool> ReopenBlockedProposalAsync(
-        string signature, CancellationToken cancellationToken = default)
+        string signature, CancellationToken cancellationToken = default, WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         await using var command = new SqliteCommand(
             """
             UPDATE personal_genre_composite_proposal
             SET status = 'pending'
             WHERE signature = @signature AND status = 'blocked';
-            """, connection);
+            """, connection, scope?.Transaction);
+        command.Parameters.AddWithValue("signature", signature);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// Deletes one obsolete whole-list aggregate proposal as part of a repair.
+    ///
+    /// This is deliberately narrow: only a still-pending row is removed, and the
+    /// caller has already processed its individual tags in the same scope. It is
+    /// not a general proposal-decision API; Accept, Keep, Ignore and Block keep
+    /// using <see cref="SetCompositeProposalStatusAsync"/>.
+    /// </summary>
+    public async Task<bool> RemoveObsoleteListProposalAsync(
+        string signature, WriteScope scope, CancellationToken cancellationToken)
+    {
+        await using var command = new SqliteCommand(
+            """
+            DELETE FROM personal_genre_composite_proposal
+            WHERE signature = @signature AND status = 'pending';
+            """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("signature", signature);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }

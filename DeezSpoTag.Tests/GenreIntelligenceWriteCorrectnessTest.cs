@@ -5,11 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -609,6 +613,151 @@ public sealed class GenreIntelligenceWriteCorrectnessTest : IDisposable
         {
             Assert.Empty(ReadRaw(path, "SUBGENRE"));
         }
+    }
+
+    // ---------------------------------------------------------------- provider sequence end to end
+
+    /// <summary>
+    /// The reported sequence: a legacy provider aggregate is already on the file
+    /// and more provider passes keep merging values. Every pass must decode the
+    /// stored list first, so Genre Intelligence receives individual tags. The
+    /// aggregate must not return on a later pass, a second cleanup, or another
+    /// track.
+    /// </summary>
+    [Fact]
+    public async Task ProviderSequence_IndividualTagsDeduplicateBeforeGenreIntelligence()
+    {
+        var path = CreateAudio(".mp3");
+        SetGenre(path, "Electronic,Hip Hop,House");
+        SetRawValues(path, "STYLE", "Deep House,Trap");
+
+        await RunProviderPassAsync(path, ".mp3", ", ", genres: ["House"], styles: ["Trap"]);
+        await RunProviderPassAsync(path, ".mp3", ", ", genres: ["Soul"], styles: ["Deep House"]);
+
+        var providerGenres = AssertProviderValuesAreIndividual(path);
+        Assert.Equal(
+            new[] { "Electronic", "Hip Hop", "House", "Soul" },
+            providerGenres.OrderBy(value => value, StringComparer.OrdinalIgnoreCase));
+
+        var first = Clean(path);
+        Assert.Equal(
+            new[] { "Electronic", "Hip-Hop", "House", "Soul" },
+            first.Genres.OrderBy(value => value, StringComparer.Ordinal));
+        Assert.Equal(
+            new[] { "Deep House", "Trap" },
+            first.Styles.OrderBy(value => value, StringComparer.Ordinal));
+
+        // Later cleanups change no value: the resolved tags are already
+        // individual. Only the Style order can churn (an existing writer
+        // behavior), so values are compared as sets.
+        var second = Clean(path);
+        var third = Clean(path);
+        foreach (var resolution in new[] { second, third })
+        {
+            Assert.Equal(
+                first.Genres.OrderBy(value => value, StringComparer.Ordinal),
+                resolution.Genres.OrderBy(value => value, StringComparer.Ordinal));
+            Assert.Equal(
+                first.Styles.OrderBy(value => value, StringComparer.Ordinal),
+                resolution.Styles.OrderBy(value => value, StringComparer.Ordinal));
+        }
+
+        // Another track with the same provider sequence resolves the same
+        // individual outcomes and never inherits the first track's aggregate.
+        var other = CreateAudio(".mp3");
+        SetGenre(other, "Electronic,Hip Hop,House");
+        SetRawValues(other, "STYLE", "Deep House,Trap");
+        await RunProviderPassAsync(other, ".mp3", ", ", genres: ["House"], styles: ["Trap"]);
+        await RunProviderPassAsync(other, ".mp3", ", ", genres: ["Soul"], styles: ["Deep House"]);
+        AssertProviderValuesAreIndividual(other);
+        var otherResolution = Clean(other);
+        Assert.Equal(first.Genres, otherResolution.Genres);
+        Assert.Equal(first.Styles, otherResolution.Styles);
+        Assert.DoesNotContain(otherResolution.Genres, value => value.Contains(','));
+        Assert.DoesNotContain(otherResolution.Styles, value => value.Contains(','));
+    }
+
+    /// <summary>
+    /// Reads the physical Genre/Style values the provider pass left behind and
+    /// proves they are individual and unique. The aggregate string that was
+    /// stored before the passes must not survive as one value.
+    /// </summary>
+    private static List<string> AssertProviderValuesAreIndividual(string path)
+    {
+        var storage = LocalAutoTagRunner.CreateStorageDecodingContext(".mp3", ", ");
+        var genres = ReadStoredGenres(path)
+            .SelectMany(value => GenreValueTokenizer.DecodeStorageList(value, storage))
+            .ToList();
+        Assert.Equal(genres.Count, genres.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.DoesNotContain(genres, value =>
+            value.Contains("Hip Hop,House", StringComparison.OrdinalIgnoreCase));
+
+        var styles = ReadRaw(path, "STYLE")
+            .SelectMany(value => GenreValueTokenizer.DecodeStorageList(value, storage))
+            .ToList();
+        Assert.Equal(styles.Count, styles.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        return genres;
+    }
+
+    private static List<string> ReadStoredGenres(string path)
+    {
+        using var file = TagLib.File.Create(path);
+        return file.Tag.Genres
+            .Select(value => value.Trim())
+            .Where(value => value.Length > 0)
+            .ToList();
+    }
+
+    private static async Task RunProviderPassAsync(
+        string path,
+        string extension,
+        string separator,
+        List<string> genres,
+        List<string> styles)
+    {
+        var collaborators = (LocalAutoTagRunner.LocalAutoTagRunnerCollaborators)
+            Activator.CreateInstance(typeof(LocalAutoTagRunner.LocalAutoTagRunnerCollaborators))!;
+        collaborators.GetType()
+            .GetProperty(nameof(LocalAutoTagRunner.LocalAutoTagRunnerCollaborators.Logger))!
+            .SetValue(collaborators, NullLogger<LocalAutoTagRunner>.Instance);
+        var runner = new LocalAutoTagRunner(collaborators);
+
+        var source = new AutoTagTrack
+        {
+            Title = "Track",
+            Artists = ["Artist"],
+            Album = "Album",
+            Genres = genres,
+            Styles = styles
+        };
+        var config = new LocalAutoTagRunner.AutoTagRunnerConfig
+        {
+            Tags = ["genre", "style"],
+            OverwriteTags = ["genre", "style"],
+            MergeGenres = true,
+            MergeStyles = true,
+            Separators = new LocalAutoTagRunner.AutoTagSeparators
+            {
+                Id3 = separator,
+                Vorbis = separator,
+                Mp4 = separator
+            }
+        };
+        var settings = new DeezSpoTagSettings();
+
+        await runner.WriteTagsOnetaggerStyleAsync(
+            new LocalAutoTagRunner.TagWriteRequest
+            {
+                FilePath = path,
+                SourceTrack = source,
+                CoreTrack = LocalAutoTagRunner.BuildCoreTrack(source, separator, false, settings),
+                EffectiveTagSettings = new TagSettings { Genre = true, Style = true },
+                Config = config,
+                Settings = settings,
+                PlatformId = "test",
+                Separator = separator
+            },
+            CancellationToken.None);
     }
 
     private PersonalGenreResolution Clean(

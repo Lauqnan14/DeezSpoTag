@@ -122,6 +122,11 @@
                     <label class="sep-token"><input type="checkbox" data-pg-split-sep=":" /><code>:</code></label>
                 </div>
             </div>
+            @* Normalize opens the selected term here, in the same vocabulary
+               editor, and reuses the flagged-tag split review markup. *@
+            <table class="gi-review-block" id="pgTaxonNormalizeReview">
+                <tbody id="pgTaxonNormalizeReviewBody"></tbody>
+            </table>
                 <div class="download-section gi-writing-rules" id="pgWritingRules">
                 @* The legacy automatic splitting preference is retained in storage.
                    This hidden compatibility control is not submitted. *@

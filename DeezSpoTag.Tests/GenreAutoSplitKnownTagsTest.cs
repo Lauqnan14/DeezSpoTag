@@ -64,6 +64,21 @@ public sealed class GenreAutoSplitKnownTagsTest : IDisposable
     private static GenreSemanticSnapshot Snapshot(string raw, PersonalGenreTaxonKind field = PersonalGenreTaxonKind.Genre)
         => new([new GenreTagObservation(raw, field)], DateTimeOffset.UnixEpoch);
 
+    /// <summary>
+    /// One container value that held several tags: every observation carries
+    /// its own token as RawValue and the joined string only as OriginalValue,
+    /// exactly as the semantic reader records an ID3/MP4 list.
+    /// </summary>
+    private static GenreSemanticSnapshot ListSnapshot(
+        string original,
+        params string[] values)
+        => new(values.Select((value, index) =>
+            new GenreTagObservation(value, PersonalGenreTaxonKind.Genre, index)
+            {
+                OriginalValue = original,
+                PhysicalTag = "TCON"
+            }).ToArray(), DateTimeOffset.UnixEpoch);
+
     // ---------------------------------------------------------------- detector
 
     [Fact]
@@ -339,20 +354,126 @@ public sealed class GenreAutoSplitKnownTagsTest : IDisposable
     }
 
     [Fact]
-    public async Task On_CommaList_CreatesDedupedRuleAndLeavesNothingPending()
+    public async Task On_CommaList_CreatesRuleForGenuineCompositeOnlyAndOmitsBlockedPiece()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        const string original = "World/African/African Dancehall, Soul";
+
+        await service.RecordCompositeProposalsAsync(
+            new PersonalGenreSettings(AutoSplitKnownTags: true),
+            ListSnapshot(original, "World/African/African Dancehall", "Soul"), default);
+
+        var reopened = CreateStore();
+        var stored = await reopened.GetSettingsAsync();
+        // The rule belongs to the genuine composite token, never to the list
+        // it arrived in. World is blocked, so it is omitted and not persisted
+        // as a new blocklist entry.
+        var rule = Assert.Single(stored.SplitRules!);
+        Assert.Equal("World/African/African Dancehall", rule.SourceValue);
+        Assert.Equal(new[] { "African Music", "African Dancehall" }, rule.Parts);
+        Assert.DoesNotContain("World", rule.Parts);
+        Assert.Null(stored.GenreTagBlockList);
+        Assert.Empty(await reopened.GetCompositeProposalsAsync("pending"));
+    }
+
+    [Fact]
+    public async Task On_CommaListKnownOnly_JudgedPerTag_CreatesNoWholeListRuleOrFlag()
     {
         var store = CreateStore();
         var service = CreateService(store);
 
         await service.RecordCompositeProposalsAsync(
             new PersonalGenreSettings(AutoSplitKnownTags: true),
-            Snapshot("Country, Folk, World, & Country, Folk"), default);
+            ListSnapshot("House, Soul", "House", "Soul"), default);
 
         var reopened = CreateStore();
-        var rule = Assert.Single((await reopened.GetSettingsAsync()).SplitRules!
-            .Where(item => item.SourceValue == "Country, Folk, World, & Country, Folk"));
-        Assert.Equal(new[] { "Country", "Folk" }, rule.Parts);
+        Assert.Empty((await reopened.GetSettingsAsync()).SplitRules ?? []);
         Assert.Empty(await reopened.GetCompositeProposalsAsync("pending"));
+    }
+
+    [Fact]
+    public async Task On_CommaListKnownPlusUnknown_FlagsOnlyTheUnknownTag()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+
+        await service.RecordCompositeProposalsAsync(
+            new PersonalGenreSettings(),
+            ListSnapshot("Country, Brandnewpiece", "Country", "Brandnewpiece"), default);
+
+        var pending = Assert.Single(await CreateStore().GetCompositeProposalsAsync("pending"));
+        Assert.Equal("Brandnewpiece", pending.RawValue);
+        Assert.DoesNotContain(pending.SourceValues ?? [], value => value.Contains(','));
+    }
+
+    [Fact]
+    public async Task On_CommaListWithGenuineComposite_AutoSplitOff_KeepsCompositeForReview()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+
+        await service.RecordCompositeProposalsAsync(
+            new PersonalGenreSettings(),
+            ListSnapshot(
+                "World/African/African Dancehall, Soul",
+                "World/African/African Dancehall",
+                "Soul"), default);
+
+        var pending = Assert.Single(await CreateStore().GetCompositeProposalsAsync("pending"));
+        Assert.Equal("World/African/African Dancehall", pending.RawValue);
+    }
+
+    [Fact]
+    public async Task On_CommaList_KeptCombinedChildIsNotReflaggedWhileUnknownStays()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        var settings = new PersonalGenreSettings(
+            SplitRules: [new PersonalGenreSplitRule("Brandnewpiece", [], KeepCombined: true)]);
+        await store.SaveSettingsAsync(settings);
+
+        await service.RecordCompositeProposalsAsync(
+            settings, ListSnapshot("Brandnewpiece, Mystery", "Brandnewpiece", "Mystery"), default);
+
+        var pending = Assert.Single(await CreateStore().GetCompositeProposalsAsync("pending"));
+        Assert.Equal("Mystery", pending.RawValue);
+    }
+
+    [Fact]
+    public async Task On_CommaList_IgnoredChildIsNotReflaggedWhileUnknownStays()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            "unknown:" + GenreTagAliasNormalizer.ToLookupKey("Brandnewpiece"),
+            "Brandnewpiece", [], Status: "ignored", Kind: PersonalGenreCompositeProposal.UnknownKind));
+
+        await service.RecordCompositeProposalsAsync(
+            new PersonalGenreSettings(),
+            ListSnapshot("Brandnewpiece, Mystery", "Brandnewpiece", "Mystery"), default);
+
+        var pending = Assert.Single(await CreateStore().GetCompositeProposalsAsync("pending"));
+        Assert.Equal("Mystery", pending.RawValue);
+    }
+
+    [Fact]
+    public async Task On_CommaList_FieldIdentityIsKeptPerIndividualTag()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        const string original = "Country, Brandnewpiece";
+        var snapshot = new GenreSemanticSnapshot(
+        [
+            new GenreTagObservation("Brandnewpiece", PersonalGenreTaxonKind.Genre, 0) { OriginalValue = original },
+            new GenreTagObservation("Brandnewpiece", PersonalGenreTaxonKind.Style, 1) { OriginalValue = original }
+        ], DateTimeOffset.UnixEpoch);
+
+        await service.RecordCompositeProposalsAsync(new PersonalGenreSettings(), snapshot, default);
+
+        var pending = Assert.Single(await CreateStore().GetCompositeProposalsAsync("pending"));
+        Assert.Equal("Brandnewpiece", pending.RawValue);
+        Assert.Equal(new[] { "Genre", "Style" }, pending.Fields!.OrderBy(field => field).ToArray());
     }
 
     [Fact]

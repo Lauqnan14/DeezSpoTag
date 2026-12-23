@@ -454,7 +454,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Services/Utils/AppDataPathResolver.cs)
         add_tests_matching '^AppDataPathsTest$' ;;
       DeezSpoTag.Web/Controllers/Api/PersonalGenreApiController.cs|DeezSpoTag.Web/Services/PersonalGenreService.cs)
-        add_tests_matching '^(GenreVocabularySurface|GenreVocabularyEdit|GenreTaxonomyRegion|GenreNormalizationMigration|StyleConstructionPreview|GenreAutoSplitKnownTags)Test$' ;;
+        add_tests_matching '^(GenreVocabularySurface|GenreVocabularyEdit|GenreTaxonomyRegion|GenreNormalizationMigration|GenreCommaListMigration|StyleConstructionPreview|GenreAutoSplitKnownTags)Test$' ;;
       DeezSpoTag.Web/Services/GenreIntelligenceResolutionContext.cs)
         add_tests_matching '^GenreIntelligenceResolutionParityTest$' ;;
       scripts/genre/build_genre_taxonomy.py)

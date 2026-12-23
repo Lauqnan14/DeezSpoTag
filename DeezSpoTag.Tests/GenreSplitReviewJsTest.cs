@@ -48,6 +48,7 @@ public sealed class GenreSplitReviewJsTest
 
         var escaping = Slice("    function escapeHtml(", "    function escapeAttribute(");
         var review = Slice("    function renderCompositeReview()", "    function readRegionDirectory(");
+        var row = Slice("    function renderTaxonomyRow(", "    function taxonomyOrigin(");
         var formStart = script.IndexOf("        byId('pgTaxonForm')?.addEventListener('submit'", StringComparison.Ordinal);
         var formEnd = script.IndexOf("        byId('pgTaxonomyTable')?.addEventListener('click'", formStart, StringComparison.Ordinal);
         Assert.True(formStart >= 0 && formEnd > formStart, "The taxonomy form submit must stay findable.");
@@ -77,6 +78,7 @@ public sealed class GenreSplitReviewJsTest
             let editing = true;
             element('personalGenrePage').classList = { contains: name => name === 'pg-editing' && editing };
             const reviewHost = element('pgCompositeReviewBody', '');
+            element('pgTaxonNormalizeReviewBody', '');
             const separatorHost = element('pgSplitSeparators');
             element('pgTaxonomyBody', '');
             element('pgTaxonDetails');
@@ -104,6 +106,8 @@ public sealed class GenreSplitReviewJsTest
                 settings: { revision: 'rev-1', compositeSeparators: ['/', '\\', '&'] },
                 compositeProposals: [],
                 splitDecisions: {}, splitMapQueries: {}, splitMapOpen: {}, reviewEditor: null,
+                taxonomyNormalizationReview: null, taxonomyNormalizationBusy: false,
+                taxonomyNormalizationSource: null,
                 options: {}, pickerOptionHtml: {}, savedRuleEdit: null
             };
             const calls = [];
@@ -165,6 +169,12 @@ public sealed class GenreSplitReviewJsTest
             }
             function syncParentFieldVisibility() {}
             function fillTaxonRegions(regions) {}
+            function fillTaxonForm(taxon) { byId('pgTaxonName').value = taxon.name || ''; }
+            function renderTokenCell() { return ''; }
+            function renderRegionsCell() { return ''; }
+            function renderOriginCell() { return ''; }
+            function renderResearch() { return ''; }
+            function isUniversal() { return false; }
 
             function component(raw, taxonId, name, kind, atomic) {
                 return {
@@ -190,6 +200,8 @@ public sealed class GenreSplitReviewJsTest
             """ + escaping + """
 
             """ + review + """
+
+            """ + row + """
 
             function bindTaxonFormSubmit() {
             """ + formSubmit + """
@@ -531,6 +543,369 @@ public sealed class GenreSplitReviewJsTest
                 assert.equal(state.reviewEditor, null);
                 assert.equal(byId('pgTaxonDetails').open, false);
                 assert.match(messages[messages.length - 1].message, /returned to the split review/);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_EditOnlyAndSeparatorAware()
+    {
+        Run("""
+            const combined = { id: 'soul-funk', name: 'Funk / Soul', kind: 'genre' };
+            assert.equal(canNormalizeTaxon(combined), true, 'Genre with an enabled separator');
+            assert.equal(canNormalizeTaxon({ ...combined, kind: 'style' }), true, 'Style with an enabled separator');
+            assert.equal(canNormalizeTaxon({ ...combined, kind: 'mood' }), false, 'Mood rows are not normalizable');
+            assert.equal(canNormalizeTaxon({ ...combined, name: 'Funk Soul' }), false, 'No separator');
+            state.settings.compositeSeparators = ['&'];
+            assert.equal(canNormalizeTaxon(combined), false, 'A disabled separator does not offer review');
+            assert.equal(canNormalizeTaxon({ ...combined, name: 'Funk & Soul' }), true, 'An enabled separator does');
+            state.settings.compositeSeparators = ['/', '\\', '&'];
+
+            // Normalize sits in the same edit-only Actions cell as Update and
+            // Delete, so browse mode hides it exactly like the other row actions.
+            const html = renderTaxonomyRow({ ...combined, editable: true });
+            const actions = html.slice(html.lastIndexOf('<div class="genre-intelligence-row-actions'));
+            assert.match(actions, /genre-intelligence-edit-only/);
+            assert.match(actions, /data-pg-edit-taxon="soul-funk"/);
+            assert.match(actions, /<button[^>]*type="button"[^>]*data-pg-normalize-taxon="soul-funk"/);
+            assert.match(actions, /data-pg-delete-taxon="soul-funk"/);
+            assert.doesNotMatch(renderTaxonomyRow({ id: 'm1', name: 'Jazz / Blues', kind: 'mood' }),
+                /data-pg-normalize-taxon/);
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_PreviewDoesNotSave()
+    {
+        Run("""
+            (async () => {
+            const beforeSettings = JSON.stringify(state.settings);
+            const beforeTaxonomy = JSON.stringify(state.taxonomy);
+            state.compositeProposals = [{ signature: 'unknown:keep', rawValue: 'Keep',
+                kind: 'unknown', occurrences: 1, fields: ['Genre'], parts: [] }];
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Soul', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Soul', 'soul', 'Soul', 'Genre')] } };
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            await openTaxonNormalization('soul', { focus() {} });
+            assert.equal(calls.length, 1, 'exactly one read');
+            assert.equal(calls[0].options, undefined, 'a plain GET');
+            assert.match(calls[0].url, /\/taxonomy\/soul\/normalization-review$/);
+            assert.equal(calls.filter(call => call.options?.method).length, 0, 'no write of any kind');
+            assert.equal(JSON.stringify(state.settings), beforeSettings, 'settings untouched');
+            assert.equal(JSON.stringify(state.taxonomy), beforeTaxonomy, 'taxonomy untouched');
+            assert.deepEqual(state.compositeProposals.map(item => item.signature), ['unknown:keep'],
+                'existing proposal rows are preserved');
+            assert.ok(state.taxonomyNormalizationReview, 'the preview is transient review state');
+            const html = byId('pgTaxonNormalizeReviewBody').innerHTML;
+            assert.equal((html.match(/data-pg-split-signature="taxonomy:soul"/g) || []).length, 1);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_DirtyVocabularyIsNotDiscarded()
+    {
+        Run("""
+            (async () => {
+            const draft = { dataset: { pgTaxon: 'soul', pgEdited: 'true' } };
+            byId('pgTaxonomyBody').querySelector = selector =>
+                selector.includes('[data-pg-edited="true"]') ? draft : null;
+            await openTaxonNormalization('soul', { focus() {} });
+            assert.equal(calls.length, 0, 'no request while vocabulary drafts are dirty');
+            assert.equal(state.taxonomyNormalizationReview, null);
+            assert.equal(byId('pgTaxonomyBody').querySelector('[data-pg-edited="true"]'), draft,
+                'the unsaved row draft is retained untouched');
+            assert.match(messages[messages.length - 1].message, /Save vocabulary/);
+            assert.equal(messages[messages.length - 1].kind, 'error');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_CancelPreservesAndRestoresFocus()
+    {
+        Run("""
+            (async () => {
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Soul', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Soul', 'soul', 'Soul', 'Genre')] } };
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            let focused = 0;
+            const source = { focus() { focused++; } };
+            await openTaxonNormalization('soul', source);
+            const key = 'taxonomy:soul|0|funk';
+            const other = 'unknown:world-african-bongo-flava|0|world';
+            state.splitDecisions[key] = { action: 'block' };
+            state.splitDecisions[other] = { action: 'block' };
+            pruneReviewDecisions();
+            assert.ok(state.splitDecisions[key], 'an active review keeps its decisions through proposal reloads');
+            assert.ok(state.splitDecisions[other], 'another review keeps its decisions');
+            const cancel = { dataset: { pgSplitCancel: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-cancel') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => cancel.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            assert.equal(state.taxonomyNormalizationReview, null);
+            assert.equal(state.splitDecisions[key], undefined, 'only this review\'s keys are cleared');
+            assert.ok(state.splitDecisions[other], 'another review keeps its decisions');
+            assert.doesNotMatch(byId('pgTaxonNormalizeReviewBody').innerHTML, /taxonomy:soul/);
+            assert.equal(focused, 1, 'focus returns to the source action');
+            assert.equal(calls.filter(call => call.options?.method).length, 0, 'cancel writes nothing');
+            assert.equal(state.settings.revision, 'rev-1');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_ApproveRoutesToExistingApplyEndpoint()
+    {
+        Run("""
+            (async () => {
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Soul', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Soul', 'soul', 'Soul', 'Genre')] } };
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            let focused = 0;
+            const proposalsBefore = JSON.stringify(state.compositeProposals);
+            await openTaxonNormalization('soul', { focus() { focused++; } });
+            state.splitDecisions['taxonomy:soul|1|soul'] = {
+                action: 'map', targetTaxonId: 'afro-fusion', targetName: 'Afro-Fusion', targetKind: 'Style'
+            };
+            const approve = { dataset: { pgSplitApprove: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-approve') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => approve.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            await new Promise(resolve => setImmediate(resolve));
+            const posts = calls.filter(call => call.url.includes('/composite-proposals/apply-split'));
+            assert.equal(posts.length, 1);
+            assert.equal(posts[0].body.sourceTaxonId, 'soul');
+            assert.equal(posts[0].body.expectedRevision, 'rev-9');
+            assert.equal(posts[0].body.signature, undefined, 'never a persisted proposal signature');
+            assert.equal(posts[0].body.components.length, 2);
+            assert.deepEqual(posts[0].body.components.map(part => part.action), ['identity', 'map']);
+            assert.equal(posts[0].body.components[1].targetTaxonId, 'afro-fusion');
+            assert.equal(JSON.stringify(state.compositeProposals), proposalsBefore,
+                'no fabricated flagged proposal and no persisted row changed');
+            assert.equal(state.taxonomyNormalizationReview, null, 'the transient review closes after success');
+            assert.equal(focused, 1, 'focus returns to the source action');
+            assert.match(messages[messages.length - 1].message, /Normalization approved/);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_UnknownRequiresDecisionAndAddReturnsToReview()
+    {
+        Run("""
+            (async () => {
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Bongo-Flava', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Bongo-Flava')] } };
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            await openTaxonNormalization('soul', { focus() {} });
+            let html = byId('pgTaxonNormalizeReviewBody').innerHTML;
+            let taxonomyHtml = html.slice(html.indexOf('data-pg-split-signature="taxonomy:soul"'));
+            assert.match(taxonomyHtml, /disabled="disabled"/, 'approval is gated on every component');
+            const approve = { dataset: { pgSplitApprove: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-approve') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => approve.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(calls.filter(call => call.url.includes('/composite-proposals/apply-split')).length, 0,
+                'no approval while a component is unresolved');
+            assert.match(messages[messages.length - 1].message, /Decide every component/);
+
+            const key = 'taxonomy:soul|1|bongoflava';
+            const add = { dataset: { pgSplitAction: 'add-genre', pgSplitKey: key },
+                closest(selector) { return selector.includes('data-pg-split-action') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => add.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            assert.equal(state.reviewEditor.signature, 'taxonomy:soul');
+            byId('pgTaxonName').value = 'Bongo Flava';
+            byId('pgTaxonAliases').value = 'Bongo-Flava';
+            await byId('pgTaxonForm').listeners.submit[0]({ preventDefault() {} });
+            assert.equal(state.splitDecisions[key].action, 'add');
+            assert.ok(state.taxonomyNormalizationReview, 'the explicit review stays open');
+            html = byId('pgTaxonNormalizeReviewBody').innerHTML;
+            assert.match(html, /data-pg-split-signature="taxonomy:soul"/);
+            assert.match(messages[messages.length - 1].message, /Approve the normalization to create it/);
+            taxonomyHtml = html.slice(html.indexOf('data-pg-split-signature="taxonomy:soul"'));
+            assert.doesNotMatch(taxonomyHtml, /disabled="disabled"/, 'the unknown is now decided');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_ConflictOrFailureRetainsReview()
+    {
+        Run("""
+            (async () => {
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Soul', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Soul', 'soul', 'Soul', 'Genre')] } };
+                }
+                if (url.includes('/composite-proposals/apply-split')) {
+                    throw new Error('Personal Genre settings changed in another tab or host. Reload before saving.');
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            await openTaxonNormalization('soul', { focus() {} });
+            const key = 'taxonomy:soul|0|funk';
+            state.splitDecisions[key] = { action: 'block' };
+            const approve = { dataset: { pgSplitApprove: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-approve') ? this : null; } };
+            const clickApprove = () => byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => approve.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            clickApprove();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.ok(state.taxonomyNormalizationReview, 'the review survives a rejected save');
+            assert.deepEqual(state.splitDecisions[key], { action: 'block' }, 'component choices are retained');
+            assert.equal(state.taxonomyNormalizationBusy, false, 'busy state is released for a retry');
+            assert.match(messages[messages.length - 1].message, /changed in another tab/);
+            assert.match(byId('pgTaxonNormalizeReviewBody').innerHTML, /data-pg-split-signature="taxonomy:soul"/);
+
+            requestJson = async () => { throw new Error('Network unavailable.'); };
+            clickApprove();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.ok(state.taxonomyNormalizationReview, 'the review survives a network failure');
+            assert.deepEqual(state.splitDecisions[key], { action: 'block' });
+            assert.match(messages[messages.length - 1].message, /Network unavailable/);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_AddedComponentApprovesWithLiveRevision()
+    {
+        Run("""
+            (async () => {
+            requestJson = async (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return { sourceTaxonId: 'soul', revision: 'rev-1', review: {
+                        signature: 'soul', rawValue: 'Funk / Bongo-Flava', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Bongo-Flava')] } };
+                }
+                if (url.endsWith('/settings')) return { revision: 'rev-2' };
+                return {};
+            };
+            await openTaxonNormalization('soul', { focus() {} });
+            const key = 'taxonomy:soul|1|bongoflava';
+            const add = { dataset: { pgSplitAction: 'add-genre', pgSplitKey: key },
+                closest(selector) { return selector.includes('data-pg-split-action') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => add.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            byId('pgTaxonName').value = 'Bongo Flava';
+            byId('pgTaxonAliases').value = 'Bongo-Flava';
+            await byId('pgTaxonForm').listeners.submit[0]({ preventDefault() {} });
+            assert.equal(calls.filter(call => call.url.endsWith('/taxonomy/custom')).length, 0,
+                'the review add does not pre-create the term');
+            assert.equal(calls.filter(call => call.url === '/settings'
+                && call.options?.method === 'POST').length, 0,
+                'the review add does not bump the preview revision');
+            const liveRevision = state.settings.revision;
+
+            const approve = { dataset: { pgSplitApprove: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-approve') ? this : null; } };
+            byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => approve.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            await new Promise(resolve => setImmediate(resolve));
+            const post = calls.find(call => call.url.includes('/composite-proposals/apply-split'));
+            assert.ok(post, 'the added component can be approved');
+            assert.equal(post.body.expectedRevision, liveRevision,
+                'approval uses the live revision, not a stale preview one');
+            const added = post.body.components.find(part => part.raw === 'Bongo-Flava');
+            assert.equal(added.action, 'add');
+            assert.equal(added.targetTaxonId, 'custom-bongo-flava');
+            assert.equal(added.name, 'Bongo Flava');
+            assert.equal(added.kind, 'genre');
+            assert.match(messages[messages.length - 1].message, /Normalization approved/);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void TaxonomyNormalize_DoubleClickDoesNotDuplicateSave()
+    {
+        Run("""
+            (async () => {
+            const pending = [];
+            requestJson = (url, options) => {
+                calls.push({ url, options, body: options?.body ? JSON.parse(options.body) : null });
+                if (url.includes('/normalization-review')) {
+                    return Promise.resolve({ sourceTaxonId: 'soul', revision: 'rev-9', review: {
+                        signature: 'soul', rawValue: 'Funk / Soul', splitSuggested: true,
+                        components: [component('Funk', 'funk', 'Funk', 'Genre'),
+                                     component('Soul', 'soul', 'Soul', 'Genre')] } });
+                }
+                if (url.includes('/composite-proposals/apply-split')) {
+                    return new Promise(resolve => pending.push(resolve));
+                }
+                if (url.endsWith('/settings')) return Promise.resolve({ revision: 'rev-2' });
+                return Promise.resolve({});
+            };
+            await openTaxonNormalization('soul', { focus() {} });
+            const approve = { dataset: { pgSplitApprove: 'taxonomy:soul' },
+                closest(selector) { return selector.includes('data-pg-split-approve') ? this : null; } };
+            const click = () => byId('pgCompositeReviewBody').listeners.click[0]({
+                target: { closest: selector => approve.closest(selector) },
+                preventDefault() {}, stopPropagation() {}
+            });
+            click();
+            click();
+            assert.equal(calls.filter(call => call.url.includes('/composite-proposals/apply-split')).length, 1,
+                'the busy state prevents a second write');
+            pending.forEach(resolve => resolve({}));
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(state.taxonomyNormalizationBusy, false);
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """);
     }
