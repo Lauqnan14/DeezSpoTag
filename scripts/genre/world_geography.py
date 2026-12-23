@@ -24,6 +24,17 @@ COUNTRY_NAMES = {
     "PS": "Palestine", "SY": "Syria", "TR": "Türkiye", "VN": "Vietnam",
 }
 COUNTRY_ALIASES = {"CV": {"Cape Verde"}, "TR": {"Turkey"}, "CI": {"Ivory Coast"}}
+# The U.S. South is a subnational region, not a country group. Its qualifier is
+# geographic only; no musical term gains it as an alias.
+SOUTHERN_US_REGION = "southern-united-states"
+SOUTHERN_US_ALIASES = {
+    "southern": SOUTHERN_US_REGION, "us-south": SOUTHERN_US_REGION,
+    "american-south": SOUTHERN_US_REGION, "southern-usa": SOUTHERN_US_REGION,
+}
+SOUTHERN_US_SOURCE = "https://www.census.gov/programs-surveys/popest/about/glossary/geo-terms.html"
+SOUTHERN_US_STYLE_IDS = frozenset({
+    "southern-rock", "southern-soul", "southern-gospel", "southern-hip-hop", "southern-rap",
+})
 REGION_NAMES = {
     "Northern Africa": "North Africa", "Eastern Africa": "East Africa",
     "Middle Africa": "Central Africa", "Western Africa": "West Africa",
@@ -74,7 +85,7 @@ def build_world_geography(existing_countries):
     country_details = {}
     regions = {}
     alpha2 = {}
-    aliases = dict(REGION_ALIASES)
+    aliases = {**REGION_ALIASES, **SOUTHERN_US_ALIASES}
     with SNAPSHOT.open(encoding="utf-8", newline="") as source:
         for row in csv.DictReader(source, delimiter="\t"):
             code = row["alpha2"]
@@ -108,6 +119,13 @@ def build_world_geography(existing_countries):
             for country in regions[region]["countries"]
         ])
         regions[slug(name)] = {"name": name, "countries": members, "source": source}
+
+    # A within-country region: it names part of the United States, so selecting
+    # the country alone must never imply it.
+    regions[SOUTHERN_US_REGION] = {
+        "name": "Southern United States", "countries": [alpha2["US"]],
+        "parent": "northern-america", "subnational": True, "source": SOUTHERN_US_SOURCE,
+    }
 
     # Also retain geographic evidence outside the membership of the IOC itself.
     regions["indian-ocean-islands"]["countries"].append(alpha2["YT"])
@@ -171,6 +189,9 @@ def normalize_term_geography(terms, geography):
             unknown = set(research["regionTokens"]) - geography["regions"].keys()
             if unknown:
                 raise ValueError(f"{term['id']} cites unknown regions: {sorted(unknown)}")
+            if term["id"] in SOUTHERN_US_STYLE_IDS:
+                research["regionTokens"] = list(dict.fromkeys(
+                    [*research["regionTokens"], SOUTHERN_US_REGION]))
         if not research.get("memberCountries") and term["id"] in COUNTRY_CORRECTIONS:
             research["memberCountries"] = COUNTRY_CORRECTIONS[term["id"]]
         # Fiji was shipped as a Place because the old country list omitted it.

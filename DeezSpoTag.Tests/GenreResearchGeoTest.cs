@@ -164,6 +164,62 @@ public sealed class GenreResearchGeoTest
     }
 
     [Fact]
+    public void SubnationalRegionRequiresExplicitAssociationRatherThanCountryInference()
+    {
+        const string document = """
+            {
+              "countries": { "united-states": "United States" },
+              "regions": {
+                "north-america": { "name": "North America", "countries": ["united-states"] },
+                "americas": { "name": "Americas", "countries": ["united-states"] },
+                "northern-america": { "name": "Northern America", "countries": ["united-states"], "parent": "americas" },
+                "southern-united-states": {
+                  "name": "Southern United States", "countries": ["united-states"],
+                  "parent": "northern-america", "subnational": true
+                }
+              },
+              "regionAliases": { "southern": "southern-united-states" }
+            }
+            """;
+
+        var geo = GenreResearchGeoCatalog.BuildFromJson(document);
+        Assert.Equal("southern-united-states", geo.ResolveRegion("Southern"));
+        Assert.Equal(new[] { "united-states" }, geo.CountriesForRegion("Southern"));
+        Assert.Contains("northern-america", geo.RegionsForCountry("United States"));
+        Assert.DoesNotContain("southern-united-states", geo.RegionsForCountry("United States"));
+        Assert.DoesNotContain("southern-united-states", geo.BrowseScopesFor([], [], ["united-states"]));
+
+        var explicitScopes = geo.BrowseScopesFor([], ["southern-united-states"], []);
+        Assert.Contains("southern-united-states", explicitScopes);
+        Assert.Contains("northern-america", explicitScopes);
+        Assert.Contains("americas", explicitScopes);
+        // Via the BrowseLayout step, as in the shipped document: northern-america
+        // is a North America layout child, not a parent-chain ancestor.
+        Assert.Contains("north-america", explicitScopes);
+        Assert.False(geo.Regions["northern-america"].Subnational);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("[\"united-states\", \"canada\"]")]
+    public void SubnationalRegionMustIdentifyExactlyOneCountry(string countries)
+    {
+        var document = $$"""
+            {
+              "countries": { "united-states": "United States", "canada": "Canada" },
+              "regions": {
+                "southern-united-states": {
+                  "name": "Southern United States", "countries": {{countries}}, "subnational": true
+                }
+              }
+            }
+            """;
+
+        Assert.Contains("invalid region", Assert.Throws<InvalidOperationException>(
+            () => GenreResearchGeoCatalog.BuildFromJson(document)).Message);
+    }
+
+    [Fact]
     public void ARegionCannotLinkToAnUnknownCountryOrFormAParentCycle()
     {
         const string document = """
@@ -211,6 +267,62 @@ public sealed class GenreResearchGeoTest
 
         var error = Assert.Throws<InvalidOperationException>(() => ResearchedGenreCatalog.BuildFromJson(document));
         Assert.Contains("not-a-city", error.Message);
+    }
+
+    [Fact]
+    public void ShippedSouthernUnitedStates_IsAnExplicitSubnationalRegion()
+    {
+        Assert.Equal("southern-united-states", Geo.ResolveRegion("Southern"));
+        Assert.Equal("southern-united-states", Geo.ResolveRegion("US South"));
+        Assert.Equal("southern-united-states", Geo.ResolveRegion("American South"));
+        Assert.Equal("southern-united-states", Geo.ResolveRegion("Southern USA"));
+        Assert.Equal("southern-united-states", Geo.ResolveRegion("Southern United States"));
+
+        var region = Geo.Regions["southern-united-states"];
+        Assert.Equal("Southern United States", region.Name);
+        Assert.Equal(new[] { "united-states" }, region.Countries);
+        Assert.Equal("northern-america", region.Parent);
+        Assert.True(region.Subnational);
+
+        Assert.DoesNotContain("southern-united-states", Geo.RegionsForCountry("United States"));
+        Assert.DoesNotContain("southern-united-states", Geo.BrowseScopesFor([], [], ["united-states"]));
+        var explicitScopes = Geo.BrowseScopesFor([], ["southern"], []);
+        Assert.Contains("southern-united-states", explicitScopes);
+        Assert.Contains("northern-america", explicitScopes);
+        Assert.Contains("north-america", explicitScopes);
+    }
+
+    [Fact]
+    public void ShippedSouthernStylesCarryTheRegionButOtherSouthernTermsDoNot()
+    {
+        var catalog = ResearchedGenreCatalog.Current;
+        foreach (var id in new[]
+                 { "southern-rock", "southern-soul", "southern-gospel", "southern-hip-hop", "southern-rap" })
+        {
+            Assert.True(catalog.TryGetById(id, out var term), id);
+            Assert.Contains("southern-united-states", term.Research!.RegionTokens!);
+            Assert.Single(term.Research!.RegionTokens!.Where(token => token == "southern-united-states"));
+        }
+
+        foreach (var id in new[] { "southern-african", "southern-brazilian-music" })
+        {
+            Assert.True(catalog.TryGetById(id, out var term), id);
+            Assert.DoesNotContain("southern-united-states", term.Research?.RegionTokens ?? []);
+        }
+
+        Assert.True(catalog.TryGetById("southern-metal", out var metal));
+        Assert.DoesNotContain("southern-united-states", metal.Research?.RegionTokens ?? []);
+    }
+
+    [Fact]
+    public void RegionPickerOffersSouthernUnitedStatesWithoutLinkingItToTheCountryOption()
+    {
+        var options = PersonalGenreOptions.Build(new PersonalGenreCatalog(), null);
+        var region = Assert.Single(options.Regions, option => option.Value == "southern-united-states");
+        Assert.Equal("Southern United States", region.Label);
+
+        var country = Assert.Single(options.Countries, option => option.Value == "united-states");
+        Assert.DoesNotContain("southern-united-states", country.LinkedValues ?? []);
     }
 
     [Fact]

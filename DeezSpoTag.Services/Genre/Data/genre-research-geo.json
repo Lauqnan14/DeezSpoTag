@@ -9767,6 +9767,15 @@
    ],
    "parent": "europe"
   },
+  "southern-united-states": {
+   "name": "Southern United States",
+   "countries": [
+    "united-states"
+   ],
+   "parent": "northern-america",
+   "subnational": true,
+   "source": "https://www.census.gov/programs-surveys/popest/about/glossary/geo-terms.html"
+  },
   "sub-saharan-africa": {
    "name": "Sub-Saharan Africa",
    "countries": [
@@ -9892,6 +9901,7 @@
  },
  "regionAliases": {
   "african": "africa",
+  "american-south": "southern-united-states",
   "asian": "asia",
   "central-african": "central-africa",
   "central-american": "central-america",
@@ -9911,9 +9921,12 @@
   "northern-european": "northern-europe",
   "south-american": "south-america",
   "south-eastern-asia": "southeast-asia",
+  "southern": "southern-united-states",
   "southern-african": "southern-africa",
   "southern-asia": "south-asia",
   "southern-european": "southern-europe",
+  "southern-usa": "southern-united-states",
+  "us-south": "southern-united-states",
   "west-african": "west-africa",
   "western-africa": "west-africa",
   "western-asia": "west-asia",

@@ -69,7 +69,10 @@ public sealed class GenreResearchGeoCatalog
             }
         }
         _countryIds = countryIds;
-        _regionsByCountry = regions.SelectMany(region => region.Value.Countries
+        // A country identifies its supranational groups, not every area within it.
+        // Subnational regions require an explicit association.
+        _regionsByCountry = regions.Where(region => !region.Value.Subnational)
+            .SelectMany(region => region.Value.Countries
                 .Select(country => (Country: country, Region: region.Key)))
             .ToLookup(pair => pair.Country, pair => pair.Region, StringComparer.OrdinalIgnoreCase);
         _browseContinents = new Lazy<IReadOnlyList<GenreBrowseContinent>>(BuildBrowseContinents);
@@ -270,7 +273,8 @@ public sealed class GenreResearchGeoCatalog
             RequireSlug(id, "region");
             if (string.IsNullOrWhiteSpace(region.Name)
                 || region.Countries.Distinct().Count() != region.Countries.Count
-                || region.Countries.Any(country => !countries.ContainsKey(country)))
+                || region.Countries.Any(country => !countries.ContainsKey(country))
+                || region.Subnational && region.Countries.Count != 1)
             {
                 throw new InvalidOperationException($"Research geo is corrupt: invalid region '{id}'.");
             }
@@ -342,7 +346,8 @@ public sealed class GenreResearchGeoCatalog
 /// <summary>A researched place and the countries the research links it to.</summary>
 public sealed record ResearchPlace(string Name, IReadOnlyList<string> Countries);
 
-public sealed record ResearchRegion(string Name, IReadOnlyList<string> Countries, string? Parent = null);
+public sealed record ResearchRegion(
+    string Name, IReadOnlyList<string> Countries, string? Parent = null, bool Subnational = false);
 
 public sealed record ResearchCountry(string? M49, string? Alpha2, string? Alpha3,
     IReadOnlyList<string>? Aliases, bool Legacy = false, bool Supplemental = false);
