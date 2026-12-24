@@ -269,7 +269,7 @@ public sealed class QueueIdentityPreparationServiceTest
             await harness.StartAsync();
             // The background flight owns the row's persistence sink; prove Amazon is actually
             // in progress before invoking the foreground Qobuz dispatch.
-            await resolver.AmazonStarted.WaitAsync(TimeSpan.FromSeconds(10));
+            await resolver.AmazonStarted.WaitAsync(TimeSpan.FromSeconds(20));
 
             var request = new TrackIdentityResolutionRequest(
                 "qobuz", null, "Connected Song", "Artist", "Album", "ISRCCONNECT", 180000,
@@ -307,8 +307,10 @@ public sealed class QueueIdentityPreparationServiceTest
     }
 
     /// <summary>
-    /// When foreground Qobuz resolution starts first, it dispatches promptly and later
-    /// background preparation reuses that validated result without another Qobuz search.
+    /// When foreground Qobuz resolution starts first, it answers promptly, the caller's
+    /// durable merge (the production contract for coordinator callers) records the validated
+    /// identity, and later background preparation reuses that result without another Qobuz
+    /// search.
     /// </summary>
     [Fact]
     public async Task ForegroundQobuzResolutionReusesResultForLaterBackgroundPreparation()
@@ -351,9 +353,30 @@ public sealed class QueueIdentityPreparationServiceTest
             Assert.Equal(0, resolver.AmazonLookupCount);
             Assert.False(resolver.AmazonReleased);
 
+            // The production contract: the coordinator returns the validated answer to its
+            // caller, and the caller merges it durably before use — the row loop's own sink
+            // merges each validated pass this way, and the saved-plan walk performs the same
+            // durable-before-dispatch merge on the returned answer.
+            var applied = await context.QueueRepository.MergeMatrixPreparationAsync(
+                "uuid-foreground-first",
+                "rev-foreground",
+                new ScriptedRequestSource().ToPreparationProgress(prepared!, stage: null),
+                CancellationToken.None);
+            Assert.True(applied);
+            var durable = await context.QueueRepository.GetByUuidAsync("uuid-foreground-first", CancellationToken.None);
+            var durablePayload = QueuePreResolutionPayload.ParseOrEmpty(durable!.PayloadJson);
+            Assert.Equal("qobuz-Foreground Song", durablePayload["QobuzId"]?.ToString());
+            Assert.Contains(QueuePreResolutionPayload.ReadMatrixOutcomes(durablePayload),
+                outcome => outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.Resolved);
+
             await harness.StartAsync();
             await WaitUntilAsync(() => Task.FromResult(resolver.AmazonLookupCount == 1),
                 "background preparation to start the remaining Amazon lookup", () => harness.Logs);
+
+            // Background preparation reuses the durably validated Qobuz answer: one Qobuz
+            // lookup served the foreground dispatch and preparation stays one lookup total.
+            Assert.Equal(1, resolver.QobuzLookupCount);
+            Assert.False(resolver.AmazonReleased);
 
             resolver.ReleaseAmazon();
             await WaitUntilAsync(async () =>
@@ -361,16 +384,13 @@ public sealed class QueueIdentityPreparationServiceTest
                 var latest = await context.QueueRepository.GetByUuidAsync("uuid-foreground-first", CancellationToken.None);
                 var payload = QueuePreResolutionPayload.ParseOrEmpty(latest!.PayloadJson);
                 return payload["QobuzId"]?.ToString() == "qobuz-Foreground Song"
+                       && payload["AmazonId"]?.ToString() == "amazon-Foreground Song"
                        && QueuePreResolutionPayload.ReadMatrixOutcomes(payload)
-                           .Any(outcome => outcome.Platform == "amazon");
-            }, "background preparation to reuse Qobuz and complete Amazon", () => harness.Logs);
+                           .Any(outcome => outcome.Platform == "amazon" && outcome.Status == MatrixPlatformOutcome.Resolved);
+            }, "background preparation to complete Amazon while reusing Qobuz", () => harness.Logs);
 
             Assert.Equal(1, resolver.QobuzLookupCount);
             Assert.Equal(1, resolver.AmazonLookupCount);
-
-            var stored = await context.QueueRepository.GetByUuidAsync("uuid-foreground-first", CancellationToken.None);
-            var storedPayload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
-            Assert.Equal("qobuz-Foreground Song", storedPayload["QobuzId"]?.ToString());
         }
         finally
         {

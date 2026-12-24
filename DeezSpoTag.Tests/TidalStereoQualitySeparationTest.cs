@@ -1731,7 +1731,9 @@ public sealed class TidalStereoQualitySeparationTest
         Assert.DoesNotContain("Refresh", readiness);
         Assert.Contains("_zarz = new SessionClient", source);
         Assert.Contains("_zarz.SendSignedRequestAsync", source);
-        Assert.DoesNotContain("SendSignedRequestAsync", source, StringComparison.Ordinal);
+        // The shared client owns the only signed-request transport, so the delegation above is
+        // the sole occurrence in the service source: Tidal keeps no second implementation.
+        Assert.Equal(1, source.Split("SendSignedRequestAsync").Length - 1);
         Assert.DoesNotContain("private static string Base64UrlNoPadding", source, StringComparison.Ordinal);
     }
 

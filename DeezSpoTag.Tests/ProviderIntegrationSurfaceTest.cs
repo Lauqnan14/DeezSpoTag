@@ -147,7 +147,7 @@ public sealed class ProviderIntegrationSurfaceTest
     [Fact]
     public void PublicDownloadVerificationStart_DoesNotReuseSingleUseChallengeUrls()
     {
-        var source = ReadSource("DeezSpoTag.Services", "Download", "Shared", "SignedSessionCoordinator.cs");
+        var source = ReadSource("DeezSpoTag.Services", "Download", "Shared", "ZarzSignedSessionCoordinator.cs");
 
         Assert.Contains("public async Task<string?> BeginVerificationAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("return current!.VerificationUrl;", source, StringComparison.Ordinal);
@@ -359,7 +359,9 @@ public sealed class ProviderIntegrationSurfaceTest
         Assert.Contains("_zarz = new SessionClient", tidal, StringComparison.Ordinal);
         Assert.Contains("_zarz.RequestTicketAsync", tidal, StringComparison.Ordinal);
         Assert.Contains("_zarz.SendSignedRequestAsync", tidal, StringComparison.Ordinal);
-        Assert.DoesNotContain("SendSignedRequestAsync", tidal, StringComparison.Ordinal);
+        // The shared client owns the only signed-request transport, so the delegation above is
+        // the sole occurrence in the service source: Tidal keeps no second implementation.
+        Assert.Equal(1, tidal.Split("SendSignedRequestAsync").Length - 1);
     }
 
     [Fact]
