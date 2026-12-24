@@ -1,6 +1,6 @@
 import os
 import json
-***REMOVED***quests
+import requests
 import time
 from os.path import isfile
 from copy import deepcopy
@@ -57,7 +57,7 @@ from mutagen.mp4 import MP4
 from mutagen import File
 from deezspot.libutils.logging_utils import logger, ProgressReporter, report_progress
 from deezspot.libutils.skip_detection import check_track_exists
-from deezspot.libutils.cleanup_utils ***REMOVED***gister_active_download, unregister_active_download
+from deezspot.libutils.cleanup_utils import register_active_download, unregister_active_download
 from deezspot.libutils.audio_converter import AUDIO_FORMATS # Added for parse_format_string
 from deezspot.models.callback.callbacks import (
     TrackCallbackObject,

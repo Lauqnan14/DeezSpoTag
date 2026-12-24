@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-***REMOVED***, sys, os
+import re, sys, os
 
 SRC_DIR = sys.argv[1] if len(sys.argv) > 1 else "/tmp/opencode/amcore-hiro-go-v1.2.0"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) if os.path.basename(os.path.dirname(os.path.abspath(__file__))) == "scripts" else "/home/edzoh/DeezSpoTag.Web/src"

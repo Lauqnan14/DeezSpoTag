@@ -17,7 +17,7 @@ All bodies are emitted inside unchecked { } to preserve Go's modulo-2^64
 wrapping semantics regardless of project arithmetic settings.
 """
 import os
-***REMOVED***
+import re
 import sys
 
 # Usage: transpile_amcore_guid_f1.py [amcore-src-dir]

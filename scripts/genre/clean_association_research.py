@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
-***REMOVED***
+import re
 from pathlib import Path
 
 LICENSE_PHRASES = re.compile(

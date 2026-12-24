@@ -12,7 +12,7 @@ from mutagen.id3 import (
 	TPE1, TPE2, TPOS, TPUB, TRCK, TSRC, TXXX, USLT, TYER
 )
 from deezspot.models.download import Track, Episode
-***REMOVED***quests
+import requests
 import logging
 import os
 import traceback

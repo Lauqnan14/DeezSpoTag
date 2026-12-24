@@ -29,8 +29,8 @@ public sealed class SecurityHardeningGuardrailTest
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube playlistItems for {PlaylistId} returned a repeating", "playlistId")]
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube playlistItems for {PlaylistId} exceeded", "playlistId")]
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube failed to add a video to", "playlistId")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs", "{Provider} signed-session peek failed.", "provider")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs", "Failed to load {Provider}  signed session.", "provider")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs", "{Provider} signed-session peek failed.", "provider")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs", "Failed to load {Provider}  signed session.", "provider")]
     [InlineData("DeezSpoTag.Integrations/Soulseek/SlskdClient.cs", "slskd request to {ApiPath}", "apiPath")]
     [InlineData("DeezSpoTag.Services/Download/Utils/EnhancedPathTemplateProcessor.cs", "Creating artist folder - Track:", "track.Title", "track.Album?.MainArtist?.Name ?? \"NULL\"", "track.MainArtist?.Name ?? \"NULL\"", "artistToUse?.Name ?? \"NULL\"")]
     [InlineData("DeezSpoTag.Services/Download/Utils/EnhancedPathTemplateProcessor.cs", "GenerateArtistName called with artist:", "artist?.Name ?? \"NULL\"", "normalizedArtistName", "artist?.Id ?? \"NULL\"", "template")]
@@ -220,8 +220,8 @@ public sealed class SecurityHardeningGuardrailTest
         "SpotifyHomeFeedMvcActivationTest.cs",
         "WatchlistFinalizationRecoveryTest.cs",
         "WatchlistRunCoordinatorHardeningTest.cs",
-        "PublicApiParityTest.cs",
-        "SignedSessionCoordinatorTest.cs"
+        "ZarzPublicApiParityTest.cs",
+        "ZarzSignedSessionCoordinatorTest.cs"
     };
 
     /// <summary>

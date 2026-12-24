@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 
 import os
-***REMOVED***
+import re
 import logging
 from os.path import exists, basename, dirname
 from shutil import which

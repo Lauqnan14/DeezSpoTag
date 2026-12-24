@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transpile account/provisioning_adjust_gen.go adjustHardwareSeed/Mixer."""
 import os
-***REMOVED***
+import re
 import sys
 
 SRC_DIR = sys.argv[1] if len(sys.argv) > 1 else "/tmp/opencode/amcore-hiro-go-v1.2.0"

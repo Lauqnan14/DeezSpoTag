@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-***REMOVED***
+import re
 from unicodedata import normalize
 from os import makedirs
 from datetime import datetime

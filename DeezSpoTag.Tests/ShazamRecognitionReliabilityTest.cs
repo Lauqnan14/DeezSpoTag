@@ -555,7 +555,7 @@ public sealed class ShazamRecognitionReliabilityTest
                         signature=types.SimpleNamespace(uri='sig-uri',samples=1000))
             class Client:
                 async def request(self,method,url,**kw):
-                    ***REMOVED***
+                    import re
                     assert method=='POST'
                     assert re.fullmatch(r'https://amp\.shazam\.com/discovery/v5/en-US/US/android/-/tag/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5\.1&hidelb=true&video=v3', url), url
                     assert kw['headers']=={'Accept-Language':'en-US'}

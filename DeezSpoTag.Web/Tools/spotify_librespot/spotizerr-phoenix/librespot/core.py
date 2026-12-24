@@ -19,7 +19,7 @@ import typing
 import urllib.parse
 
 import defusedxml.ElementTree
-***REMOVED***quests
+import requests
 import websocket
 from Cryptodome import Random
 from Cryptodome.Cipher import AES

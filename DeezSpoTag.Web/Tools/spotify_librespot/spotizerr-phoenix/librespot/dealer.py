@@ -4,7 +4,7 @@ from librespot.metadata import AlbumId, ArtistId, EpisodeId, ShowId, TrackId
 from librespot.proto import Connect_pb2 as Connect, Metadata_pb2 as Metadata
 from librespot.structure import Closeable
 import logging
-***REMOVED***quests
+import requests
 import typing
 
 if typing.TYPE_CHECKING:

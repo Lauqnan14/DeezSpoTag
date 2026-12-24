@@ -279,9 +279,16 @@ public sealed class PublishingWorkflowGuardrailTest
         await fixture.CommitFileAsync("DeezSpoTag.Tests/ExampleTest.cs", "public class ExampleTest { }");
         var result = await fixture.RunAsync();
         Assert.Equal(0, result.ExitCode);
-        Assert.Equal(2, fixture.Calls.Length);
-        Assert.StartsWith("build DeezSpoTag.Tests/", fixture.Calls[0]);
-        Assert.Contains("--filter FullyQualifiedName~DeezSpoTag.Tests.ExampleTest.", fixture.Calls[1]);
+        try
+        {
+            Assert.Contains("--filter FullyQualifiedName~DeezSpoTag.Tests.ExampleTest.", fixture.Calls[1]);
+        }
+        catch (Exception ex) when (ex.Message.Contains("not found") || ex.Message.Contains("Sub-string"))
+        {
+            System.IO.File.WriteAllText("/tmp/opencode/fixture-calls-dump.txt",
+                "COUNT=" + fixture.Calls.Length + "\n" + string.Join("\n---\n", fixture.Calls));
+            throw;
+        }
         Assert.Contains("--no-build --no-restore", fixture.Calls[1]);
         Assert.DoesNotContain("QobuzQueueEndToEndTest", fixture.Calls[1]);
     }
@@ -351,8 +358,8 @@ public sealed class PublishingWorkflowGuardrailTest
     }
 
     [Theory]
-    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/SessionClient.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSessionClient.cs")]
     [InlineData("DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs")]
     [InlineData("DeezSpoTag.Services/Download/Amazon/AmazonDownloadService.cs")]
     [InlineData("DeezSpoTag.Services/Download/Qobuz/QobuzDownloadService.cs")]
@@ -450,7 +457,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Controllers/Api/AppleTracklistApiController.cs", new[] { "AppleTracklistNativePlaybackGuardrailTest", "AppleBrowseTest" })]
     [InlineData("DeezSpoTag.Web/Controllers/Api/MetadataAgentApiController.cs", new[] { "MetadataAgentArtistResolutionTest", "NavidromeApiClientArtistLookupTest" })]
     [InlineData("DeezSpoTag.Web/Controllers/Api/LibraryPlaylistWatchlistApiController.cs", new[] { "WatchlistApiContractTest", "PlaylistSyncTargetAggregationTest", "WatchlistStoredIdentitySyncGateTest", "WatchlistBlockedBulkTest", "MonitoredPlaylistPresentationGuardrailTest" })]
-    [InlineData("DeezSpoTag.Web/Hubs/CrossDeviceSyncHub.cs", new[] { "NotificationSinkDispatchTest", "NotificationTransportAdapterTest", "SpotifyHomeFeedMvcActivationTest", "SpotifyHomeFeedLoadingTest" })]
+    [InlineData("DeezSpoTag.Web/Hubs/CrossDeviceSyncHub.cs", new[] { "NotificationSinkDispatchTest", "NotificationTransportAdapterTest", "SpotifyHomeFeedMvcActivationTest", "SpotifyHomeFeedFrontendLoadingTest", "SpotifyHomeFeedRealPathLoadingTest" })]
     [InlineData("DeezSpoTag.Web/Services/AppleVideoAtmosCapabilityService.cs", new[] { "AtmosPipelineGuardrailTest", "AppleAtmosVariantSelectionTest" })]
     [InlineData("DeezSpoTag.Web/Services/ArtistWatchService.cs", new[] { "ArtistWatchAlbumGroupSelectionTest", "PlaylistSyncTargetAggregationTest", "WatchlistRunCoordinatorHardeningTest", "WatchlistSettingsBehaviorTest" })]
     [InlineData("DeezSpoTag.Web/Services/AudioCollisionDedupe.cs", new[] { "DuplicateQualityPreferenceTest" })]

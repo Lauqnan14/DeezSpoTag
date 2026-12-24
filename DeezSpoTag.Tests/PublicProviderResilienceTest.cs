@@ -139,7 +139,7 @@ public sealed class PublicProviderResilienceTest
 
     private static string ReadCoordinator()
         => File.ReadAllText(Path.Join(
-            FindRepoRoot(), "DeezSpoTag.Services", "Download", "Shared", "SignedSessionCoordinator.cs"));
+            FindRepoRoot(), "DeezSpoTag.Services", "Download", "Shared", "ZarzSignedSessionCoordinator.cs"));
 
     private static string ReadPlatformAuthController()
         => File.ReadAllText(Path.Join(

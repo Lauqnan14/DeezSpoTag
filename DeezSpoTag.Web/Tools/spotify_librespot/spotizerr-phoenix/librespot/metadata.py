@@ -2,7 +2,7 @@ from __future__ import annotations
 from librespot import util
 from librespot.proto.ContextTrack_pb2 import ContextTrack
 from librespot.util import Base62
-***REMOVED***
+import re
 
 
 class SpotifyId:

@@ -23,7 +23,9 @@ public sealed class PublicDownloadSessionFreshnessTest
         const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
         const slice=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
         const timers=new Map();let timerId=0,requests=[];
-        const element=()=>({children:[],dataset:{},textContent:'',setAttribute(){},
+        const element=()=>({children:[],dataset:{},setAttribute(){},
+          get textContent(){return this._text!==undefined?this._text:this.children.map(c=>c.textContent).join('')},
+          set textContent(value){this._text=value},
           append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items}});
         const rows=element(),button=element();
         const text=()=>rows.children.map(x=>x.textContent).join(' ');
@@ -33,7 +35,7 @@ public sealed class PublicDownloadSessionFreshnessTest
           fetch:(_url,options)=>new Promise(resolve=>requests.push({resolve,options})),
           getApiErrorMessage:async()=> 'failed',buildLoginApiHeaders:()=>({}),
           refreshPublicApiProviderSidebar:()=>{},showToast:()=>{},
-          createPublicApiProviderRow:()=>({textContent:''})});
+          createPublicApiProviderRow:(config,provider)=>({textContent:(provider&&provider.name)||((config&&config.label)||'provider')+' provider'})});
         vm.runInContext(slice('const PUBLIC_API_PROVIDER_CONFIG =','function isTabPreferenceEnabled')+
           slice('function getPublicApiProviderState(','function createPublicApiProviderRow(')+
           slice('async function checkPublicApiProviders(','function buildLoginApiHeaders('),ctx);
@@ -52,12 +54,12 @@ public sealed class PublicDownloadSessionFreshnessTest
           assert.match(text(),/Retry/);assert.equal(state.summary,null,'timeout cannot invent offline state');
           const retry=ctx.loadPublicApiProviders('amazonmusic',{force:true});
           requests[1].resolve(response);await retry;
-          assert.match(text(),//);assert.equal(state.summary.sessionValid,true);
+          assert.match(text(),/Amazon Music/,'the retried provider row renders its known identity');assert.equal(state.summary.sessionValid,true);
           requests[0].resolve({ok:true,json:async()=>({providers:[],sessionValid:false})});
           await new Promise(resolve=>setImmediate(resolve));
           assert.equal(state.summary.sessionValid,true,'late response must not replace the successful retry');
           const check=ctx.checkPublicApiProviders('amazonmusic');
-          assert.match(text(),//,'known provider rows stay visible during health checks');
+          assert.match(text(),/Amazon Music/,'known provider rows stay visible during health checks');
           assert.equal(button.disabled,true);
           for(const timer of [...timers.values()]) timer.fn();
           await check;

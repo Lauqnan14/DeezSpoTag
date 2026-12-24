@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-***REMOVED***
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -549,7 +549,7 @@ def load_builtin_musical_ids(taxonomy_path: str) -> dict[str, str]:
     runtime id to the researched canonical id here, and the runtime catalog
     maps it back when the built-in id is the one that has to survive.
     """
-    ***REMOVED***
+    import re
 
     text = open(taxonomy_path, encoding="utf-8").read()
     pattern = re.compile(
@@ -899,7 +899,7 @@ def apply_parentage(base_path: str, workbook_path: str, output_path: str, diff_p
     removed_edges = sorted(previous_edges - current_edges)
     if removed_edges:
         print(
-            "catalog validation failed: ***REMOVED***moved parent edges: "
+            "catalog validation failed: import removed parent edges: "
             + ", ".join(f"{child}->{parent}" for child, parent in removed_edges[:20]),
             file=sys.stderr,
         )

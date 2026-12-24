@@ -14,7 +14,7 @@ Usage:
 from __future__ import annotations
 
 import json
-***REMOVED***
+import re
 import sys
 from pathlib import Path
 

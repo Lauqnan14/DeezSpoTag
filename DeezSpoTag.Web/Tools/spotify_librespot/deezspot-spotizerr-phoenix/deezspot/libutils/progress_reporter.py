@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 
 from typing import Optional, Any, Dict, List
-from deezspot.libutils.logging_utils ***REMOVED***port_progress
+from deezspot.libutils.logging_utils import report_progress
 from deezspot.models.callback import (
     TrackCallbackObject, AlbumCallbackObject, PlaylistCallbackObject,
     InitializingObject, SkippedObject, RetryingObject, RealTimeObject, 
