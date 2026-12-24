@@ -277,12 +277,12 @@ public sealed class AmazonAcquisitionRootCauseTest
 
     private static (AmazonDownloadService Service, RecordingHandler Handler, Registry Registry) BuildService(string root, Registry? registry = null)
     {
-        var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var sessions = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         sessions.RegisterScopeAsync(
-            new PublicApiDefinitionCatalog().Get("amazon").ToZarzOptions(), CancellationToken.None).GetAwaiter().GetResult();
+            new PublicApiDefinitionCatalog().Get("amazon").ToOptions(), CancellationToken.None).GetAwaiter().GetResult();
         sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(
-                new ZarzSignedSession
+            new SessionBootstrapResult(
+                new SignedSession
                 {
                     InstallId = "control-install", SessionId = "control-session",
                     SessionSecret = "control-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)

@@ -5,7 +5,7 @@ Equivalent to deezspotag's approach with requests and urllib3.disable_warnings()
 """
 
 import sys
-import requests
+***REMOVED***quests
 import urllib3
 from urllib3.exceptions import InsecureRequestWarning
 import os

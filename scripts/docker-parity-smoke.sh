@@ -280,7 +280,7 @@ curl -fsS -c "${cookie_jar}" "${APP_BASE_URL}/Identity/Account/Login" > "${login
 request_token="$(python3 - "${login_page}" <<'PY'
 import html
 import pathlib
-import re
+***REMOVED***
 import sys
 
 page = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")

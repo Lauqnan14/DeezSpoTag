@@ -3,7 +3,7 @@
 # Defaults to a v1.2.0 clone under /tmp/opencode; output is resolved
 # relative to this script's repository root.
 import os
-import re
+***REMOVED***
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

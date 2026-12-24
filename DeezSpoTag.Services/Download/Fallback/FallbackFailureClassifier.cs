@@ -55,7 +55,7 @@ public static class FallbackFailureClassifier
     public const int MatrixLookupMaxExecutions = 9;
     public static TimeSpan MatrixLookupRetryInterval => TimeSpan.FromHours(6);
 
-    private const string ZarzErrorContractKey = "ZarzErrorContract";
+    private const string ErrorContractKey = "ErrorContract";
     private const string CatalogLookupFailedMessage = "catalog lookup failed";
     private static readonly string[] AggregateFailurePriority =
         [ProviderRateLimited, ProviderVerificationRequired, ProviderTimeout];
@@ -670,7 +670,7 @@ public static class FallbackFailureClassifier
         if (FindInChain<HttpRequestException>(exception) is not null)
         {
             var status = GetHttpStatusCode(exception);
-            var code = GetZarzErrorContract(exception)?.Code;
+            var code = GetErrorContract(exception)?.Code;
             // Only protocol vocabulary is safe to publish; an unknown code can itself
             // contain credentials. The complete typed contract remains separate evidence.
             var safeCode = code is "PROVIDER_UNAVAILABLE" or "RATE_LIMITED" or "VERIFY_REQUIRED"
@@ -731,7 +731,7 @@ public static class FallbackFailureClassifier
     {
         for (var current = exception; current is not null; current = current.InnerException)
         {
-            if (current.Data[ZarzErrorContractKey] is ZarzErrorContract contract)
+            if (current.Data[ErrorContractKey] is ErrorContract contract)
             {
                 return JsonSerializer.Serialize(contract);
             }
@@ -984,26 +984,26 @@ public static class FallbackFailureClassifier
     public static void AttachProviderErrorContract(Exception exception, string body)
     {
         var contract = ReadProviderErrorContract(body);
-        if (contract is not null) exception.Data[ZarzErrorContractKey] = contract;
+        if (contract is not null) exception.Data[ErrorContractKey] = contract;
     }
 
-    /// <summary>Structured Zarz evidence attached to this exception or one of its children.</summary>
-    public static ZarzErrorContract? GetZarzErrorContract(Exception? exception)
+    /// <summary>Structured  evidence attached to this exception or one of its children.</summary>
+    public static ErrorContract? GetErrorContract(Exception? exception)
     {
         if (exception is null) return null;
-        if (exception.Data[ZarzErrorContractKey] is ZarzErrorContract direct) return direct;
+        if (exception.Data[ErrorContractKey] is ErrorContract direct) return direct;
         if (exception is AggregateException aggregate)
         {
             foreach (var inner in aggregate.Flatten().InnerExceptions)
             {
-                var found = GetZarzErrorContract(inner);
+                var found = GetErrorContract(inner);
                 if (found is not null) return found;
             }
         }
-        return GetZarzErrorContract(exception.InnerException);
+        return GetErrorContract(exception.InnerException);
     }
 
-    private static ZarzErrorContract? ReadProviderErrorContract(string message)
+    private static ErrorContract? ReadProviderErrorContract(string message)
     {
         var start = message.IndexOf('{');
         var end = message.LastIndexOf('}');
@@ -1015,7 +1015,7 @@ public static class FallbackFailureClassifier
                 || retryable.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                 || !doc.RootElement.TryGetProperty("retry_mode", out var mode) || mode.ValueKind != JsonValueKind.String)
                 return null;
-            return ZarzSignedSessionCoordinator.ParseContract(message[start..(end + 1)]);
+            return SignedSessionCoordinator.ParseContract(message[start..(end + 1)]);
         }
         catch (JsonException) { return null; }
     }
@@ -1045,12 +1045,12 @@ public static class FallbackFailureClassifier
     private static int GetAdvertisedRetrySeconds(Exception exception)
     {
         var seconds = 0;
-        if (exception is ZarzSessionRateLimitException rate)
+        if (exception is SessionRateLimitException rate)
         {
             seconds = rate.RetryAfterSeconds ?? 0;
         }
 
-        var contract = exception.Data[ZarzErrorContractKey] as ZarzErrorContract
+        var contract = exception.Data[ErrorContractKey] as ErrorContract
             ?? ReadProviderErrorContract(exception.Message);
         seconds = Math.Max(seconds, contract?.RetryAfterSeconds ?? 0);
         var match = Regex.Match(exception.Message, @"retry[\s_-]*after(?:[\s_-]*seconds)?\s*[:=]?\s*(\d+)",
@@ -1153,7 +1153,7 @@ public static class FallbackFailureClassifier
             return earlyClassification;
         }
 
-        var providerError = exception.Data[ZarzErrorContractKey] as ZarzErrorContract
+        var providerError = exception.Data[ErrorContractKey] as ErrorContract
             ?? ReadProviderErrorContract(message);
         var absenceClassification = ClassifyProviderAbsence(exception, normalized, providerError);
         if (absenceClassification is not null)
@@ -1225,7 +1225,7 @@ public static class FallbackFailureClassifier
     private static string? ClassifyProviderAbsence(
         Exception exception,
         string normalized,
-        ZarzErrorContract? providerError)
+        ErrorContract? providerError)
     {
         var absenceStatus = exception is HttpRequestException
             { StatusCode: System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone or System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.UnprocessableEntity }

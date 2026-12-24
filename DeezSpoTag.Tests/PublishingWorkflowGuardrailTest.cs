@@ -49,7 +49,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [Fact]
     public void Readme_DescribesFourMornyePublicApisAndNoAppleWrapper()
     {
-        // The catalog exposes four Mornye/Zarz public APIs (amazon, qobuz, tidal, deezer),
+        // The catalog exposes four Mornye/ public APIs (amazon, qobuz, tidal, deezer),
         // and Apple sign-in runs in-process: there is no external Apple wrapper component
         // or APPLE_WRAPPER_* configuration to document.
         var readme = File.ReadAllText(Path.Join(ResolveSrcRoot(), "README.md"));
@@ -351,15 +351,15 @@ public sealed class PublishingWorkflowGuardrailTest
     }
 
     [Theory]
-    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSessionClient.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/SessionClient.cs")]
     [InlineData("DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs")]
     [InlineData("DeezSpoTag.Services/Download/Amazon/AmazonDownloadService.cs")]
     [InlineData("DeezSpoTag.Services/Download/Qobuz/QobuzDownloadService.cs")]
     [InlineData("DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs")]
     [InlineData("DeezSpoTag.Web/Services/ProviderHealthPayloadClassifier.cs")]
     [InlineData("DeezSpoTag.Web/Controllers/Api/AmazonDownloadApiController.cs")]
-    public async Task ZarzParityMappingChanges_SelectSharedTransportRegressions(string sourcePath)
+    public async Task ParityMappingChanges_SelectSharedTransportRegressions(string sourcePath)
     {
         using var fixture = await GuardrailFixture.CreateAsync();
         await fixture.CommitFileAsync(sourcePath, "// zarz parity mapping changed");
@@ -368,8 +368,8 @@ public sealed class PublishingWorkflowGuardrailTest
         Assert.Equal(2, fixture.Calls.Length);
         foreach (var expected in new[]
                  {
-                     "ZarzPublicApiParityTest", "ZarzSignedSessionCoordinatorTest",
-                     "ZarzSessionClientSharedTest", "ProviderIntegrationSurfaceTest"
+                     "PublicApiParityTest", "SignedSessionCoordinatorTest",
+                     "SessionClientSharedTest", "ProviderIntegrationSurfaceTest"
                  })
         {
             Assert.Contains($"FullyQualifiedName~DeezSpoTag.Tests.{expected}.", fixture.Calls[1]);
@@ -425,7 +425,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs", new[] { "JellyfinPlaylistBatchingTest", "PlatformPlaylistSyncTargetTest", "PlaylistSyncEngineTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest", "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs", new[] { "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
-    [InlineData("DeezSpoTag.Web/Services/AutoTagDownloadMoveService.cs", new[] { "AutoTagDownloadMoveServicePayloadPathTest", "DownloadOrchestrationPendingMutationTest", "ManualUnavailableRetryLifecycleTest", "ZarzPublicApiEnhancedDownloadTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTagDownloadMoveService.cs", new[] { "AutoTagDownloadMoveServicePayloadPathTest", "DownloadOrchestrationPendingMutationTest", "ManualUnavailableRetryLifecycleTest", "PublicApiEnhancedDownloadTest" })]
     [InlineData("DeezSpoTag.Web/Services/SpotifyBlobService.cs", new[] { "SpotifyLyricsAuthFallbackTest", "CredentialProtectionTest", "ResourceLifetimeRegressionTest", "LyricsResolutionBudgetTest" })]
     [InlineData("DeezSpoTag.Web/Services/SpotifyLyricsAuthProvider.cs", new[] { "SpotifyLyricsAuthFallbackTest", "LyricsResolutionBudgetTest" })]
     [InlineData("DeezSpoTag.Web/Services/QobuzMetadataResolver.cs", new[] { "QobuzMetadataServiceTest", "DownloadTagSourceHelperTest", "DownloadTagSourceIdentityGuardTest" })]
@@ -438,12 +438,12 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Services/Download/Queue/DownloadQueueRecoveryPolicy.cs", new[] { "WatchlistDurabilityRepositoryTest" })]
     [InlineData("DeezSpoTag.Web/Services/QueueIdentityPreparationService.cs", new[] { "QueueIdentityPreparationServiceTest", "QueuePreResolutionPlannerTest", "DownloadQueueWakeSignalTest", "DownloadQueuePreResolutionRepositoryTest", "DownloadIntentFallbackParityTest" })]
     [InlineData("DeezSpoTag.Services/Download/Queue/QueuePreResolutionPayload.cs", new[] { "QueuePreResolutionPayloadTest", "QueueIdentityPreparationServiceTest", "DownloadQueuePreResolutionRepositoryTest", "DownloadIntentFallbackParityTest", "RetryPolicyTest" })]
-    [InlineData("DeezSpoTag.Services/Download/Shared/DownloadStageMetrics.cs", new[] { "DownloadStageMetricsTest", "ZarzPublicApiEnhancedDownloadTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Shared/DownloadStageMetrics.cs", new[] { "DownloadStageMetricsTest", "PublicApiEnhancedDownloadTest" })]
     [InlineData("DeezSpoTag.Services/Download/Queue/QueuePreResolutionPlanner.cs", new[] { "QueuePreResolutionPlannerTest", "QueueIdentityPreparationServiceTest" })]
     [InlineData("DeezSpoTag.Services/Download/Fallback/EngineFallbackCoordinator.cs", new[] { "EngineFallbackCoordinatorProviderFailureTest", "EngineFallbackSearchActivationTest", "FallbackFailureClassificationGuardrailTest", "DownloadIntentFallbackParityTest", "QobuzFallbackSearchPreferenceRegressionTest" })]
     [InlineData("DeezSpoTag.Services/Download/Shared/EngineQueueItemBase.cs", new[] { "QueuePreResolutionPayloadTest", "QueueIdentityPreparationServiceTest", "DownloadIntentFallbackParityTest", "FallbackFailureClassificationGuardrailTest" })]
     [InlineData("DeezSpoTag.Web/Services/TrackIdentityResolver.cs", new[] { "TrackIdentityTrustTest", "QobuzTrackResolverTest", "DownloadIntentPayloadPopulationTest", "SixProviderMatrixTest", "PlatformTrackIdentityResolverTest", "QueuePreResolutionPayloadTest", "QueueIdentityPreparationServiceTest" })]
-    [InlineData("DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs", new[] { "FallbackFailureClassificationGuardrailTest", "ZarzPublicApiParityTest", "EngineFallbackCoordinatorProviderFailureTest", "RetryPolicyTest", "DownloadIntentFallbackParityTest", "QobuzFallbackSearchPreferenceRegressionTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs", new[] { "FallbackFailureClassificationGuardrailTest", "PublicApiParityTest", "EngineFallbackCoordinatorProviderFailureTest", "RetryPolicyTest", "DownloadIntentFallbackParityTest", "QobuzFallbackSearchPreferenceRegressionTest" })]
     [InlineData("DeezSpoTag.Tests/MatrixReliabilityCohortFixture.cs", new[] { "DownloadQueuePreResolutionRepositoryTest", "SixProviderMatrixTest", "HoldoutCorpusTest" })]
     [InlineData("DeezSpoTag.Web/Areas/Identity/Pages/_Layout.cshtml", new[] { "LoginViewPresentationTest", "IdentityLoginAntiforgeryGuardrailTest", "AssetUrlGuardrailTest" })]
     [InlineData("DeezSpoTag.Web/Controllers/ActivitiesController.cs", new[] { "ActivitiesControllerContractTest", "QueueItemErrorLineTest", "WatchlistSettingsBehaviorTest" })]
@@ -480,7 +480,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Services/ShazamRecognitionService.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Services/Download/Shared/DeezSpoTagApp.cs", new[] { "DownloadQueueEnqueueHelperTest", "DownloadCancellationRegistryTest", "ManualUnavailableRetryLifecycleTest", "ActivitiesControllerContractTest" })]
     [InlineData("DeezSpoTag.Services/Download/Queue/VerificationRetryService.cs", new[] { "VerificationRetryServiceTest", "DownloadOrchestrationPendingMutationTest", "PublicApiVerificationStartTest" })]
-    [InlineData("DeezSpoTag.Web/Services/PublicApiVerificationStart.cs", new[] { "PublicApiVerificationStartTest", "ZarzPublicApiParityTest" })]
+    [InlineData("DeezSpoTag.Web/Services/PublicApiVerificationStart.cs", new[] { "PublicApiVerificationStartTest", "PublicApiParityTest" })]
     [InlineData("DeezSpoTag.Web/Services/DownloadOrchestrationService.cs", new[] { "DownloadOrchestrationPendingMutationTest", "VerificationRetryServiceTest", "DownloadWorkloadWindowTest" })]
     [InlineData("DeezSpoTag.Web/Services/KnownLibraryFileIngestionService.cs", new[] { "DownloadOrchestrationPendingMutationTest", "LibraryScanTriggerGuardrailTest" })]
     [InlineData("DeezSpoTag.Web/Services/KnownLibraryFilePathSet.cs", new[] { "DownloadOrchestrationPendingMutationTest", "LibraryScanTriggerGuardrailTest" })]

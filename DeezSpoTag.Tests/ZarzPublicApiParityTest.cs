@@ -26,7 +26,7 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Synthetic Zarz protocol vectors derived from pinned Mornye references, independent of the
+/// Synthetic  protocol vectors derived from pinned Mornye references, independent of the
 /// C# implementation under test.
 ///
 /// Reference pins (do not substitute floating main):
@@ -41,13 +41,13 @@ namespace DeezSpoTag.Tests;
 /// source code is copied into this repository.
 /// </summary>
 [Collection("DataRoot Environment")]
-public sealed class ZarzPublicApiParityTest : IDisposable
+public sealed class PublicApiParityTest : IDisposable
 {
     private static readonly SemaphoreSlim EnvironmentGate = new(1, 1);
     private readonly string _root;
     private readonly string? _previousDataRoot;
 
-    public ZarzPublicApiParityTest()
+    public PublicApiParityTest()
     {
         EnvironmentGate.Wait();
         _root = Path.Join(Path.GetTempPath(), "deezspotag-zarz-parity-" + Path.GetRandomFileName());
@@ -169,7 +169,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         string resourceKey,
         string expectedHash)
     {
-        var method = typeof(ZarzSessionClient).GetMethod(
+        var method = typeof(SessionClient).GetMethod(
             "BuildResourceHash", BindingFlags.Public | BindingFlags.Static);
         Assert.NotNull(method);
         var actual = method!.Invoke(null, [prefix, resourceKey]) as string;
@@ -215,7 +215,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         bool expectedNeedsRefresh)
     {
         var now = FixedTimestamp;
-        var session = new ZarzSignedSession
+        var session = new SignedSession
         {
             SessionId = SessionId,
             SessionSecret = Secret,
@@ -229,11 +229,11 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     public void SessionExpiry_UnknownExpiryIsUsableWithoutAnInventedDeadline()
     {
         var now = FixedTimestamp;
-        var unknown = new ZarzSignedSession { SessionId = SessionId, SessionSecret = Secret };
+        var unknown = new SignedSession { SessionId = SessionId, SessionSecret = Secret };
         Assert.True(Invoke(unknown, "IsUsableAt", now));
         Assert.False(Invoke(unknown, "NeedsRefreshAt", now));
 
-        var blocked = new ZarzSignedSession
+        var blocked = new SignedSession
         {
             SessionId = SessionId,
             SessionSecret = Secret,
@@ -241,29 +241,29 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             BlockedGeneration = 4
         };
         Assert.False(Invoke(blocked, "IsUsableAt", now));
-        Assert.False(Invoke(new ZarzSignedSession(), "IsUsableAt", now));
+        Assert.False(Invoke(new SignedSession(), "IsUsableAt", now));
     }
 
     [Theory]
-    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ZarzResponseDisposition.SessionInvalid)]
-    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ZarzResponseDisposition.VerificationRequired)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ZarzResponseDisposition.RequestAuthenticationInvalid)]
-    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ZarzResponseDisposition.None)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
-    [InlineData(503, "PROVIDER_UNAVAILABLE", "provider", "", ZarzResponseDisposition.None)]
+    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ResponseDisposition.SessionInvalid)]
+    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ResponseDisposition.VerificationRequired)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ResponseDisposition.RequestAuthenticationInvalid)]
+    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ResponseDisposition.None)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ResponseDisposition.None)]
+    [InlineData(503, "PROVIDER_UNAVAILABLE", "provider", "", ResponseDisposition.None)]
     public void CanonicalGatewayContract_RequiresExactStatusOriginCodeAndAction(
         int status,
         string code,
         string origin,
         string action,
-        ZarzResponseDisposition expected)
+        ResponseDisposition expected)
     {
-        var method = typeof(ZarzSignedSessionCoordinator).GetMethod(
+        var method = typeof(SignedSessionCoordinator).GetMethod(
             "Classify", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(method);
         var result = method!.Invoke(null, [
             (HttpStatusCode)status,
-            new ZarzErrorContract { Code = code, Origin = origin, Action = action }
+            new ErrorContract { Code = code, Origin = origin, Action = action }
         ]);
         Assert.Equal(expected, result);
     }
@@ -273,14 +273,14 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     {
         var numeric = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
         numeric.Headers.TryAddWithoutValidation("Retry-After", " 42 ");
-        Assert.Equal(42, ZarzSignedSessionContract.ReadRetryAfterSeconds(numeric, null));
+        Assert.Equal(42, SignedSessionContract.ReadRetryAfterSeconds(numeric, null));
 
         var date = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
         var value = DateTimeOffset.UtcNow.AddSeconds(75).ToString("R", CultureInfo.InvariantCulture);
         date.Headers.TryAddWithoutValidation("Retry-After", value);
-        Assert.Equal(75, ZarzSignedSessionContract.ReadRetryAfterSeconds(date, null));
+        Assert.Equal(75, SignedSessionContract.ReadRetryAfterSeconds(date, null));
 
-        var bodyOnly = ZarzSignedSessionContract.ReadRetryAfterSeconds(
+        var bodyOnly = SignedSessionContract.ReadRetryAfterSeconds(
             null, """{"error":"slow","retry_after_seconds":19}""");
         Assert.Equal(19, bodyOnly);
     }
@@ -288,11 +288,11 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public void MalformedNestedContract_DoesNotBecomeAGatewayAction()
     {
-        var parse = typeof(ZarzSignedSessionCoordinator).GetMethod(
+        var parse = typeof(SignedSessionCoordinator).GetMethod(
             "ParseContract", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(parse);
         var nested = """{"error":{"code":"SESSION_INVALID","origin":"gateway","action":"bootstrap_session"}}""";
-        var contract = Assert.IsType<ZarzErrorContract>(parse!.Invoke(null, [nested]));
+        var contract = Assert.IsType<ErrorContract>(parse!.Invoke(null, [nested]));
         Assert.Equal(string.Empty, contract.Code);
         Assert.Equal(string.Empty, contract.Origin);
     }
@@ -392,7 +392,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         var error = await Assert.ThrowsAsync<TimeoutException>(async () => await InvokeTicketLoopAsync(send, []));
 
         Assert.Equal(1, sends);
-        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(error);
+        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetErrorContract(error);
         Assert.NotNull(contract);
         Assert.Equal(120, contract!.RetryAfterSeconds);
         Assert.NotNull(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetRetryAfterUtc(error));
@@ -463,7 +463,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         bool enabled, bool requiresVerification, bool sessionUsable, int retrySeconds, bool expected)
     {
         var now = DateTimeOffset.UtcNow;
-        Assert.Equal(expected, ZarzSignedSessionContract.IsPublicRouteEligible(
+        Assert.Equal(expected, SignedSessionContract.IsPublicRouteEligible(
             enabled, requiresVerification, sessionUsable,
             retrySeconds == 0 ? null : now.AddSeconds(retrySeconds), now));
     }
@@ -481,7 +481,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.Equal("missing", status.Status);
         Assert.Null(status.ExpiresAtUtc);
 
-        var expired = new ZarzSignedSession
+        var expired = new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
@@ -522,7 +522,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             """{"session_id":"session-rotated","session_secret":"secret-rotated","expires_at":"unknown"}"""
         })
         {
-            var current = new ZarzSignedSession
+            var current = new SignedSession
             {
                 InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
                 ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -576,7 +576,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.Equal(3, handler.Requests.Count(request => request.Path == "/v2/tickets"));
         Assert.Equal(3, handler.Requests.Count(request => request.Path == "/v2" + OptionsFor(provider).DownloadPath));
         Assert.DoesNotContain(handler.Requests, request => request.Path.Contains("/session/refresh", StringComparison.Ordinal));
-        var stored = Assert.IsType<ZarzSignedSession>(ReadSession(provider));
+        var stored = Assert.IsType<SignedSession>(ReadSession(provider));
         Assert.Equal("session-noexpiry", stored.SessionId);
         Assert.Equal("secret-noexpiry", stored.SessionSecret);
         Assert.Null(stored.ExpiresAt);
@@ -599,7 +599,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task RefreshSessionIfDue_UsableNotDue_ReturnsTrueWithoutRequests()
     {
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -617,7 +617,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task RefreshSessionIfDue_UsableDue_RefreshesAndExtendsSession()
     {
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -642,7 +642,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task RefreshSessionIfDue_ExpiredVerifiedInstall_BootstrapReissuesSession()
     {
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
@@ -664,7 +664,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [MemberData(nameof(Providers))]
     public async Task RefreshSessionIfDue_ExpiredStoredSession_BootstrapReissuesForEveryProvider(string provider)
     {
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
@@ -686,7 +686,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task RefreshSessionIfDue_ExpiredBootstrapChallenge_ReturnsFalseWithoutThrowing()
     {
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
@@ -708,12 +708,12 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task GatewayInvalidation_IsScopedToOneProviderAndLeavesOtherSessionsUsable()
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         foreach (var provider in new[] { "amazon", "qobuz", "tidal" })
         {
             var path = Path.Join(_root, provider, "zarz-signed-session.json");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new ZarzSignedSession
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new SignedSession
             {
                 InstallId = "install-fixture",
                 SessionId = "session-" + provider,
@@ -721,7 +721,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
             }));
         }
-        var amazon = new ZarzSignedSession
+        var amazon = new SignedSession
         {
             InstallId = "install-fixture", SessionId = "session-amazon",
             SessionSecret = "secret-fixture", ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -731,10 +731,60 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
             CancellationToken.None);
 
-        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        Assert.Equal(ResponseDisposition.SessionInvalid, disposition);
         Assert.False(await coordinator.HasUsableSessionAsync("amazon", CancellationToken.None));
         Assert.True(await coordinator.HasUsableSessionAsync("qobuz", CancellationToken.None));
         Assert.True(await coordinator.HasUsableSessionAsync("tidal", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task FourVerifiedProviders_RetainSessionsWhenGatewayRequiresReferenceHeaders()
+    {
+        var providers = new[] { "qobuz", "tidal", "amazon", "deezer" };
+        foreach (var provider in providers)
+        {
+            Seed(provider, new SignedSession
+            {
+                InstallId = "install-" + provider,
+                SessionId = "session-" + provider,
+                SessionSecret = Secret,
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+            });
+        }
+
+        var requiredHeaders = new[]
+        {
+            "X-Zarz-Session", "X-Zarz-Timestamp", "X-Zarz-Nonce", "X-Zarz-Body-SHA256",
+            "X-Zarz-Signature", "X-Zarz-App-Version", "X-Zarz-Platform"
+        };
+        foreach (var provider in providers.Concat(providers.Reverse()))
+        {
+            // A fresh client/coordinator reloads each saved session. The gateway checks
+            // literal external protocol names, independently of local naming constants.
+            var handler = new RecordingHandler(request =>
+            {
+                var valid = requiredHeaders.All(header => request.Headers.Contains(header))
+                    && !request.Headers.Any(header => header.Key.StartsWith("X--", StringComparison.Ordinal));
+                return valid
+                    ? SessionJson("""{"ticket_id":"fixture-ticket"}""")
+                    : new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                    {
+                        Content = new StringContent(
+                            """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")
+                    };
+            });
+            var client = ClientFor(provider, handler);
+
+            Assert.Equal("fixture-ticket", await client.RequestTicketAsync("12345", CancellationToken.None));
+            Assert.Single(handler.Requests);
+            foreach (var verifiedProvider in providers)
+            {
+                var status = await new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance)
+                    .GetStatusAsync(verifiedProvider, CancellationToken.None);
+                Assert.True(status.Authenticated, verifiedProvider);
+                Assert.Equal("session-" + verifiedProvider, ReadSession(verifiedProvider)!.SessionId);
+            }
+        }
     }
 
     public static IEnumerable<object[]> ProviderWireIdentities()
@@ -761,7 +811,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         var timings = new List<(string Stage, long ElapsedMs, bool Succeeded)>();
         var client = ClientFor(provider, handler,
             recordTiming: (stage, elapsedMs, succeeded) => timings.Add((stage, elapsedMs, succeeded)));
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture",
             SessionId = SessionId,
@@ -770,8 +820,8 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         });
 
         var ticket = await client.RequestTicketAsync(resourceKey, CancellationToken.None);
-        var ticketStatus = await new ZarzSignedSessionCoordinator(
-            NullLogger<ZarzSignedSessionCoordinator>.Instance)
+        var ticketStatus = await new SignedSessionCoordinator(
+            NullLogger<SignedSessionCoordinator>.Instance)
             .GetStatusAsync(provider, CancellationToken.None);
         Assert.NotNull(ticketStatus.DownloadEntitlementConfirmedAtUtc);
         using var descriptor = await client.SendSignedRequestAsync(
@@ -807,7 +857,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") }
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture",
             SessionId = SessionId,
@@ -817,8 +867,8 @@ public sealed class ZarzPublicApiParityTest : IDisposable
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => client.RequestTicketAsync(resourceKey, CancellationToken.None));
-        var status = await new ZarzSignedSessionCoordinator(
-            NullLogger<ZarzSignedSessionCoordinator>.Instance)
+        var status = await new SignedSessionCoordinator(
+            NullLogger<SignedSessionCoordinator>.Instance)
             .GetStatusAsync(provider, CancellationToken.None);
         Assert.Null(status.DownloadEntitlementConfirmedAtUtc);
     }
@@ -850,7 +900,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         var timings = new List<(string Stage, long ElapsedMs, bool Succeeded)>();
         var client = ClientFor(provider, handler,
             recordTiming: (stage, elapsedMs, succeeded) => timings.Add((stage, elapsedMs, succeeded)));
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture",
             SessionId = SessionId,
@@ -891,7 +941,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 : SessionJson($$"""{"ticket_id":"ticket-{{ticketCalls}}"}""");
         });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -923,7 +973,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                     Content = new StringContent("""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")
                 });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -952,7 +1002,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                     Content = new StringContent("""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")
                 });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -982,7 +1032,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture",
             SessionId = SessionId,
@@ -1014,7 +1064,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             Content = new StringContent(body)
         });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -1023,7 +1073,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         var failure = await Assert.ThrowsAsync<HttpRequestException>(async () =>
             await client.RequestTicketAsync("resource", CancellationToken.None));
 
-        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(failure);
+        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetErrorContract(failure);
         Assert.NotNull(contract);
         Assert.Equal("RATE_LIMITED", contract!.Code);
         Assert.Equal("new_ticket", contract.RetryMode);
@@ -1044,9 +1094,9 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
         var options = OptionsFor(provider, (_, _, _, _, _, _, _) =>
             Task.FromResult(exchangeResponses.Dequeue()));
-        var client = new ZarzSessionClient(options, () => new HttpClient(handler),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
-        var blocked = new ZarzSignedSession
+        var client = new SessionClient(options, () => new HttpClient(handler),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
+        var blocked = new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2), Generation = 2, BlockedGeneration = 2
@@ -1081,7 +1131,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor(provider, handler);
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1121,7 +1171,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1162,7 +1212,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1203,7 +1253,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1242,7 +1292,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1301,13 +1351,13 @@ public sealed class ZarzPublicApiParityTest : IDisposable
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
         });
 
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             token => client.RequestTicketAsync("https://www.deezer.com/track/12345", token),
             (ticket, token) => client.SendSignedRequestAsync(
                 HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
@@ -1351,7 +1401,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return SessionJson("""{"error":"unexpected bootstrap"}""");
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1398,7 +1448,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""");
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
@@ -1434,7 +1484,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""");
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
@@ -1494,7 +1544,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -1503,7 +1553,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
 
         // Concurrent recovery replaces the stored credentials before the download dispatch.
         // Same session id, rotated secret: generation identity is the credential pair.
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = "secret-reissued",
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -1520,7 +1570,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return client.RequestTicketAsync("https://www.deezer.com/track/12345", token);
         }
 
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             IssueTicket,
             (ticket, token) => client.SendSignedRequestAsync(
                 HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
@@ -1557,7 +1607,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
@@ -1565,7 +1615,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
 
         for (var item = 0; item < 3; item++)
         {
-            using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+            using var response = await SignedSessionContract.SendTicketedDownloadAsync(
                 token => client.RequestTicketAsync("https://www.deezer.com/track/12345", token),
                 (ticket, token) => client.SendSignedRequestAsync(
                     HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
@@ -1585,7 +1635,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [MemberData(nameof(Providers))]
     public async Task ExpiredStoredSession_RecoversBeforeTicketForEveryProvider(string provider)
     {
-        Seed(provider, new ZarzSignedSession
+        Seed(provider, new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
@@ -1614,13 +1664,13 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     [Fact]
     public async Task VerificationBlockedGeneration_ReBootstrapsOnAutomaticDispatchAfterReopen()
     {
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2),
             Generation = 3,
             BlockedGeneration = 3,
-            BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification
+            BlockedReason = SignedSessionContract.BlockedReasonVerification
         });
         var bootstrapCalls = 0;
         var handler = new RecordingHandler(request =>
@@ -1666,7 +1716,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             Content = new StringContent("""{"error":"nope"}""")
         });
         var client = ClientFor("deezer", handler);
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -1689,7 +1739,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         // The aggregate final release (after each provider was verified one click at a
         // time) must not repeat a gateway operation for the slug, and must only report
         // authenticated for a provider whose saved session carries a gateway confirmation.
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await using var services = new ServiceCollection()
             .AddSingleton(coordinator)
             .BuildServiceProvider();
@@ -1700,7 +1750,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             return Task.FromResult<string?>("https://should-not-be-called.example.test");
         }
 
-        Seed("qobuz", new ZarzSignedSession
+        Seed("qobuz", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2),
@@ -1715,7 +1765,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.True(confirmedJson.RootElement.GetProperty("authenticated").GetBoolean());
         Assert.Equal(0, beginCalls);
 
-        Seed("tidal", new ZarzSignedSession
+        Seed("tidal", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
@@ -1735,13 +1785,13 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     {
         // Restored recovery: a verification-blocked generation is not sticky for the
         // keep-alive; it re-bootstraps fresh credentials like any other blocked generation.
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1),
             Generation = 3,
             BlockedGeneration = 3,
-            BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification
+            BlockedReason = SignedSessionContract.BlockedReasonVerification
         });
         var handler = new RecordingHandler(request =>
             request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
@@ -1765,13 +1815,13 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     {
         // A request-authentication rejection is repaired by fresh credentials, not by user
         // interaction: the keep-alive re-bootstraps and clears the block.
-        Seed("deezer", new ZarzSignedSession
+        Seed("deezer", new SignedSession
         {
             InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1),
             Generation = 3,
             BlockedGeneration = 3,
-            BlockedReason = ZarzSignedSessionContract.BlockedReasonRequestAuth
+            BlockedReason = SignedSessionContract.BlockedReasonRequestAuth
         });
         var handler = new RecordingHandler(request =>
             request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
@@ -1801,7 +1851,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             issued++;
             return Task.FromResult(issued == 1 ? "ticket-owned" : "ticket-second");
         };
-        var method = typeof(ZarzSignedSessionContract)
+        var method = typeof(SignedSessionContract)
             .GetMethods(BindingFlags.NonPublic | BindingFlags.Static)
             .Single(candidate => candidate.Name == "SendTicketedDownloadWithinBudgetAsync"
                 && candidate.GetParameters().Length == 6);
@@ -1840,31 +1890,31 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         }
     }
 
-    private ZarzSessionClient ClientFor(
+    private SessionClient ClientFor(
         string provider,
         HttpMessageHandler handler,
         Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null,
         Action<string, long, bool>? recordTiming = null)
         => new(OptionsFor(provider, exchange), () => new HttpClient(handler),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             recordTiming: recordTiming);
 
-    private static ZarzSessionClientOptions OptionsFor(
+    private static SessionClientOptions OptionsFor(
         string provider,
         Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null)
     {
         var identity = ProviderWireIdentities()
             .First(row => string.Equals((string)row[0], provider, StringComparison.Ordinal));
-        return new ZarzSessionClientOptions(
+        return new SessionClientOptions(
             provider, (string)identity[1], (string)identity[2], "https://api.zarz.moe/v2",
             (string)identity[3], (string)identity[4],
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            exchange ?? ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            exchange ?? SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath);
     }
 
-    private void Seed(string provider, ZarzSignedSession session)
+    private void Seed(string provider, SignedSession session)
     {
         if (provider == "deezer")
         {
@@ -1876,10 +1926,10 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         File.WriteAllText(path, JsonSerializer.Serialize(session));
     }
 
-    private ZarzSignedSession? ReadSession(string provider)
+    private SignedSession? ReadSession(string provider)
     {
         var path = Path.Join(_root, provider, "zarz-signed-session.json");
-        return File.Exists(path) ? JsonSerializer.Deserialize<ZarzSignedSession>(File.ReadAllText(path)) : null;
+        return File.Exists(path) ? JsonSerializer.Deserialize<SignedSession>(File.ReadAllText(path)) : null;
     }
 
     public static IEnumerable<object[]> Providers()
@@ -1896,7 +1946,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         string body,
         string appVersion)
     {
-        var build = typeof(ZarzSessionClient).GetMethod(
+        var build = typeof(SessionClient).GetMethod(
             "BuildSignedVector",
             BindingFlags.Public | BindingFlags.Static,
             binder: null,
@@ -1915,38 +1965,38 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             (string)type.GetProperty("Signature")!.GetValue(result)!);
     }
 
-    private static bool Invoke(ZarzSignedSession session, string name, DateTimeOffset now)
+    private static bool Invoke(SignedSession session, string name, DateTimeOffset now)
     {
-        var method = typeof(ZarzSignedSession).GetMethod(name, BindingFlags.Public | BindingFlags.Instance);
+        var method = typeof(SignedSession).GetMethod(name, BindingFlags.Public | BindingFlags.Instance);
         Assert.NotNull(method);
         return Assert.IsType<bool>(method!.Invoke(session, [now]));
     }
 
-    private static ZarzSessionClientOptions Options(Type serviceType, object service)
+    private static SessionClientOptions Options(Type serviceType, object service)
     {
         var field = serviceType.GetField("_zarz", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(field);
-        return Assert.IsType<ZarzSessionClient>(field!.GetValue(service)).Options;
+        return Assert.IsType<SessionClient>(field!.GetValue(service)).Options;
     }
 
     private static AmazonDownloadService CreateAmazonService()
         => new(NullLogger<AmazonDownloadService>.Instance, null!,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), null);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), null);
 
     private static QobuzDownloadService CreateQobuzService()
         => new(NullLogger<QobuzDownloadService>.Instance,
             Microsoft.Extensions.Options.Options.Create(new QobuzApiConfig()),
-            null!, new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            null!, new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             new StubQobuzProviderRegistry());
 
     private static TidalDownloadService CreateTidalService()
         => new(NullLogger<TidalDownloadService>.Instance, null!, null!,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
 
     private static DeezerPublicDownloadService CreateDeezerService()
         => new(NullLogger<DeezerPublicDownloadService>.Instance,
             new StubDeezerProviderRegistry(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             null!);
 
     private sealed class StubDeezerProviderRegistry : IDeezerPublicProviderRegistry

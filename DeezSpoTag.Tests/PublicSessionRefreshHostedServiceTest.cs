@@ -92,7 +92,7 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
     {
         var tidal = new TidalDownloadService(
             NullLogger<TidalDownloadService>.Instance, null!, null!,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         var services = new ServiceCollection();
         services.AddSingleton<IAmazonDownloadService>(amazon);
         services.AddSingleton<IQobuzDownloadService>(qobuz);
@@ -217,8 +217,8 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
     {
         public int RefreshCalls { get; private set; }
 
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(true, "verified", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(true, "verified", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)

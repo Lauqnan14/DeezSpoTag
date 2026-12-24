@@ -19,12 +19,12 @@ namespace DeezSpoTag.Services.Download.Amazon;
 
 public sealed class AmazonDownloadService : IAmazonDownloadService
 {
-    private static readonly string ZarzBaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
+    private static readonly string BaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
     {
         Path = "v2"
     }.Uri.AbsoluteUri;
-    private const string ZarzDownloadPath = "/dl/amazeamazeamaze";
-    private const string ZarzAppVersion = "amzn@2.3.12";
+    private const string DownloadPath = "/dl/amazeamazeamaze";
+    private const string AppVersion = "amzn@2.3.12";
     private const string FlacExtension = ".flac";
     private const string ErrorLogLevel = "error";
     private const string TransientFailureCategory = "transient";
@@ -43,7 +43,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     ///     Amazon's own source id, taken from the canonical definition rather than spelled out.
     /// </summary>
     /// <remarks>
-    ///     Every call below hands this to the shared Zarz session coordinator, which keys its
+    ///     Every call below hands this to the shared  session coordinator, which keys its
     ///     session record and its verification grant by source id. A copy of this literal that
     ///     drifted would store the session under a key nothing reads back, and every request would
     ///     look like it had no session.
@@ -54,13 +54,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     private readonly IAmazonPublicProviderRegistry _publicProviderRegistry;
     private readonly HttpClient _client;
     private readonly IAmazonFallbackTrackResolver? _catalogResolver;
-    private readonly ZarzSessionClient _zarz;
+    private readonly SessionClient _zarz;
     public AmazonDownloadService(
         ILogger<AmazonDownloadService> logger,
         IAmazonPublicProviderRegistry publicProviderRegistry,
-        ZarzSignedSessionCoordinator zarzSessions,
+        SignedSessionCoordinator zarzSessions,
         IAmazonFallbackTrackResolver? catalogResolver = null,
-        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
+        Func<SessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry;
@@ -69,13 +69,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         {
             Timeout = TimeSpan.FromMinutes(2)
         };
-        _zarz = new ZarzSessionClient(
-            new ZarzSessionClientOptions(
-                AmazonSource, "Amazon", ZarzAppVersion, ZarzBaseUrl, ZarzDownloadPath, "amazeamazeamaze",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath),
+        _zarz = new SessionClient(
+            new SessionClientOptions(
+                AmazonSource, "Amazon", AppVersion, BaseUrl, DownloadPath, "amazeamazeamaze",
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath),
             () => _client, zarzSessions, zarzOptionsResolver,
             (stage, elapsedMs, succeeded) => _logger.LogInformation(
                 "Amazon acquisition {Stage} elapsedMs={ElapsedMs} succeeded={Succeeded}",
@@ -344,7 +344,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         Stopwatch stopwatch,
         CancellationTokenSource resolutionDeadline)
     {
-        using var originalResponse = await SendZarzDownloadRequestAsync(
+        using var originalResponse = await SendDownloadRequestAsync(
                 state.Asin, state.Codec, resolutionDeadline.Token)
             .ConfigureAwait(false);
         var response = originalResponse;
@@ -373,7 +373,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 && !string.Equals(canonical.Id, state.Asin, StringComparison.OrdinalIgnoreCase))
             {
                 state.Asin = canonical.Id;
-                using var renewed = await SendZarzDownloadRequestAsync(
+                using var renewed = await SendDownloadRequestAsync(
                         state.Asin, state.Codec, resolutionDeadline.Token)
                     .ConfigureAwait(false);
                 body = await renewed.Content.ReadAsStringAsync(resolutionDeadline.Token).ConfigureAwait(false);
@@ -397,9 +397,9 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             if (!IsTerminalTrackNotFound(response.StatusCode, body))
             {
                 // A recording/tier answer is not a gateway outage: leave provider health alone.
-                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(
+                var decision = SignedSessionContract.ClassifyProviderFailure(
                     new HttpRequestException(
-                        ZarzSessionClient.BuildFailure("Amazon download API", response, body),
+                        SessionClient.BuildFailure("Amazon download API", response, body),
                         null, response.StatusCode),
                     DateTimeOffset.UtcNow);
                 retryAtUtc = decision.RetryAtUtc;
@@ -412,13 +412,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 }
             }
             var failure = new HttpRequestException(
-                ZarzSessionClient.BuildFailure("Amazon download API", response, body), null, response.StatusCode);
+                SessionClient.BuildFailure("Amazon download API", response, body), null, response.StatusCode);
             FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
             FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAtUtc);
             return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
         }
 
-        var media = DeserializeZarzMedia(body);
+        var media = DeserializeMedia(body);
         if (string.IsNullOrWhiteSpace(media?.Audio?.Url))
         {
             await _publicProviderRegistry.RecordFailureAsync(
@@ -457,7 +457,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         _logger.LogDebug(
             "Amazon acquisition trace: asin={Asin} codec={Codec} quality={Quality} path={Path} status={Status} body={Body}",
             state.Asin, state.Codec, string.IsNullOrWhiteSpace(state.Quality) ? "(default)" : state.Quality,
-            ZarzDownloadPath, (int)response.StatusCode,
+            DownloadPath, (int)response.StatusCode,
             DeezSpoTag.Core.Security.LogSanitizer.OneLine(body));
     }
 
@@ -479,7 +479,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         DateTimeOffset? retryAtUtc = null;
         if (failure is not null)
         {
-            var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, DateTimeOffset.UtcNow);
+            var decision = SignedSessionContract.ClassifyProviderFailure(failure, DateTimeOffset.UtcNow);
             retryAtUtc = decision.RetryAtUtc;
             FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAtUtc);
             if (decision.HealthCategory is null)
@@ -512,7 +512,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         {
             using var document = JsonDocument.Parse(body);
             if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
-            var contract = ZarzSignedSessionCoordinator.ParseContract(body);
+            var contract = SignedSessionCoordinator.ParseContract(body);
             if (contract.Retryable) return false;
             if (string.Equals(contract.Code, "VERIFY_REQUIRED", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(contract.Action, "verify", StringComparison.OrdinalIgnoreCase)) return false;
@@ -537,7 +537,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 return false;
             }
 
-            var contract = ZarzSignedSessionCoordinator.ParseContract(body);
+            var contract = SignedSessionCoordinator.ParseContract(body);
             return !contract.Retryable
                 && contract.RetryMode is "none"
                 && contract.Action is "none" or ""
@@ -560,21 +560,21 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         return Path.Join(outputDir, $".amazon-{hash}.source{extension}");
     }
 
-    private async Task<HttpResponseMessage> SendZarzDownloadRequestAsync(
+    private async Task<HttpResponseMessage> SendDownloadRequestAsync(
         string asin,
         string codec,
         CancellationToken cancellationToken)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(new { asin, codec });
-        return await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        return await SignedSessionContract.SendTicketedDownloadAsync(
             token => _zarz.RequestTicketAsync(asin, token),
             (ticket, token) => _zarz.SendSignedRequestAsync(
-                HttpMethod.Post, ZarzDownloadPath, payload,
+                HttpMethod.Post, DownloadPath, payload,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
     }
 
-    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+    public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
         => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
@@ -631,7 +631,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         return InferAudioExtension(url, FlacExtension);
     }
 
-    private static ZarzMediaResponse? DeserializeZarzMedia(string body)
+    private static MediaResponse? DeserializeMedia(string body)
     {
         if (string.IsNullOrWhiteSpace(body))
         {
@@ -645,7 +645,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             var first = root.EnumerateArray().FirstOrDefault();
             return first.ValueKind == JsonValueKind.Undefined
                 ? null
-                : first.Deserialize<ZarzMediaResponse>(SerializerOptions);
+                : first.Deserialize<MediaResponse>(SerializerOptions);
         }
 
         if (root.TryGetProperty("data", out var data))
@@ -655,16 +655,16 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 var first = data.EnumerateArray().FirstOrDefault();
                 return first.ValueKind == JsonValueKind.Undefined
                     ? null
-                    : first.Deserialize<ZarzMediaResponse>(SerializerOptions);
+                    : first.Deserialize<MediaResponse>(SerializerOptions);
             }
 
             if (data.ValueKind == JsonValueKind.Object)
             {
-                return data.Deserialize<ZarzMediaResponse>(SerializerOptions);
+                return data.Deserialize<MediaResponse>(SerializerOptions);
             }
         }
 
-        return root.Deserialize<ZarzMediaResponse>(SerializerOptions);
+        return root.Deserialize<MediaResponse>(SerializerOptions);
     }
 
     private static async Task<string> DecryptAmazonMediaAsync(
@@ -966,13 +966,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         DeezSpoTag.Core.Models.Settings.TagSettings? TagSettings,
         int? RequestedLocalQualityRank);
 
-    private sealed class ZarzMediaResponse
+    private sealed class MediaResponse
     {
         [JsonPropertyName("audio")]
-        public ZarzAudioResponse? Audio { get; set; }
+        public AudioResponse? Audio { get; set; }
     }
 
-    private sealed class ZarzAudioResponse
+    private sealed class AudioResponse
     {
         [JsonPropertyName("url")]
         public string Url { get; set; } = "";

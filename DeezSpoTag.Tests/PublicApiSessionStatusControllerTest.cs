@@ -79,12 +79,12 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
     [Fact]
     public async Task TidalPublicSession_ExposesStatusWithoutAnyGrantMaterial()
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await coordinator.RegisterScopeAsync(
-            new PublicApiDefinitionCatalog().Get("tidal").ToZarzOptions(), CancellationToken.None);
+            new PublicApiDefinitionCatalog().Get("tidal").ToOptions(), CancellationToken.None);
         var issued = await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(
-                new ZarzSignedSession
+            new SessionBootstrapResult(
+                new SignedSession
                 {
                     InstallId = "install-fixture",
                     SessionId = "session-fixture",
@@ -146,7 +146,7 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         await Task.CompletedTask;
     }
 
-    private static ZarzSessionStatus Status()
+    private static SessionStatus Status()
         => new(true, "verified", Expires, Checked, Checked, Checked);
 
     private static DownloadControllerServices Services()
@@ -187,9 +187,9 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         }
     }
 
-    private sealed class DeezerStub(ZarzSessionStatus status) : IDeezerPublicDownloadService
+    private sealed class DeezerStub(SessionStatus status) : IDeezerPublicDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
             => Task.FromResult(status);
 
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
@@ -207,9 +207,9 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
             => throw new NotSupportedException();
     }
 
-    private sealed class AmazonStub(ZarzSessionStatus status) : IAmazonDownloadService
+    private sealed class AmazonStub(SessionStatus status) : IAmazonDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
             => Task.FromResult(status);
 
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
@@ -224,9 +224,9 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
             => throw new NotSupportedException();
     }
 
-    private sealed class QobuzStub(ZarzSessionStatus status) : IQobuzDownloadService
+    private sealed class QobuzStub(SessionStatus status) : IQobuzDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
             => Task.FromResult(status);
 
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);

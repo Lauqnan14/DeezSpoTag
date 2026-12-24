@@ -12,7 +12,7 @@ public sealed class PublicProviderResilienceTest
         var coordinator = ReadCoordinator();
         // Network work belongs to the shared flight workers; the awaiters only take the gate to
         // observe or publish state. Coalescing/barrier behavior is asserted in
-        // ZarzSignedSessionCoordinatorTest rather than by counting source lines.
+        // SignedSessionCoordinatorTest rather than by counting source lines.
         Assert.DoesNotContain("var result = await bootstrap(current?.Copy(), cancellationToken);", coordinator, StringComparison.Ordinal);
         Assert.Contains("RunBoundedAsync(", coordinator, StringComparison.Ordinal);
         Assert.Contains("RunBootstrapWorkerAsync(", coordinator, StringComparison.Ordinal);
@@ -139,7 +139,7 @@ public sealed class PublicProviderResilienceTest
 
     private static string ReadCoordinator()
         => File.ReadAllText(Path.Join(
-            FindRepoRoot(), "DeezSpoTag.Services", "Download", "Shared", "ZarzSignedSessionCoordinator.cs"));
+            FindRepoRoot(), "DeezSpoTag.Services", "Download", "Shared", "SignedSessionCoordinator.cs"));
 
     private static string ReadPlatformAuthController()
         => File.ReadAllText(Path.Join(

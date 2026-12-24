@@ -21,11 +21,11 @@ public sealed record DeezerPublicDownloadDescriptor(
 
 public interface IDeezerPublicDownloadService
 {
-    Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken);
+    Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken);
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
 
-    /// <summary>Background keep-alive for a verified stored session (see ZarzSessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a Zarz client.</summary>
+    /// <summary>Background keep-alive for a verified stored session (see SessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a  client.</summary>
     Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
         => Task.FromResult(false);
     Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null);
@@ -37,7 +37,7 @@ public interface IDeezerPublicDownloadService
 }
 
 /// <summary>
-/// Zarz signed-session Deezer acquisition, ported from the Mornye Deezer extension's
+///  signed-session Deezer acquisition, ported from the Mornye Deezer extension's
 /// resolver flow: a signed ticket for the track URL, a signed descriptor request to
 /// <c>/dl/dzr</c>, then a direct CDN download that is Blowfish-decrypted client-side
 /// when the descriptor says so. This is the fallback route inside the Deezer engine
@@ -59,26 +59,26 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
     private readonly IDeezerPublicProviderRegistry _publicProviderRegistry;
     private readonly HttpClient _client;
     private readonly IServiceProvider _serviceProvider;
-    private readonly ZarzSessionClient _zarz;
+    private readonly SessionClient _zarz;
 
     public DeezerPublicDownloadService(
         ILogger<DeezerPublicDownloadService> logger,
         IDeezerPublicProviderRegistry publicProviderRegistry,
-        ZarzSignedSessionCoordinator zarzSessions,
+        SignedSessionCoordinator zarzSessions,
         IServiceProvider serviceProvider,
-        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
+        Func<SessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry;
         _serviceProvider = serviceProvider;
         _client = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
-        _zarz = new ZarzSessionClient(
-            new ZarzSessionClientOptions(
+        _zarz = new SessionClient(
+            new SessionClientOptions(
                 DeezerSource, "Deezer", "deezer@1.3.5", "https://api.zarz.moe/v2", "/dl/dzr", "dzr",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath),
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath),
             () => _client, zarzSessions, zarzOptionsResolver,
             (stage, elapsedMs, succeeded) =>
             {
@@ -90,7 +90,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
             });
     }
 
-    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+    public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
         => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
@@ -180,8 +180,8 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
             {
                 stopwatch.Stop();
                 lastFailure = ex;
-                await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, cancellationToken);
-                if (ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow).RequiresVerification)
+                await RecordFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, cancellationToken);
+                if (SignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow).RequiresVerification)
                 {
                     break;
                 }
@@ -205,7 +205,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
             platform = "deezer",
             url = trackUrl
         });
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             token => _zarz.RequestTicketAsync(trackUrl, token),
             (ticket, token) => _zarz.SendSignedRequestAsync(
                 HttpMethod.Post, _zarz.DownloadPath, payload,
@@ -215,9 +215,9 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
         if (!response.IsSuccessStatusCode)
         {
             var failure = new HttpRequestException(
-                ZarzSessionClient.BuildFailure("Deezer download API", response, body), null, response.StatusCode);
+                SessionClient.BuildFailure("Deezer download API", response, body), null, response.StatusCode);
             FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
-            var retryAfter = ZarzSignedSessionContract.ReadRetryAfterSeconds(response, body);
+            var retryAfter = SignedSessionContract.ReadRetryAfterSeconds(response, body);
             if (retryAfter.HasValue)
             {
                 failure.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] =
@@ -227,7 +227,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
         }
         if (string.IsNullOrWhiteSpace(body))
         {
-            throw new InvalidDataException("Deezer Zarz provider returned an empty response.");
+            throw new InvalidDataException("Deezer  provider returned an empty response.");
         }
 
         return ParseDescriptor(body, normalizedId);
@@ -387,10 +387,10 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
         return string.Concat(outputPath.AsSpan(0, dotIndex), ".encrypted", outputPath.AsSpan(dotIndex));
     }
 
-    private async Task RecordZarzFailureAsync(
+    private async Task RecordFailureAsync(
         string providerId, Exception exception, long responseTimeMs, CancellationToken cancellationToken)
     {
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
+        var decision = SignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
         FallbackFailureClassifier.AttachProviderRetryAfterUtc(exception, decision.RetryAtUtc);
         if (decision.HealthCategory is null) return;
         await _publicProviderRegistry.RecordFailureAsync(

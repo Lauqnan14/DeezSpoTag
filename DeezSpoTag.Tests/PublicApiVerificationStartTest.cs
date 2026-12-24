@@ -62,7 +62,7 @@ public sealed class PublicApiVerificationStartTest
     {
         var result = await PublicApiVerificationStart.StartAsync(
             "tidal",
-            (_, _) => throw new ZarzSessionRateLimitException("slow down", 42),
+            (_, _) => throw new SessionRateLimitException("slow down", 42),
             EmptyProvider(),
             "https://app.example.test",
             CancellationToken.None);
@@ -391,8 +391,8 @@ public sealed class PublicApiVerificationStartTest
 
     private sealed class AuthenticatedQobuzDownloads : IQobuzDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(true, "authenticated", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(true, "authenticated", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)

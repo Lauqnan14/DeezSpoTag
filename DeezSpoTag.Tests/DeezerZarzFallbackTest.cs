@@ -16,13 +16,13 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Exercises the TrackDownloader Zarz fallback seam in isolation: the ARL gateway
+/// Exercises the TrackDownloader  fallback seam in isolation: the ARL gateway
 /// route is primary, and the public-API descriptor is only consulted when it fails.
 /// </summary>
-public sealed class DeezerZarzFallbackTest
+public sealed class DeezerFallbackTest
 {
     [Fact]
-    public async Task TryResolveZarz_ReturnsDescriptorAndSetsMediaFallbackId()
+    public async Task TryResolve_ReturnsDescriptorAndSetsMediaFallbackId()
     {
         var downloader = CreateDownloader(new StubPublicDownloads(
             (trackId, _) => Task.FromResult(new DeezerPublicDownloadDescriptor(
@@ -38,7 +38,7 @@ public sealed class DeezerZarzFallbackTest
     }
 
     [Fact]
-    public async Task TryResolveZarz_VerificationFailure_PropagatesTypedDownloadException()
+    public async Task TryResolve_VerificationFailure_PropagatesTypedDownloadException()
     {
         var downloader = CreateDownloader(new StubPublicDownloads(
             (_, _) => throw new InvalidOperationException("Deezer public download verification is required.")));
@@ -49,7 +49,7 @@ public sealed class DeezerZarzFallbackTest
     }
 
     [Fact]
-    public async Task TryResolveZarz_OtherFailure_ReturnsNullPreservingArlOutcome()
+    public async Task TryResolve_OtherFailure_ReturnsNullPreservingArlOutcome()
     {
         var downloader = CreateDownloader(new StubPublicDownloads(
             (_, _) => throw new HttpRequestException("boom")));
@@ -139,7 +139,7 @@ public sealed class DeezerZarzFallbackTest
     private static async Task<Resolution?> InvokeFallbackAsync(TrackDownloader downloader, Track track)
     {
         var method = typeof(TrackDownloader).GetMethod(
-            "TryResolveZarzDownloadUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "TryResolveDownloadUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var task = (Task)method.Invoke(downloader, [track, CancellationToken.None, true])!;
         await task;
         var result = task.GetType().GetProperty("Result")!.GetValue(task);
@@ -153,8 +153,8 @@ public sealed class DeezerZarzFallbackTest
     private sealed class StubPublicDownloads(
         Func<string, CancellationToken, Task<DeezerPublicDownloadDescriptor>> resolve) : IDeezerPublicDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(false, "missing", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(false, "missing", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(false);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(false);
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)

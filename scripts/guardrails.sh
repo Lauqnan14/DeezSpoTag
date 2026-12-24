@@ -142,7 +142,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(AutoTagServiceEligibility|ManualEnhancementStartContract|AutoTagResumeTriggerPolicy)Test$'
         add_test_names 'AutoTagReviewBundleRoutingTest' ;;
       DeezSpoTag.Web/Services/AutoTagDownloadMoveService.cs)
-        add_tests_matching '^(AutoTagDownloadMoveServicePayloadPath|DownloadOrchestrationPendingMutation|ManualUnavailableRetryLifecycle|ZarzPublicApiEnhancedDownload)Test$' ;;
+        add_tests_matching '^(AutoTagDownloadMoveServicePayloadPath|DownloadOrchestrationPendingMutation|ManualUnavailableRetryLifecycle|PublicApiEnhancedDownload)Test$' ;;
       DeezSpoTag.Web/Services/SpotifyBlobService.cs|DeezSpoTag.Web/Services/SpotifyLyricsAuthProvider.cs)
         add_tests_matching '^(SpotifyLyricsAuthFallback|CredentialProtection|ResourceLifetimeRegression|LyricsResolutionBudget|TidalSpotifyResolutionGuardrail)Test$' ;;
       DeezSpoTag.Core/Utils/ArtistNameNormalizer.cs)
@@ -192,7 +192,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/FfmpegProcessFactory.cs)
         add_tests_matching '^(DuplicateQualityPreference|TrackAnalysisBackgroundServiceGuardrail)Test$' ;;
       DeezSpoTag.Web/Services/PublicProviderRegistryBase.cs)
-        add_tests_matching '^(PublicProviderRegistryShared|FavoritesProviderRegistry|ProviderHealthClassification|ZarzPublicApiParity|PublicApiDefinitionCatalog)Test$' ;;
+        add_tests_matching '^(PublicProviderRegistryShared|FavoritesProviderRegistry|ProviderHealthClassification|PublicApiParity|PublicApiDefinitionCatalog)Test$' ;;
       DeezSpoTag.Web/Services/DeezerPublicProviderRegistry.cs)
         add_tests_matching '^(PublicProviderRegistryShared|DeezerPublicDownload|PublicApiDefinitionCatalog)Test$' ;;
       DeezSpoTag.Web/Services/Updates/PublicApiUpdateService.cs|DeezSpoTag.Web/Services/Updates/PublicApiUpdateHostedService.cs|DeezSpoTag.Web/Controllers/Api/PublicApiUpdatesController.cs)
@@ -248,26 +248,26 @@ if [[ "$MODE" == "changed" ]]; then
       scripts/gen_amcore_*.py|scripts/transpile_amcore_*.py)
         add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync|AppleAccountAdi|AppleAccountSap|AppleAccountLogin)Test$' ;;
     esac
-    # Mornye/Zarz public API parity: precise mappings before the broad provider globs.
+    # Mornye/ public API parity: precise mappings before the broad provider globs.
     case "$file" in
-      DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs|DeezSpoTag.Services/Download/Shared/ZarzSessionClient.cs|DeezSpoTag.Services/Download/Shared/PublicApiDefinitionCatalog.cs)
-        add_tests_matching '^(ZarzSignedSessionCoordinator|ZarzSessionClientShared|ZarzPublicApiParity|ProviderIntegrationSurface|FallbackFailureClassificationGuardrail|EngineFallbackCoordinatorProviderFailure|DownloadLifecycleCheckpoint|PublicProviderResilience|PublicApiDefinitionCatalog|DeezerPublicDownload)Test$' ;;
+      DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs|DeezSpoTag.Services/Download/Shared/SessionClient.cs|DeezSpoTag.Services/Download/Shared/PublicApiDefinitionCatalog.cs)
+        add_tests_matching '^(SignedSessionCoordinator|SessionClientShared|PublicApiParity|ProviderIntegrationSurface|FallbackFailureClassificationGuardrail|EngineFallbackCoordinatorProviderFailure|DownloadLifecycleCheckpoint|PublicProviderResilience|PublicApiDefinitionCatalog|DeezerPublicDownload)Test$' ;;
       DeezSpoTag.Services/Download/Deezer/DeezerPublicDownloadService.cs|DeezSpoTag.Services/Download/Deezer/DeezerEngineProcessor.cs)
-        add_tests_matching '^(DeezerPublicDownload|DeezerZarzFallback|DeezerNullMetadataFallback|ZarzPublicApiParity|PublicProviderRegistryShared|ZarzPublicApiEnhancedDownload)Test$' ;;
+        add_tests_matching '^(DeezerPublicDownload|DeezerFallback|DeezerNullMetadataFallback|PublicApiParity|PublicProviderRegistryShared|PublicApiEnhancedDownload)Test$' ;;
       DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs|DeezSpoTag.Services/Download/Fallback/PublicApiVerificationBlocks.cs)
-        add_tests_matching '^(FallbackFailureClassificationGuardrail|ZarzPublicApiParity|EngineFallbackCoordinatorProviderFailure|ZarzSignedSessionCoordinator|ZarzSessionClientShared|ProviderIntegrationSurface|VerificationRetryService|DeezerNullMetadataFallback|ZarzPublicApiEnhancedDownload|RetryPolicy|DownloadIntentFallbackParity|QobuzFallbackSearchPreferenceRegression)Test$' ;;
+        add_tests_matching '^(FallbackFailureClassificationGuardrail|PublicApiParity|EngineFallbackCoordinatorProviderFailure|SignedSessionCoordinator|SessionClientShared|ProviderIntegrationSurface|VerificationRetryService|DeezerNullMetadataFallback|PublicApiEnhancedDownload|RetryPolicy|DownloadIntentFallbackParity|QobuzFallbackSearchPreferenceRegression)Test$' ;;
       DeezSpoTag.Services/Download/Amazon/AmazonDownloadService.cs|DeezSpoTag.Services/Download/Amazon/IAmazonDownloadService.cs)
-        add_tests_matching '^(AmazonAcquisitionRootCause|AmazonMusicMetadataApiGuardrail|ZarzPublicApiParity|ZarzSessionClientShared|ZarzSignedSessionCoordinator|ProviderIntegrationSurface)Test$' ;;
+        add_tests_matching '^(AmazonAcquisitionRootCause|AmazonMusicMetadataApiGuardrail|PublicApiParity|SessionClientShared|SignedSessionCoordinator|ProviderIntegrationSurface)Test$' ;;
       DeezSpoTag.Services/Download/Qobuz/QobuzDownloadService.cs)
-        add_tests_matching '^(QobuzQualityFallback|QobuzCooldownRecovery|QobuzResolutionGuardrail|ZarzPublicApiParity|ZarzSessionClientShared|ZarzSignedSessionCoordinator|ProviderIntegrationSurface|ZarzPublicApiEnhancedDownload)Test$' ;;
+        add_tests_matching '^(QobuzQualityFallback|QobuzCooldownRecovery|QobuzResolutionGuardrail|PublicApiParity|SessionClientShared|SignedSessionCoordinator|ProviderIntegrationSurface|PublicApiEnhancedDownload)Test$' ;;
       DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs)
-        add_tests_matching '^(TidalStereoQualitySeparation|TidalApiProviderSource|TidalManifestCacheExpiry|ZarzPublicApiParity|ZarzSessionClientShared|ZarzSignedSessionCoordinator|ProviderIntegrationSurface)Test$' ;;
+        add_tests_matching '^(TidalStereoQualitySeparation|TidalApiProviderSource|TidalManifestCacheExpiry|PublicApiParity|SessionClientShared|SignedSessionCoordinator|ProviderIntegrationSurface)Test$' ;;
       DeezSpoTag.Integrations/Amazon/AmazonPublicProviderRegistry.cs|DeezSpoTag.Integrations/Qobuz/QobuzPublicProviderRegistry.cs|DeezSpoTag.Integrations/Tidal/TidalAuthentication.cs|DeezSpoTag.Integrations/Deezer/DeezerPublicProviderRegistry.cs)
-        add_tests_matching '^(PublicProviderRegistryShared|ZarzPublicApiParity|QobuzCooldownRecovery|TidalApiProviderSource|DeezerPublicDownload|PublicApiDefinitionCatalog)Test$' ;;
+        add_tests_matching '^(PublicProviderRegistryShared|PublicApiParity|QobuzCooldownRecovery|TidalApiProviderSource|DeezerPublicDownload|PublicApiDefinitionCatalog)Test$' ;;
       DeezSpoTag.Web/Services/ProviderHealthPayloadClassifier.cs)
-        add_tests_matching '^(ProviderHealthClassification|PublicProviderRegistryShared|ZarzPublicApiParity|ZarzSignedSessionCoordinator|ZarzSessionClientShared|ProviderIntegrationSurface)Test$' ;;
+        add_tests_matching '^(ProviderHealthClassification|PublicProviderRegistryShared|PublicApiParity|SignedSessionCoordinator|SessionClientShared|ProviderIntegrationSurface)Test$' ;;
       DeezSpoTag.Web/Controllers/Api/AmazonDownloadApiController.cs|DeezSpoTag.Web/Controllers/Api/QobuzDownloadApiController.cs|DeezSpoTag.Web/Controllers/Api/TidalDownloadApiController.cs|DeezSpoTag.Web/Controllers/Api/PlatformAuthApiController.cs|DeezSpoTag.Web/Controllers/Api/DeezerDownloadApiController.cs|DeezSpoTag.Web/Controllers/Api/PublicApiUpdatesController.cs|DeezSpoTag.Web/Controllers/Api/EngineDownloadControllerCommon.cs)
-        add_tests_matching '^(PublicApiVerificationStart|PublicApiProviderRenderingGuardrail|LoginViewPresentation|ZarzPublicApiParity|WatchlistNotificationEvent|ZarzSignedSessionCoordinator|ZarzSessionClientShared|ProviderIntegrationSurface|PublicApiSessionStatusController|PublicApiUpdateService|PublicApiSidebarStatus|DownloadQueueRequestAbortGuardrail|DownloadSourceOrderFallbackParity|ManualQueueDuringEnrichmentGuardrail)Test$' ;;
+        add_tests_matching '^(PublicApiVerificationStart|PublicApiProviderRenderingGuardrail|LoginViewPresentation|PublicApiParity|WatchlistNotificationEvent|SignedSessionCoordinator|SessionClientShared|ProviderIntegrationSurface|PublicApiSessionStatusController|PublicApiUpdateService|PublicApiSidebarStatus|DownloadQueueRequestAbortGuardrail|DownloadSourceOrderFallbackParity|ManualQueueDuringEnrichmentGuardrail)Test$' ;;
     esac
     case "$file" in
       DeezSpoTag.Web/wwwroot/js/auto-playlists.js|DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/wwwroot/js/library-artist-hero.js|DeezSpoTag.Web/wwwroot/js/library-watchlists.js|DeezSpoTag.Web/wwwroot/js/library.js|DeezSpoTag.Web/wwwroot/js/lrc-editor.js|DeezSpoTag.Web/wwwroot/js/personal-genre.js|DeezSpoTag.Web/wwwroot/js/site.js)
@@ -418,7 +418,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Services/Download/DownloadSourceCatalog.cs)
         add_tests_matching '^(DownloadIntentFallbackParity|DownloadQualityOrderMonotonicity|DownloadExecutionPlan)Test$' ;;
       DeezSpoTag.Services/Download/TrackDownloader.cs)
-        add_tests_matching '^(TrackDownloaderEmbeddedCoverPath|TrackDownloaderMetadataMerge|DownloadEngineArtworkHelper|DeezerZarzFallback|DeezerPublicDownload)Test$' ;;
+        add_tests_matching '^(TrackDownloaderEmbeddedCoverPath|TrackDownloaderMetadataMerge|DownloadEngineArtworkHelper|DeezerFallback|DeezerPublicDownload)Test$' ;;
       DeezSpoTag.Services/Crypto/DecryptionStreamProcessor.cs)
         add_tests_matching '^(DecryptionStreamProcessor|DeezerPublicDownload)Test$' ;;
       DeezSpoTag.Web/Controllers/ArtistController.cs)
@@ -497,11 +497,11 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Services/Download/Queue/DownloadQueueRepository.cs|DeezSpoTag.Services/Download/Queue/DownloadQueueRecoveryPolicy.cs)
         add_tests_matching '^(WatchlistApiContract|WatchlistDurabilityRepository|WatchlistLoadingPerformanceRegression|DownloadQueueRepositoryDuplicate|DownloadQueuePreResolutionRepository|QueueIdentityPreparationService|QueuePreResolutionPlanner)Test$' ;;
       DeezSpoTag.Services/Download/Shared/DeezSpoTagApp.cs|DeezSpoTag.Services/Download/Shared/DeezSpoTagServiceExtensions.cs)
-        add_tests_matching '^(DownloadQueueEnqueueHelper|DownloadCancellationRegistry|ManualUnavailableRetryLifecycle|DownloadResidualContract|ActivitiesControllerContract|EngineFallbackCoordinatorProviderFailure|DeezerNullMetadataFallback|QueueIdentityPreparationService|ZarzPublicApiEnhancedDownload)Test$' ;;
+        add_tests_matching '^(DownloadQueueEnqueueHelper|DownloadCancellationRegistry|ManualUnavailableRetryLifecycle|DownloadResidualContract|ActivitiesControllerContract|EngineFallbackCoordinatorProviderFailure|DeezerNullMetadataFallback|QueueIdentityPreparationService|PublicApiEnhancedDownload)Test$' ;;
       DeezSpoTag.Services/Download/Queue/VerificationRetryService.cs)
         add_tests_matching '^(VerificationRetryService|DownloadOrchestrationPendingMutation|PublicApiVerificationStart)Test$' ;;
       DeezSpoTag.Web/Services/PublicApiVerificationStart.cs)
-        add_tests_matching '^(PublicApiVerificationStart|ZarzPublicApiParity)Test$' ;;
+        add_tests_matching '^(PublicApiVerificationStart|PublicApiParity)Test$' ;;
       DeezSpoTag.Web/Services/DownloadOrchestrationService.cs)
         add_tests_matching '^(DownloadOrchestrationPendingMutation|VerificationRetryService|DownloadWorkloadWindow)Test$' ;;
       DeezSpoTag.Web/Services/KnownLibraryFileIngestionService.cs|DeezSpoTag.Web/Services/KnownLibraryFilePathSet.cs)
@@ -533,7 +533,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Services/Download/Queue/QueuePreResolutionPayload.cs)
         add_tests_matching '^(QueuePreResolutionPayload|QueueIdentityPreparationService|DownloadQueuePreResolutionRepository|DownloadIntentFallbackParity|RetryPolicy)Test$' ;;
       DeezSpoTag.Services/Download/Shared/DownloadStageMetrics.cs)
-        add_tests_matching '^(DownloadStageMetrics|ZarzPublicApiEnhancedDownload)Test$' ;;
+        add_tests_matching '^(DownloadStageMetrics|PublicApiEnhancedDownload)Test$' ;;
       DeezSpoTag.Services/Download/Queue/QueuePreResolutionPlanner.cs)
         add_tests_matching '^(QueuePreResolutionPlanner|QueueIdentityPreparationService)Test$' ;;
       DeezSpoTag.Services/Download/Fallback/EngineFallbackCoordinator.cs)

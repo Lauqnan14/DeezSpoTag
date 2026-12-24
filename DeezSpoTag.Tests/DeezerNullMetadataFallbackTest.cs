@@ -499,8 +499,8 @@ public sealed class DeezerNullMetadataFallbackTest
         public int ResolveCalls { get; private set; }
         public int AcquireCalls { get; private set; }
 
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(true, "verified", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(true, "verified", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)

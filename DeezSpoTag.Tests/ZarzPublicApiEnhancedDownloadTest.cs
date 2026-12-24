@@ -51,7 +51,7 @@ namespace DeezSpoTag.Tests;
 /// No live provider, NAS or account is involved.
 /// </summary>
 [Collection("Settings Config Isolation")]
-public sealed class ZarzPublicApiEnhancedDownloadTest
+public sealed class PublicApiEnhancedDownloadTest
 {
     [Theory]
     [InlineData("amazon")]
@@ -1010,6 +1010,11 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             await preparation.StartAsync(CancellationToken.None);
             try
             {
+                // Establish the starting condition: the shared background flight has actually
+                // started the unrelated Amazon lookup, so the causal assertions below prove a
+                // real in-flight lookup instead of assuming the scheduler ran it.
+                await resolver.AmazonStarted.WaitAsync(TimeSpan.FromSeconds(20));
+
                 // The real saved-plan dispatch: joins the shared flight for the current step.
                 var savedPlanMethod = typeof(DownloadIntentService).GetMethod(
                     "ResolveQueuedPayloadFromSavedPlanAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -1031,6 +1036,9 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             }
             finally
             {
+                // The blocked Amazon lookup is released on every exit path, including
+                // assertion failures, so the preparation shutdown never drains a stuck flight.
+                resolver.ReleaseAmazon();
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
                 await preparation.StopAsync(deadline.Token);
                 preparation.Dispose();
@@ -1091,10 +1099,142 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             Assert.True(IOFile.Exists(filePath));
             Assert.Equal(mediaBytes.Length, new FileInfo(filePath).Length);
             // Consolidation: admission, preparation and the worker shared one Qobuz lookup;
-            // the unrelated Amazon lookup was attempted once and never answered.
+            // the unrelated Amazon lookup was attempted once and never answered: its durable
+            // row outcome stayed Unknown, and cleanup released it only after the assertions
+            // above had already proven the dispatch ran while it was still blocked.
             Assert.Equal(1, resolver.QobuzCallCount);
             Assert.Equal(1, resolver.AmazonCallCount);
-            Assert.False(resolver.AmazonReleased);
+            var finalPayload = QueuePreResolutionPayload.ParseOrEmpty(completed.PayloadJson);
+            var amazonOutcome = QueuePreResolutionPayload.ReadMatrixOutcome(finalPayload, "amazon");
+            Assert.True(
+                amazonOutcome is null || amazonOutcome.Status == MatrixPlatformOutcome.Unknown,
+                $"amazon outcome={amazonOutcome?.Status ?? "missing"}");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Opposite execution order: the foreground saved-plan dispatch resolves first, promptly,
+    /// while no unrelated lookup has started, and later shared preparation for the same
+    /// recording reuses that validated answer without a duplicate Qobuz search.
+    /// </summary>
+    [Fact]
+    public async Task ForegroundSeedDispatch_ResolvesPromptlyAndLaterSharedPreparationReusesIt()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "causal-foreground-first-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        try
+        {
+            using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+                root, Path.Join(root, "library"));
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            current.EmbedMaxQualityCover = false;
+            var tags = current.Tags ?? new TagSettings();
+            tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+            current.Tags = tags;
+            current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+            current.SaveLyrics = false;
+            current.SyncedLyrics = false;
+            current.LrcType = string.Empty;
+            settings.SaveSettings(current);
+
+            const string preparedId = "777002";
+            var id = "foreground-first-qobuz";
+            var payload = (QobuzQueueItem)BuildPayload("qobuz", id, "0");
+            payload.QobuzId = string.Empty;
+            payload.SpotifyId = "6EUuuSXbWg7BSsciqvWb8G";
+            payload.DeezerId = "4386610211";
+            payload.DurationSeconds = 1;
+            payload.ResolutionStatus = "pending";
+            payload.FallbackPlan =
+            [
+                new("step-0", "qobuz", "6", [], "isrc"),
+                new("step-1", "amazon", "HD_FLAC", [], "asin")
+            ];
+            payload.FallbackHistory = [];
+            payload.RetryGeneration = 0;
+            var admitted = await SeedRowAsync(
+                queue, "qobuz", id, "queued", JsonSerializer.Serialize(payload), unverified: false);
+
+            var resolver = new SeedThenBlockedResolver(preparedId);
+            Task<TrackIdentityResolution?>? nextStepJoin = null;
+            var preparation = new QueueIdentityPreparationService(
+                queue,
+                settings,
+                new DownloadQueueWakeSignal(),
+                new OpenExecutionGate(),
+                resolver,
+                new QueueIdentityPreparationRequestSource(),
+                NullLogger<QueueIdentityPreparationService>.Instance);
+            var intentService = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetIntentServiceField(intentService, "_settingsService", settings);
+            SetIntentServiceField(intentService, "_queueRepository", queue);
+            SetIntentServiceField(intentService, "_trackIdentityResolver", resolver);
+            SetIntentServiceField(intentService, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetIntentServiceField(intentService, "_preparationCoordinator", preparation);
+
+            try
+            {
+                // Foreground first: the real saved-plan dispatch resolves the current step
+                // with no background preparation running yet.
+                var savedPlanMethod = typeof(DownloadIntentService).GetMethod(
+                    "ResolveQueuedPayloadFromSavedPlanAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)savedPlanMethod.Invoke(
+                    intentService,
+                    [admitted, CreateCausalIntent(), QueuePreResolutionPayload.ParseOrEmpty(admitted.PayloadJson), payload.FallbackPlan.ToList(), CancellationToken.None])!;
+
+                Assert.Equal("qobuz", result.Engine);
+                Assert.Contains(preparedId, result.SourceUrl, StringComparison.Ordinal);
+                // Prompt dispatch: resolved while the unrelated Amazon lookup had not started.
+                Assert.Equal(1, resolver.QobuzCallCount);
+                Assert.Equal(0, resolver.AmazonCallCount);
+                Assert.False(resolver.AmazonReleased);
+                // The dispatch persists the resolved ID durably before returning it.
+                var resolvedRow = await queue.GetByUuidAsync(id)!;
+                Assert.Equal(preparedId, JsonSerializer.Deserialize<QobuzQueueItem>(resolvedRow!.PayloadJson!)!.QobuzId);
+
+                // Later shared preparation continues independently for the same recording: the
+                // next step's real coordinator join (the saved-plan walk's surface) reuses the
+                // validated Qobuz answer without a duplicate Qobuz search and starts only
+                // Amazon. The background window loop itself never re-searches the row: the
+                // dispatch's durable merge recorded every platform's outcome, so a later pass
+                // prepares nothing that is already answered.
+                await preparation.StartAsync(CancellationToken.None);
+                var latestRow = await queue.GetByUuidAsync(id, CancellationToken.None);
+                var revision = QueuePreResolutionPayload.EnsureRecordingRevision(
+                    QueuePreResolutionPayload.ParseOrEmpty(latestRow!.PayloadJson));
+                var amazonRequest = new TrackIdentityResolutionRequest(
+                    "qobuz", null, "EnhancedAcquired", "Fixture", "Fixture", "USAAA1234567", 1000,
+                    TargetPlatforms: ["amazon"]);
+                nextStepJoin = preparation.PrepareAsync(amazonRequest, revision, CancellationToken.None);
+                await resolver.AmazonStarted.WaitAsync(TimeSpan.FromSeconds(20));
+
+                Assert.Equal(1, resolver.QobuzCallCount);
+                Assert.Equal(1, resolver.AmazonCallCount);
+                Assert.False(resolver.AmazonReleased);
+            }
+            finally
+            {
+                // The blocked Amazon lookup is released on every exit path, including
+                // assertion failures, so the later join never drains as a stuck flight.
+                resolver.ReleaseAmazon();
+                if (nextStepJoin is not null)
+                {
+                    await nextStepJoin;
+                }
+
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                await preparation.StopAsync(deadline.Token);
+                preparation.Dispose();
+            }
         }
         finally
         {
@@ -1121,10 +1261,16 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         => typeof(DownloadIntentService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, value);
 
-    /// <summary>Qobuz resolves immediately; Amazon stays blocked until released.</summary>
+    /// <summary>
+    /// Progressive: publishes the validated Qobuz identity through the progress-callback
+    /// overload before the unrelated Amazon lookup can block the pass, signals that Amazon
+    /// actually started, and keeps Amazon blocked until explicitly released.
+    /// </summary>
     private sealed class SeedThenBlockedResolver(string qobuzId) : ITrackIdentityResolver
     {
         private readonly TaskCompletionSource<bool> _amazonGate =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _amazonStarted =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _qobuzCalls;
         private int _amazonCalls;
@@ -1133,30 +1279,24 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         public int QobuzCallCount => _qobuzCalls;
         public int AmazonCallCount => _amazonCalls;
         public bool AmazonReleased => _amazonGate.Task.IsCompleted;
+        public Task AmazonStarted => _amazonStarted.Task;
         public string CallsDescription => string.Join(" | ", _calls);
 
         public void ReleaseAmazon() => _amazonGate.TrySetResult(true);
 
+        public Task<TrackIdentityResolution> ResolveAsync(
+            TrackIdentityResolutionRequest request,
+            CancellationToken cancellationToken)
+            => ResolveAsync(request, null, cancellationToken);
+
         public async Task<TrackIdentityResolution> ResolveAsync(
             TrackIdentityResolutionRequest request,
+            Func<TrackIdentityResolution, CancellationToken, Task>? onValidatedProgress,
             CancellationToken cancellationToken)
         {
             lock (_calls)
             {
                 _calls.Add("[" + string.Join(",", request.TargetPlatforms ?? []) + "]");
-            }
-
-            foreach (var target in request.TargetPlatforms ?? [])
-            {
-                if (string.Equals(target, "amazon", StringComparison.OrdinalIgnoreCase))
-                {
-                    Interlocked.Increment(ref _amazonCalls);
-                    await _amazonGate.Task.WaitAsync(cancellationToken);
-                }
-                else if (string.Equals(target, "qobuz", StringComparison.OrdinalIgnoreCase))
-                {
-                    Interlocked.Increment(ref _qobuzCalls);
-                }
             }
 
             var resolution = TrackIdentityResolution.Empty(request) with
@@ -1172,6 +1312,26 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
                         "qobuz", qobuzId, $"https://play.qobuz.com/track/{qobuzId}", "qobuz-native", true)
                 ]
             };
+            foreach (var target in request.TargetPlatforms ?? [])
+            {
+                if (string.Equals(target, "amazon", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref _amazonCalls);
+                    _amazonStarted.TrySetResult(true);
+                    await _amazonGate.Task.WaitAsync(cancellationToken);
+                }
+                else if (string.Equals(target, "qobuz", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref _qobuzCalls);
+                    // Publish the validated identity before the unrelated Amazon lookup can
+                    // block the pass, so a ready saved-ID step never waits on the matrix tail.
+                    if (onValidatedProgress is not null)
+                    {
+                        await onValidatedProgress(resolution, cancellationToken);
+                    }
+                }
+            }
+
             return resolution;
         }
     }
@@ -1359,24 +1519,24 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
                 var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
                     string.Join('\n', "qobuz", "zarz-v2", "https://api.zarz.moe/v2", "qobuz-web@1.2.21", "extension"))))
                     .ToLowerInvariant();
-                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new ZarzSignedSession
+                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new SignedSession
                 {
                     InstallId = "fixture-install", SessionId = "fixture-session", SessionSecret = "fixture-secret",
                     ExpiresAt = DateTimeOffset.UtcNow.AddHours(2), Generation = 1,
-                    BlockedGeneration = 1, BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification,
+                    BlockedGeneration = 1, BlockedReason = SignedSessionContract.BlockedReasonVerification,
                     ScopeFingerprint = fingerprint
                 }));
             }
             else
             {
-                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new ZarzSignedSession
+                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new SignedSession
                 {
                     InstallId = "fixture-install", SessionId = "fixture-session", SessionSecret = "fixture-secret",
                     ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
                 }));
             }
 
-            var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
             var handler = new BatchGatewayHandler(mediaBytes, bootstrapReturnsChallenge: interactive);
             var service = new QobuzDownloadService(
                 NullLogger<QobuzDownloadService>.Instance,
@@ -1589,9 +1749,9 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
     private static async Task<TidalDownloadService> CreateTidalServiceAsync(
         string root, byte[] media, string trackId, List<string>? requests = null)
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            new SessionBootstrapResult(new SignedSession
             {
                 InstallId = "fixture-install", SessionId = "fixture-session",
                 SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
@@ -1703,7 +1863,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         var service = new AmazonDownloadService(
             NullLogger<AmazonDownloadService>.Instance, new FixtureAmazonRegistry(), sessions);
         typeof(AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(service, new HttpClient(new ZarzAcquisitionHandler(media, "amazon", counts)));
+            .SetValue(service, new HttpClient(new AcquisitionHandler(media, "amazon", counts)));
         return service;
     }
 
@@ -1715,7 +1875,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             NullLogger<QobuzDownloadService>.Instance,
             Options.Create(new QobuzApiConfig()),
             new FixtureQobuzCredentials(), sessions, new FixtureQobuzRegistry());
-        var handler = new ZarzAcquisitionHandler(media, "qobuz", counts);
+        var handler = new AcquisitionHandler(media, "qobuz", counts);
         typeof(QobuzDownloadService).GetField("_apiClient", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, new HttpClient(handler));
         typeof(QobuzDownloadService).GetField("_downloadClient", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -1723,24 +1883,24 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         return service;
     }
 
-    private static async Task<ZarzSignedSessionCoordinator> SeededSessionsAsync(string provider)
+    private static async Task<SignedSessionCoordinator> SeededSessionsAsync(string provider)
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         var options = provider switch
         {
-            "amazon" => new ZarzSessionClientOptions(
+            "amazon" => new SessionClientOptions(
                 "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2/", "/dl/amazeamazeamaze", "amazeamazeamaze",
-                ZarzSignedSessionContract.BuildBootstrapQuery, ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync, ZarzSignedSessionContract.RefreshPath),
-            "qobuz" => new ZarzSessionClientOptions(
+                SignedSessionContract.BuildBootstrapQuery, SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync, SignedSessionContract.RefreshPath),
+            "qobuz" => new SessionClientOptions(
                 "qobuz", "Qobuz", "qobuz-web@1.2.21", "https://api.zarz.moe/v2/", "/dl/qbz", "qbz",
-                ZarzSignedSessionContract.BuildBootstrapQuery, ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync, ZarzSignedSessionContract.RefreshPath),
+                SignedSessionContract.BuildBootstrapQuery, SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync, SignedSessionContract.RefreshPath),
             _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported seeded provider.")
         };
         await coordinator.RegisterScopeAsync(options, CancellationToken.None);
         await coordinator.EnsureSessionAsync(provider, (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            new SessionBootstrapResult(new SignedSession
             {
                 InstallId = "fixture-install", SessionId = "fixture-session",
                 SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
@@ -1748,7 +1908,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         return coordinator;
     }
 
-    private sealed class ZarzAcquisitionHandler(byte[] media, string provider, AcquisitionCounts counts)
+    private sealed class AcquisitionHandler(byte[] media, string provider, AcquisitionCounts counts)
         : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -1830,7 +1990,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
     private sealed class FixtureQobuzCredentials : IQobuzCredentialProvider
     {
         public Task<QobuzOfficialCredentials> GetCredentialsAsync(CancellationToken cancellationToken)
-            => throw new NotSupportedException("Public Zarz acquisition must not use personal credentials.");
+            => throw new NotSupportedException("Public  acquisition must not use personal credentials.");
     }
 
     private sealed class CombinedEnrichmentHandler : HttpMessageHandler

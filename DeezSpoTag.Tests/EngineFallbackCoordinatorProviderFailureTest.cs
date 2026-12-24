@@ -1228,7 +1228,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             _repository, new NullActivityLogWriter(), listener, retry, services,
             (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "qobuz", NullLogger.Instance);
         var before = DateTimeOffset.UtcNow;
-        await EngineAudioPostDownloadHelper.HandleFailureAsync(new ZarzSessionRateLimitException("Qobuz rate limited", 600),
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(new SessionRateLimitException("Qobuz rate limited", 600),
             payload.Id, payload, context, CancellationToken.None);
         var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
         Assert.Equal("queued", requeued.Status);
@@ -1444,7 +1444,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
         return new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new TidalRegistryStub()), new TidalTokenStub(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
     }
 
     private sealed class TidalPagingHandler(params string[] bodies) : HttpMessageHandler
@@ -1537,7 +1537,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
         return new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new TidalRegistryStub()), new TidalTokenStub(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
     }
 
     private sealed class TidalRowsHandler(string body) : HttpMessageHandler

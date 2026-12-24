@@ -4514,12 +4514,12 @@ function waitForPublicDownloadGrant(verificationWindow, config, options = {}) {
 
         const onMessage = event => {
             const isCallbackOrigin = event.origin === window.location.origin;
-            const isZarzChallengeOrigin = event.origin === 'https://api.zarz.moe';
-            if (!isCallbackOrigin && !isZarzChallengeOrigin) {
+            const isChallengeOrigin = event.origin === 'https://api.zarz.moe';
+            if (!isCallbackOrigin && !isChallengeOrigin) {
                 return;
             }
 
-            const grant = extractPublicDownloadGrant(event.data, isZarzChallengeOrigin);
+            const grant = extractPublicDownloadGrant(event.data, isChallengeOrigin);
             if (!grant) {
                 return;
             }

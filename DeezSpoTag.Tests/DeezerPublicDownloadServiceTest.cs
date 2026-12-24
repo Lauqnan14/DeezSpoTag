@@ -90,7 +90,7 @@ public sealed class DeezerPublicDownloadServiceTest
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(failure, contractBody);
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, now.AddSeconds(10));
 
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
+        var decision = SignedSessionContract.ClassifyProviderFailure(failure, now);
 
         Assert.Equal("provider_unavailable", decision.HealthCategory);
         Assert.Equal(now.AddSeconds(10), decision.RetryAtUtc);
@@ -235,7 +235,7 @@ public sealed class DeezerPublicDownloadServiceTest
             Assert.True(bootstrapIndex >= 0);
             Assert.True(ticketIndex > bootstrapIndex);
             Assert.Single(handler.Requests, r => r.Path.Contains("/bootstrap", StringComparison.Ordinal));
-            var stored = JsonSerializer.Deserialize<ZarzSignedSession>(
+            var stored = JsonSerializer.Deserialize<SignedSession>(
                 await File.ReadAllTextAsync(Path.Join(root, "deezer", "zarz-signed-session.json")));
             Assert.NotNull(stored);
             Assert.Equal("session-reissued", stored!.SessionId);
@@ -342,17 +342,17 @@ public sealed class DeezerPublicDownloadServiceTest
         string? sessionRoot = null,
         bool seedExpiredSession = false)
     {
-        var options = new ZarzSessionClientOptions(
+        var options = new SessionClientOptions(
             "deezer", "Deezer", "deezer@1.3.5", "https://api.zarz.moe/v2", "/dl/dzr", "dzr",
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath);
-        var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath);
+        var sessions = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await sessions.RegisterScopeAsync(options, CancellationToken.None);
         await sessions.EnsureSessionAsync("deezer", (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(
-                new ZarzSignedSession
+            new SessionBootstrapResult(
+                new SignedSession
                 {
                     InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret",
                     ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
@@ -362,11 +362,11 @@ public sealed class DeezerPublicDownloadServiceTest
             // Persist an expired credential-bearing stored session, then hand the service a
             // fresh coordinator so no in-memory usable snapshot survives (restart parity).
             var sessionPath = Path.Join(sessionRoot!, "deezer", "zarz-signed-session.json");
-            var stored = JsonSerializer.Deserialize<ZarzSignedSession>(
+            var stored = JsonSerializer.Deserialize<SignedSession>(
                 await File.ReadAllTextAsync(sessionPath))!;
             stored.ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1);
             await File.WriteAllTextAsync(sessionPath, JsonSerializer.Serialize(stored));
-            sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            sessions = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
             await sessions.RegisterScopeAsync(options, CancellationToken.None);
         }
         handler.DescriptorTrackId = descriptorTrackId;

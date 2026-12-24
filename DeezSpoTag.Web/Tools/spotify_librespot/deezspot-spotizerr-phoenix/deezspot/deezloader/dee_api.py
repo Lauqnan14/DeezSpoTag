@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-import requests
+***REMOVED***quests
 from requests import get as req_get
 from deezspot.exceptions import NoDataApi
 from deezspot.libutils.logging_utils import logger

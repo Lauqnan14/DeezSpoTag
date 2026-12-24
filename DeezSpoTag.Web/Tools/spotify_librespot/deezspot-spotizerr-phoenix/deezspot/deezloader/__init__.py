@@ -2,7 +2,7 @@
 import os
 import json
 import logging
-import re
+***REMOVED***
 from urllib.parse import urlparse
 from deezspot.deezloader.dee_api import API
 from deezspot.easy_spoty import Spo
@@ -47,7 +47,7 @@ from deezspot.libutils.others_settings import (
     stock_market
 )
 from deezspot.libutils.logging_utils import ProgressReporter, logger, report_progress
-import requests
+***REMOVED***quests
 from librespot.core import Session
 
 from deezspot.models.callback.callbacks import (

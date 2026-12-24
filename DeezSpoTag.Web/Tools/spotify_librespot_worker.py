@@ -2,14 +2,14 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import re
+***REMOVED***
 import sys
 import time
 
 from spotify_librespot_common import close_if_possible
 from spotify_librespot_common import is_valid_spotify_id
 from spotify_librespot_common import load_deezspot_librespot_client
-from spotify_librespot_common import resolve_credentials
+from spotify_librespot_common ***REMOVED***solve_credentials
 
 
 SPOTIFY_TRACK_URI_RE = re.compile(r"spotify:track:([A-Za-z0-9]{22})")

@@ -24,13 +24,13 @@ namespace DeezSpoTag.Services.Download.Qobuz;
 
 public interface IQobuzDownloadService
 {
-    Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-        => Task.FromResult(new ZarzSessionStatus(false, "missing", null, DateTimeOffset.UtcNow));
+    Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        => Task.FromResult(new SessionStatus(false, "missing", null, DateTimeOffset.UtcNow));
 
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
 
-    /// <summary>Background keep-alive for a verified stored session (see ZarzSessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a Zarz client.</summary>
+    /// <summary>Background keep-alive for a verified stored session (see SessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a  client.</summary>
     Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
         => Task.FromResult(false);
     Task<string?> BeginPublicDownloadVerificationAsync(
@@ -52,12 +52,12 @@ public sealed record QobuzQualityResolution(
 
 public sealed class QobuzDownloadService : IQobuzDownloadService
 {
-    private static readonly string ZarzBaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
+    private static readonly string BaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
     {
         Path = "v2"
     }.Uri.AbsoluteUri;
-    private const string ZarzDownloadPath = "/dl/qbz";
-    private const string ZarzAppVersion = "qobuz-web@1.2.21";
+    private const string DownloadPath = "/dl/qbz";
+    private const string AppVersion = "qobuz-web@1.2.21";
     private const string ApplicationJsonContentType = "application/json";
     private const string DownloadUrlUnavailableMessage = "Qobuz download URL not available";
 
@@ -65,7 +65,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     ///     Qobuz's own source id, taken from the canonical definition rather than spelled out.
     /// </summary>
     /// <remarks>
-    ///     Every call below hands this to the shared Zarz session coordinator, which keys its
+    ///     Every call below hands this to the shared  session coordinator, which keys its
     ///     session record and its verification grant by source id. A copy of this literal that
     ///     drifted would store the session under a key nothing reads back, and every request would
     ///     look like it had no session.
@@ -97,15 +97,15 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     private readonly HttpClient _apiClient;
     private readonly HttpClient _downloadClient;
     private readonly IQobuzPublicProviderRegistry _publicProviderRegistry;
-    private readonly ZarzSessionClient _zarz;
+    private readonly SessionClient _zarz;
 
     public QobuzDownloadService(
         ILogger<QobuzDownloadService> logger,
         IOptions<QobuzApiConfig> qobuzOptions,
         IQobuzCredentialProvider credentialProvider,
-        ZarzSignedSessionCoordinator zarzSessions,
+        SignedSessionCoordinator zarzSessions,
         IQobuzPublicProviderRegistry? publicProviderRegistry = null,
-        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
+        Func<SessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry
@@ -121,13 +121,13 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             Timeout = TimeSpan.FromMinutes(5)
         };
         _downloadClient.DefaultRequestHeaders.UserAgent.ParseAdd(BrowserUserAgent);
-        _zarz = new ZarzSessionClient(
-            new ZarzSessionClientOptions(
-                QobuzSource, "Qobuz", ZarzAppVersion, ZarzBaseUrl, ZarzDownloadPath, "qbz",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath),
+        _zarz = new SessionClient(
+            new SessionClientOptions(
+                QobuzSource, "Qobuz", AppVersion, BaseUrl, DownloadPath, "qbz",
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath),
             () => _apiClient, zarzSessions, zarzOptionsResolver,
             (stage, elapsedMs, succeeded) =>
             {
@@ -426,7 +426,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await RecordZarzFailureAsync(provider.Id, ex, 0, CancellationToken.None);
+            await RecordFailureAsync(provider.Id, ex, 0, CancellationToken.None);
             if (!IsProviderStreamFailure(ex))
             {
                 throw;
@@ -494,7 +494,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (OperationCanceledException ex)
         {
-            await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
+            await RecordFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
 
             _logger.LogWarning(
                 ex,
@@ -506,7 +506,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
+            await RecordFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
 
             _logger.LogWarning(
                 ex,
@@ -539,7 +539,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
                     provider.Id,
                     provider.DisplayName,
                     provider.CooldownUntil,
-                    ct => TryGetSignedZarzStreamUrlAsync(trackId, qualityCode, ct)),
+                    ct => TryGetSignedStreamUrlAsync(trackId, qualityCode, ct)),
                 _ => throw new InvalidOperationException($"Unsupported Qobuz provider kind '{provider.Kind}'.")
             });
         }
@@ -590,7 +590,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         return fragments.Any(fragment => message.Contains(fragment, StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task<QobuzQualityResolution?> TryGetSignedZarzStreamUrlAsync(
+    private async Task<QobuzQualityResolution?> TryGetSignedStreamUrlAsync(
         long trackId,
         string qualityCode,
         CancellationToken cancellationToken)
@@ -598,22 +598,22 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         var trackUrl = $"https://open.qobuz.com/track/{trackId}";
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            quality = MapZarzQuality(qualityCode),
+            quality = MapQuality(qualityCode),
             upload_to_r2 = false,
             id = trackId.ToString(CultureInfo.InvariantCulture),
             type = "track",
             url = trackUrl
         });
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             token => _zarz.RequestTicketAsync(trackUrl, token),
             (ticket, token) => _zarz.SendSignedRequestAsync(
-                HttpMethod.Post, ZarzDownloadPath, payload,
+                HttpMethod.Post, DownloadPath, payload,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
         var body = await ReadProviderResponseBodyAsync(response, "zarz", cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException(ZarzSessionClient.BuildFailure("zarz", response, body));
+            throw new InvalidOperationException(SessionClient.BuildFailure("zarz", response, body));
         }
 
         if (TryExtractQualityResolution(
@@ -630,7 +630,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         throw new InvalidOperationException("Qobuz API v1.1.0 did not return a usable stream URL.");
     }
 
-    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+    public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
         => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
@@ -651,13 +651,13 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         => _zarz.CompleteVerificationAsync(grant, cancellationToken);
 
     /// <summary>
-    /// Single provider-health decision for every Zarz failure. Recording absence or verification
+    /// Single provider-health decision for every  failure. Recording absence or verification
     /// evidence here would turn a per-recording answer into a provider-wide outage.
     /// </summary>
-    private async Task RecordZarzFailureAsync(
+    private async Task RecordFailureAsync(
         string providerId, Exception exception, long responseTimeMs, CancellationToken cancellationToken)
     {
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
+        var decision = SignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
         if (decision.HealthCategory is null)
         {
             return;
@@ -666,7 +666,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             providerId, decision.FailureClass, responseTimeMs, decision.RetryAtUtc, cancellationToken);
     }
 
-    private static string MapZarzQuality(string qualityCode)
+    private static string MapQuality(string qualityCode)
     {
         return NormalizeQobuzQualityCode(qualityCode) switch
         {

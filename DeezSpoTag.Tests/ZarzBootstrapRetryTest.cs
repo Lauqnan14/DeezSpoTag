@@ -16,7 +16,7 @@ namespace DeezSpoTag.Tests;
 /// retry those (bounded) instead of surfacing a verification failure, and must still
 /// fail with the gateway's message once retries are exhausted.
 /// </summary>
-public sealed class ZarzBootstrapRetryTest
+public sealed class BootstrapRetryTest
 {
     [Theory]
     [InlineData(HttpStatusCode.OK, false)]
@@ -31,7 +31,7 @@ public sealed class ZarzBootstrapRetryTest
             $$"""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"private-challenge"{{credentials}}}""",
             status));
         var result = await CreateClient(handler).BootstrapSessionAsync(
-            new ZarzSignedSession { InstallId = "existing-install" }, null, CancellationToken.None);
+            new SignedSession { InstallId = "existing-install" }, null, CancellationToken.None);
 
         var accepted = status == HttpStatusCode.OK && hasCredentials;
         Assert.Equal(accepted, result.Session.IsUsable);
@@ -90,7 +90,7 @@ public sealed class ZarzBootstrapRetryTest
             """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify","challenge_id":"chl_fixture","auth_url":"https://other.example/mobile-callback"}""",
             HttpStatusCode.PreconditionRequired));
         var result = await CreateClient(handler).BootstrapSessionAsync(
-            new ZarzSignedSession { InstallId = "existing-install" }, "https://app.example", CancellationToken.None);
+            new SignedSession { InstallId = "existing-install" }, "https://app.example", CancellationToken.None);
 
         Assert.Contains("/challenge?id=chl_fixture", result.VerificationUrl, StringComparison.Ordinal);
         Assert.Contains("cb=https%3A%2F%2Fapp.example%2Fapi%2Fpublic-download%2Fsession-grant", result.VerificationUrl, StringComparison.Ordinal);
@@ -182,14 +182,14 @@ public sealed class ZarzBootstrapRetryTest
         Assert.Equal(DateTimeOffset.Parse("2099-01-01T00:00:00Z"), result.Session.ExpiresAt);
     }
 
-    private static ZarzSessionClient CreateClient(HttpMessageHandler handler)
+    private static SessionClient CreateClient(HttpMessageHandler handler)
     {
-        var options = new PublicApiDefinitionCatalog().Get("deezer").ToZarzOptions();
+        var options = new PublicApiDefinitionCatalog().Get("deezer").ToOptions();
         var httpClient = new HttpClient(handler, disposeHandler: false);
-        return new ZarzSessionClient(
+        return new SessionClient(
             options,
             () => httpClient,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
     }
 
     private static HttpResponseMessage Busy()

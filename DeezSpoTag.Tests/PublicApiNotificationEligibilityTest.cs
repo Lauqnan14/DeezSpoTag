@@ -76,7 +76,7 @@ public sealed class PublicApiNotificationEligibilityTest
         // by these unit tests).
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddSingleton(new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        services.AddSingleton(new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         services.AddSingleton<DeezSpoTagSettingsService>(_ => null!);
         services.AddSingleton<ILoginStorageService>(new StubLoginStorage());
         services.AddSingleton<PublicApiNotificationEligibility>();

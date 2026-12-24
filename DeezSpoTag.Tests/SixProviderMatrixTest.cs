@@ -241,7 +241,7 @@ public sealed class SixProviderMatrixTest
             _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new MatrixTidalRegistry()), new MatrixTidalTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
         return new TrackIdentityResolver(null!, null!, service, null!, null!, null!, null!, null!, null,
             NullLogger<TrackIdentityResolver>.Instance);
     }
@@ -394,7 +394,7 @@ public sealed class SixProviderMatrixTest
             _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new MatrixTidalRegistry()), new MatrixTidalTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
         return new TrackIdentityResolver(null!, null!, service, null!, null!, null!, null!, null!, null,
             NullLogger<TrackIdentityResolver>.Instance);
     }

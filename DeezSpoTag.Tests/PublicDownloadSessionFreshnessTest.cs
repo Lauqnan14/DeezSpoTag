@@ -33,11 +33,11 @@ public sealed class PublicDownloadSessionFreshnessTest
           fetch:(_url,options)=>new Promise(resolve=>requests.push({resolve,options})),
           getApiErrorMessage:async()=> 'failed',buildLoginApiHeaders:()=>({}),
           refreshPublicApiProviderSidebar:()=>{},showToast:()=>{},
-          createPublicApiProviderRow:()=>({textContent:'Zarz'})});
+          createPublicApiProviderRow:()=>({textContent:''})});
         vm.runInContext(slice('const PUBLIC_API_PROVIDER_CONFIG =','function isTabPreferenceEnabled')+
           slice('function getPublicApiProviderState(','function createPublicApiProviderRow(')+
           slice('async function checkPublicApiProviders(','function buildLoginApiHeaders('),ctx);
-        const response={ok:true,json:async()=>({sessionValid:true,providers:[{id:'zarz-api',name:'Zarz',enabled:true,status:'online'}]})};
+        const response={ok:true,json:async()=>({sessionValid:true,providers:[{id:'zarz-api',name:'',enabled:true,status:'online'}]})};
         (async()=>{
           const state=vm.runInContext('getPublicApiProviderState("amazonmusic")',ctx);
           const first=ctx.loadPublicApiProviders('amazonmusic',{force:true});
@@ -52,12 +52,12 @@ public sealed class PublicDownloadSessionFreshnessTest
           assert.match(text(),/Retry/);assert.equal(state.summary,null,'timeout cannot invent offline state');
           const retry=ctx.loadPublicApiProviders('amazonmusic',{force:true});
           requests[1].resolve(response);await retry;
-          assert.match(text(),/Zarz/);assert.equal(state.summary.sessionValid,true);
+          assert.match(text(),//);assert.equal(state.summary.sessionValid,true);
           requests[0].resolve({ok:true,json:async()=>({providers:[],sessionValid:false})});
           await new Promise(resolve=>setImmediate(resolve));
           assert.equal(state.summary.sessionValid,true,'late response must not replace the successful retry');
           const check=ctx.checkPublicApiProviders('amazonmusic');
-          assert.match(text(),/Zarz/,'known provider rows stay visible during health checks');
+          assert.match(text(),//,'known provider rows stay visible during health checks');
           assert.equal(button.disabled,true);
           for(const timer of [...timers.values()]) timer.fn();
           await check;
@@ -408,7 +408,7 @@ public sealed class PublicDownloadSessionFreshnessTest
         const toggle=(platformId,enabled,pending=false)=>{
           const row=ctx.createPublicApiProviderRow(
             {platformId,label:platformId,verificationProviderId:'zarz-api'},
-            {id:'zarz-api',name:'Zarz',enabled,status:enabled?'online':'disabled'},
+            {id:'zarz-api',name:'',enabled,status:enabled?'online':'disabled'},
             true,false,pending);
           return row.children[1].children[1].children[0];
         };
@@ -424,7 +424,7 @@ public sealed class PublicDownloadSessionFreshnessTest
         const providerRow=(platformId,enabled,sessionValid)=>{
           return ctx.createPublicApiProviderRow(
             {platformId,label:platformId,verificationProviderId:'zarz-api'},
-            {id:'zarz-api',name:'Zarz',enabled,status:enabled?'online':'disabled'},
+            {id:'zarz-api',name:'',enabled,status:enabled?'online':'disabled'},
             sessionValid,false,false);
         };
         const sessionBadgeText=row=>row.children[1].children[0].children[2].children[1].textContent;

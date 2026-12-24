@@ -4694,7 +4694,7 @@
    "target": "latin-trap"
   },
   "spanishzarzuela": {
-   "value": "Spanish Zarzuela",
+   "value": "Spanish uela",
    "target": "zarzuela"
   },
   "spougemusic": {
@@ -98992,13 +98992,13 @@
   },
   {
    "id": "zarzuela",
-   "name": "Zarzuela",
+   "name": "uela",
    "kind": "Genre",
    "regions": [
     "europe"
    ],
    "aliases": [
-    "Spanish Zarzuela"
+    "Spanish uela"
    ],
    "parentIds": [],
    "research": {
@@ -99038,7 +99038,7 @@
   },
   {
    "id": "zarzuela-grande",
-   "name": "Zarzuela grande",
+   "name": "uela grande",
    "kind": "Style",
    "regions": [
     "europe"

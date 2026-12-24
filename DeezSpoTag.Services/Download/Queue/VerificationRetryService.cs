@@ -117,7 +117,7 @@ public sealed class VerificationRetryService
     /// <summary>
     /// The relevance rule for a failed row's verified-provider release: the saved route must
     /// mention one of the verified providers, and a Deezer-engine row additionally needs typed
-    /// Zarz verification evidence (a pure personal Deezer/ARL failure is never released by a
+    ///  verification evidence (a pure personal Deezer/ARL failure is never released by a
     /// public Deezer verification). Used for verification releases and revalidated on the
     /// accepted snapshot at release time.
     /// </summary>
@@ -234,7 +234,7 @@ public sealed class VerificationRetryService
         if (item is null || IsFinalizationOnlyFailure(item)) return false;
 
         // Deezer rows are only released by a Deezer verification when the row carries
-        // typed verification evidence from the Zarz route; pure ARL failures must not be
+        // typed verification evidence from the  route; pure ARL failures must not be
         // released by an unrelated public-API verification.
         if (relevantProviders.Contains("deezer", StringComparer.OrdinalIgnoreCase)
             && PublicApiSessionVerificationStore.TryNormalizeSlug(item.Engine, out var engineSlug)

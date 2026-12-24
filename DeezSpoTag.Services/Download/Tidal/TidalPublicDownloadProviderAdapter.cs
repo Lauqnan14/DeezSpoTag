@@ -50,7 +50,7 @@ internal sealed class TidalPublicDownloadProviderAdapterRegistry
             : throw new InvalidOperationException($"Unsupported Tidal public provider kind: {provider.Kind}.");
 }
 
-internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownloadProviderAdapter
+internal sealed class TidalPublicDownloadProviderAdapter : ITidalPublicDownloadProviderAdapter
 {
     private static readonly string[] AtmosFormats = ["EAC3_JOC"];
 
@@ -58,7 +58,7 @@ internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownl
     private readonly Func<string, string, CancellationToken, Task<string>> _textRequest;
     private readonly Func<CancellationToken, Task<bool>> _verifiedSessionProbe;
 
-    public ZarzTidalPublicDownloadProviderAdapter(
+    public TidalPublicDownloadProviderAdapter(
         Func<object, long, CancellationToken, Task<string>> downloadRequest,
         Func<string, string, CancellationToken, Task<string>> textRequest,
         Func<CancellationToken, Task<bool>> verifiedSessionProbe)
@@ -68,7 +68,7 @@ internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownl
         _verifiedSessionProbe = verifiedSessionProbe;
     }
 
-    public string Kind => TidalPublicProviderDefaults.ZarzProviderKind;
+    public string Kind => TidalPublicProviderDefaults.ProviderKind;
 
     public TidalPublicProviderCapabilities Capabilities { get; } = new(
         SupportsMetadata: false,
@@ -121,14 +121,14 @@ internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownl
                 },
                 request.TrackId,
                 cancellationToken);
-            if (!TidalDownloadService.TryExtractZarzAtmosManifestUri(atmosBody, out var manifestUri))
+            if (!TidalDownloadService.TryExtractAtmosManifestUri(atmosBody, out var manifestUri))
             {
-                throw new InvalidOperationException("Tidal Zarz Atmos provider did not return a manifest URI.");
+                throw new InvalidOperationException("Tidal  Atmos provider did not return a manifest URI.");
             }
 
             var manifestText = await _textRequest(
                 manifestUri,
-                "Tidal Zarz Atmos manifest",
+                "Tidal  Atmos manifest",
                 cancellationToken);
             return string.IsNullOrWhiteSpace(manifestText)
                 ? null
@@ -145,7 +145,7 @@ internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownl
             cancellationToken);
         if (TidalDownloadService.BodyContainsPreviewAsset(body))
         {
-            throw new InvalidOperationException("Tidal Zarz provider returned a preview asset.");
+            throw new InvalidOperationException("Tidal  provider returned a preview asset.");
         }
 
         return TidalDownloadService.TryParseManifest(body, out var manifest) ? manifest : null;

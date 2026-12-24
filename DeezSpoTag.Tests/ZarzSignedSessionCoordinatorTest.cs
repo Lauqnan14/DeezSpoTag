@@ -18,14 +18,14 @@ namespace DeezSpoTag.Tests;
 /// compatibility migration. All fixtures are synthetic and live under an isolated data root.
 /// </summary>
 [Collection("DataRoot Environment")]
-public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
+public sealed class SignedSessionCoordinatorTest : IDisposable
 {
     private static readonly SemaphoreSlim EnvironmentGate = new(1, 1);
     private readonly string _root;
     private readonly string? _previousDataRoot;
     private readonly FakeClock _clock = new(DateTimeOffset.Parse("2026-12-03T04:00:00Z"));
 
-    public ZarzSignedSessionCoordinatorTest()
+    public SignedSessionCoordinatorTest()
     {
         EnvironmentGate.Wait();
         _root = Path.Join(Path.GetTempPath(), "deezspotag-zarz-session-" + Path.GetRandomFileName());
@@ -65,7 +65,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         using var handler = new VerificationRecoveryHandler();
         using var http = new HttpClient(handler);
         var coordinator = NewCoordinator();
-        var client = new ZarzSessionClient(Options(provider), () => http, coordinator);
+        var client = new SessionClient(Options(provider), () => http, coordinator);
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             client.RequestTicketAsync("fixture-track", CancellationToken.None));
@@ -142,7 +142,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
         var renewed = await coordinator.EnsureSessionAsync(provider,
             (_, _) => throw new InvalidOperationException("usable session must not bootstrap"),
-            (current, _) => Task.FromResult(new ZarzSignedSession
+            (current, _) => Task.FromResult(new SignedSession
             {
                 InstallId = current.InstallId,
                 SessionId = "refreshed-session",
@@ -170,7 +170,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
         var renewed = await coordinator.EnsureSessionAsync(provider,
             (_, _) => throw new InvalidOperationException("usable session must not bootstrap"),
-            (current, _) => Task.FromResult(new ZarzSignedSession
+            (current, _) => Task.FromResult(new SignedSession
             {
                 InstallId = current.InstallId,
                 SessionId = current.SessionId,
@@ -199,7 +199,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await coordinator.EnsureSessionAsync(
                 provider,
-                (current, token) => Task.FromResult(new ZarzSessionBootstrapResult(current!, null)),
+                (current, token) => Task.FromResult(new SessionBootstrapResult(current!, null)),
                 async (current, token) =>
                 {
                     await coordinator.ProcessResponseAsync(
@@ -234,7 +234,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
                 (current, token) =>
                 {
                     bootstrapCalls++;
-                    return Task.FromResult(new ZarzSessionBootstrapResult(
+                    return Task.FromResult(new SessionBootstrapResult(
                         UsableSession(_clock.UtcNow.AddHours(2)), null));
                 },
                 (current, token) =>
@@ -269,7 +269,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
             CancellationToken.None);
 
-        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        Assert.Equal(ResponseDisposition.RequestAuthenticationInvalid, disposition);
         var persisted = ReadSession(provider)!;
         Assert.Equal(requestSession.SessionId, persisted.SessionId);
         Assert.Equal(requestSession.SessionSecret, persisted.SessionSecret);
@@ -298,10 +298,10 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""",
             CancellationToken.None);
 
-        Assert.Equal(ZarzResponseDisposition.VerificationRequired, disposition);
+        Assert.Equal(ResponseDisposition.VerificationRequired, disposition);
         var blocked = ReadSession(provider)!;
         Assert.True(blocked.IsBlocked);
-        Assert.Equal(ZarzSignedSessionContract.BlockedReasonVerification, blocked.BlockedReason);
+        Assert.Equal(SignedSessionContract.BlockedReasonVerification, blocked.BlockedReason);
 
         // A late request-auth rejection must not weaken or replace the verification block:
         // the published path returns before any session mutation.
@@ -310,10 +310,10 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
             CancellationToken.None, "download");
 
-        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        Assert.Equal(ResponseDisposition.RequestAuthenticationInvalid, disposition);
         var blockedAgain = ReadSession(provider)!;
         Assert.True(blockedAgain.IsBlocked);
-        Assert.Equal(ZarzSignedSessionContract.BlockedReasonVerification, blockedAgain.BlockedReason);
+        Assert.Equal(SignedSessionContract.BlockedReasonVerification, blockedAgain.BlockedReason);
 
         // On an unblocked generation a request-auth rejection likewise leaves the saved
         // credentials and block state untouched.
@@ -324,7 +324,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
             CancellationToken.None, "download");
 
-        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        Assert.Equal(ResponseDisposition.RequestAuthenticationInvalid, disposition);
         var untouched = ReadSession(provider)!;
         Assert.True(untouched.HasCredentials);
         Assert.Equal(unblockedId, untouched.SessionId);
@@ -340,7 +340,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var blocked = UsableSession(_clock.UtcNow.AddHours(-1));
         blocked.Generation = 4;
         blocked.BlockedGeneration = 4;
-        blocked.BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification;
+        blocked.BlockedReason = SignedSessionContract.BlockedReasonVerification;
         Seed(provider, blocked);
         var coordinator = NewCoordinator();
         await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
@@ -350,7 +350,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
             CancellationToken.None, "ticket");
 
-        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        Assert.Equal(ResponseDisposition.SessionInvalid, disposition);
         var persisted = ReadSession(provider)!;
         Assert.False(persisted.HasCredentials);
         Assert.Null(persisted.BlockedGeneration);
@@ -361,7 +361,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var recoverable = UsableSession(_clock.UtcNow.AddHours(-1));
         recoverable.Generation = 5;
         recoverable.BlockedGeneration = 5;
-        recoverable.BlockedReason = ZarzSignedSessionContract.BlockedReasonRequestAuth;
+        recoverable.BlockedReason = SignedSessionContract.BlockedReasonRequestAuth;
         Seed(provider, recoverable);
 
         disposition = await coordinator.ProcessResponseAsync(
@@ -369,7 +369,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
             CancellationToken.None, "ticket");
 
-        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        Assert.Equal(ResponseDisposition.SessionInvalid, disposition);
         var cleared = ReadSession(provider)!;
         Assert.False(cleared.HasCredentials);
         Assert.Null(cleared.BlockedGeneration);
@@ -384,7 +384,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         // carrying a secret, ticket or response body.
         Seed("amazon", UsableSession(_clock.UtcNow.AddHours(2)));
         var logger = new CapturingLogger();
-        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        var coordinator = new SignedSessionCoordinator(logger, _clock);
         await coordinator.RegisterScopeAsync(Options("amazon"), CancellationToken.None);
 
         await coordinator.ProcessResponseAsync(
@@ -408,13 +408,13 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
     {
         Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(20)));
         var logger = new CapturingLogger();
-        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        var coordinator = new SignedSessionCoordinator(logger, _clock);
         await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
         logger.Messages.Clear();
 
         var renewed = await coordinator.EnsureSessionAsync(provider,
             (_, _) => throw new InvalidOperationException("refresh due session must not bootstrap"),
-            (current, _) => Task.FromResult(new ZarzSignedSession
+            (current, _) => Task.FromResult(new SignedSession
             {
                 InstallId = current.InstallId,
                 SessionId = "session-refreshed-fixture",
@@ -444,14 +444,14 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
     public async Task BootstrapChallenge_LogsVerificationOutcomeWithoutChallengeMaterial(string provider)
     {
         var logger = new CapturingLogger();
-        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        var coordinator = new SignedSessionCoordinator(logger, _clock);
         const string verificationUrl =
             "https://verify.example/challenge?grant=grant-fixture-secret&ticket=ticket-fixture-value";
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             coordinator.EnsureSessionAsync(provider,
-                (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
-                    new ZarzSignedSession
+                (_, _) => Task.FromResult(new SessionBootstrapResult(
+                    new SignedSession
                     {
                         InstallId = "install-fixture",
                         SessionId = "session-fixture",
@@ -477,7 +477,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         Assert.DoesNotContain("verify.example", joined, StringComparison.Ordinal);
     }
 
-    private sealed class CapturingLogger : ILogger<ZarzSignedSessionCoordinator>
+    private sealed class CapturingLogger : ILogger<SignedSessionCoordinator>
     {
         public List<string> Messages { get; } = new();
 
@@ -504,7 +504,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
     {
         Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(-30)));
         var logger = new CapturingLogger();
-        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        var coordinator = new SignedSessionCoordinator(logger, _clock);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.EnsureSessionAsync(
             provider,
@@ -524,7 +524,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
     {
         Seed(provider, UsableSession(_clock.UtcNow.AddMinutes(30)));
         var logger = new CapturingLogger();
-        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        var coordinator = new SignedSessionCoordinator(logger, _clock);
 
         var session = await coordinator.EnsureSessionAsync(
             provider,
@@ -552,7 +552,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var coordinator = NewCoordinator();
         await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
         var handler = new FixedJsonHandler("""{"session_id":"session-refreshed","session_secret":"secret-refreshed"}""");
-        var client = new ZarzSessionClient(
+        var client = new SessionClient(
             Options(provider),
             () => new HttpClient(handler, disposeHandler: false),
             coordinator);
@@ -592,7 +592,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
 
-        var refresh = async (ZarzSignedSession current, CancellationToken token) =>
+        var refresh = async (SignedSession current, CancellationToken token) =>
         {
             Interlocked.Increment(ref calls);
             started.TrySetResult();
@@ -604,21 +604,21 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
         var first = coordinator.EnsureSessionAsync(
             provider,
-            (current, token) => Task.FromResult(new ZarzSessionBootstrapResult(current!, null)),
+            (current, token) => Task.FromResult(new SessionBootstrapResult(current!, null)),
             refresh,
             CancellationToken.None);
         await started.Task;
-        var others = new List<Task<ZarzSignedSession>>();
+        var others = new List<Task<SignedSession>>();
         for (var i = 0; i < 9; i++)
         {
             others.Add(coordinator.EnsureSessionAsync(
                 provider,
-                (current, token) => Task.FromResult(new ZarzSessionBootstrapResult(current!, null)),
+                (current, token) => Task.FromResult(new SessionBootstrapResult(current!, null)),
                 refresh,
                 CancellationToken.None));
         }
         release.TrySetResult();
-        var all = new List<Task<ZarzSignedSession>> { first };
+        var all = new List<Task<SignedSession>> { first };
         all.AddRange(others);
         var sessions = await Task.WhenAll(all);
 
@@ -636,15 +636,15 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
 
-        var bootstrap = async (ZarzSignedSession? current, CancellationToken token) =>
+        var bootstrap = async (SignedSession? current, CancellationToken token) =>
         {
             Interlocked.Increment(ref calls);
             started.TrySetResult();
             await release.Task.WaitAsync(token);
-            return new ZarzSessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
+            return new SessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
         };
 
-        var tasks = new List<Task<ZarzSignedSession>>();
+        var tasks = new List<Task<SignedSession>>();
         for (var i = 0; i < 10; i++)
         {
             tasks.Add(coordinator.EnsureSessionAsync(provider, bootstrap, CancellationToken.None));
@@ -670,7 +670,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
 
-        var exchange = async (ZarzSignedSession current, string grant, CancellationToken token) =>
+        var exchange = async (SignedSession current, string grant, CancellationToken token) =>
         {
             Interlocked.Increment(ref calls);
             started.TrySetResult();
@@ -706,7 +706,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
-        var bootstrap = async (ZarzSignedSession? current, CancellationToken token) =>
+        var bootstrap = async (SignedSession? current, CancellationToken token) =>
         {
             Interlocked.Increment(ref calls);
             if (calls == 2)
@@ -714,7 +714,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
                 started.TrySetResult();
             }
             await release.Task.WaitAsync(token);
-            return new ZarzSessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
+            return new SessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
         };
 
         var amazon = coordinator.EnsureSessionAsync("amazon", bootstrap, CancellationToken.None);
@@ -736,7 +736,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         using var canceled = new CancellationTokenSource();
-        var refresh = async (ZarzSignedSession current, CancellationToken token) =>
+        var refresh = async (SignedSession current, CancellationToken token) =>
         {
             Interlocked.Increment(ref calls);
             started.TrySetResult();
@@ -745,8 +745,8 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             result.ExpiresAt = _clock.UtcNow.AddHours(2);
             return result;
         };
-        var bootstrap = (ZarzSignedSession? current, CancellationToken token)
-            => Task.FromResult(new ZarzSessionBootstrapResult(current ?? UsableSession(_clock.UtcNow.AddHours(2)), null));
+        var bootstrap = (SignedSession? current, CancellationToken token)
+            => Task.FromResult(new SessionBootstrapResult(current ?? UsableSession(_clock.UtcNow.AddHours(2)), null));
 
         var first = coordinator.EnsureSessionAsync(provider, bootstrap, refresh, canceled.Token);
         await started.Task;
@@ -768,7 +768,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var coordinator = NewCoordinator();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var callback = async (ZarzSignedSession current, CancellationToken token) =>
+        var callback = async (SignedSession current, CancellationToken token) =>
         {
             started.TrySetResult();
             await release.Task.WaitAsync(CancellationToken.None);
@@ -777,7 +777,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         };
         var task = coordinator.EnsureSessionAsync(
             provider,
-            (current, token) => Task.FromResult(new ZarzSessionBootstrapResult(current!, null)),
+            (current, token) => Task.FromResult(new SessionBootstrapResult(current!, null)),
             callback,
             CancellationToken.None);
         await started.Task;
@@ -798,11 +798,11 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var coordinator = NewCoordinator();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var bootstrap = async (ZarzSignedSession? current, CancellationToken token) =>
+        var bootstrap = async (SignedSession? current, CancellationToken token) =>
         {
             started.TrySetResult();
             await release.Task.WaitAsync(CancellationToken.None);
-            return new ZarzSessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
+            return new SessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
         };
         var task = coordinator.EnsureSessionAsync(provider, bootstrap, CancellationToken.None);
         await started.Task;
@@ -839,11 +839,11 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var coordinator = NewCoordinator();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var bootstrap = async (ZarzSignedSession? current, CancellationToken token) =>
+        var bootstrap = async (SignedSession? current, CancellationToken token) =>
         {
             started.TrySetResult();
             await release.Task.WaitAsync(token);
-            return new ZarzSessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
+            return new SessionBootstrapResult(UsableSession(_clock.UtcNow.AddHours(2)), null);
         };
 
         var task = coordinator.EnsureSessionAsync(provider, bootstrap, CancellationToken.None);
@@ -942,10 +942,10 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         Assert.Equal(refreshDue, session.NeedsRefreshAt(_clock.UtcNow));
     }
 
-    private ZarzSignedSessionCoordinator NewCoordinator()
-        => new(NullLogger<ZarzSignedSessionCoordinator>.Instance, _clock);
+    private SignedSessionCoordinator NewCoordinator()
+        => new(NullLogger<SignedSessionCoordinator>.Instance, _clock);
 
-    private static ZarzSignedSession UsableSession(DateTimeOffset? expiresAt)
+    private static SignedSession UsableSession(DateTimeOffset? expiresAt)
         => new()
         {
             InstallId = "install-fixture",
@@ -954,7 +954,7 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
             ExpiresAt = expiresAt
         };
 
-    private static ZarzSessionClientOptions Options(string provider)
+    private static SessionClientOptions Options(string provider)
         => new(provider, char.ToUpperInvariant(provider[0]) + provider[1..],
             provider switch
             {
@@ -975,26 +975,26 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
                 "qobuz" => "qbz",
                 _ => "tid"
             },
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath);
 
     private string SessionPath(string provider)
         => Path.Join(_root, provider, "zarz-signed-session.json");
 
-    private void Seed(string provider, ZarzSignedSession session)
+    private void Seed(string provider, SignedSession session)
     {
         var path = SessionPath(provider);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, JsonSerializer.Serialize(session));
     }
 
-    private ZarzSignedSession? ReadSession(string provider)
+    private SignedSession? ReadSession(string provider)
     {
         var path = SessionPath(provider);
         return File.Exists(path)
-            ? JsonSerializer.Deserialize<ZarzSignedSession>(File.ReadAllText(path))
+            ? JsonSerializer.Deserialize<SignedSession>(File.ReadAllText(path))
             : null;
     }
 

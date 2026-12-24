@@ -2223,7 +2223,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Download.PublicApiSessionVerificationStore>();
         services.AddSingleton<DeezSpoTag.Services.Download.Queue.VerificationRetryService>();
         services.AddSingleton<DeezSpoTag.Web.Services.SystemStatsService>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>();
+        services.AddSingleton<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>();
         services.AddSingleton<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(sp =>
             new DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog(
                 new DeezSpoTag.Services.Security.ProtectedCredentialFileStore(
@@ -2235,7 +2235,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Qobuz.QobuzDownloadService>>(),
                 sp.GetRequiredService<IOptions<DeezSpoTag.Integrations.Qobuz.QobuzApiConfig>>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzCredentialProvider>(),
-                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>(),
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("qobuz")));
         services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.QobuzEngineProcessor>();
@@ -2243,7 +2243,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
             new DeezSpoTag.Services.Download.Amazon.AmazonDownloadService(
                 sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Amazon.AmazonDownloadService>>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>(),
-                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>(),
                 sp.GetService<DeezSpoTag.Services.Download.Fallback.IAmazonFallbackTrackResolver>(),
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("amazon")));
         services.AddSingleton<DeezSpoTag.Services.Download.Amazon.AmazonEngineProcessor>();
@@ -2251,7 +2251,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
             new DeezSpoTag.Services.Download.Deezer.DeezerPublicDownloadService(
                 sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Deezer.DeezerPublicDownloadService>>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>(),
-                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>(),
                 sp,
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("deezer")));
         services.AddSingleton<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>(sp =>
@@ -2259,7 +2259,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>>(),
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Tidal.TidalApiProviderSource>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider>(),
-                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>(),
                 sp.GetService<DeezSpoTag.Integrations.Tidal.TidalCatalogClient>(),
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("tidal")));
         services.AddSingleton<DeezSpoTag.Services.Download.Tidal.TidalEngineProcessor>();

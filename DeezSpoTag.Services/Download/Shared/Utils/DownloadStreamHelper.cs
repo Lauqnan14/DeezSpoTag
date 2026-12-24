@@ -206,7 +206,7 @@ public static class DownloadStreamHelper
 
     private static TimeSpan ResolveTransferRetryDelay(HttpResponseMessage response, TimeSpan defaultDelay)
     {
-        var advertisedDelay = ZarzSignedSessionContract.ReadRetryAfterSeconds(response, null);
+        var advertisedDelay = SignedSessionContract.ReadRetryAfterSeconds(response, null);
         return advertisedDelay > 0 ? TimeSpan.FromSeconds(advertisedDelay.Value) : defaultDelay;
     }
 

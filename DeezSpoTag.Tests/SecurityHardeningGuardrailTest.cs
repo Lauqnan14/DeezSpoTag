@@ -29,8 +29,8 @@ public sealed class SecurityHardeningGuardrailTest
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube playlistItems for {PlaylistId} returned a repeating", "playlistId")]
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube playlistItems for {PlaylistId} exceeded", "playlistId")]
     [InlineData("DeezSpoTag.Integrations/YouTube/YouTubeDataApiClient.cs", "YouTube failed to add a video to", "playlistId")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs", "{Provider} signed-session peek failed.", "provider")]
-    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs", "Failed to load {Provider} Zarz signed session.", "provider")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs", "{Provider} signed-session peek failed.", "provider")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/SignedSessionCoordinator.cs", "Failed to load {Provider}  signed session.", "provider")]
     [InlineData("DeezSpoTag.Integrations/Soulseek/SlskdClient.cs", "slskd request to {ApiPath}", "apiPath")]
     [InlineData("DeezSpoTag.Services/Download/Utils/EnhancedPathTemplateProcessor.cs", "Creating artist folder - Track:", "track.Title", "track.Album?.MainArtist?.Name ?? \"NULL\"", "track.MainArtist?.Name ?? \"NULL\"", "artistToUse?.Name ?? \"NULL\"")]
     [InlineData("DeezSpoTag.Services/Download/Utils/EnhancedPathTemplateProcessor.cs", "GenerateArtistName called with artist:", "artist?.Name ?? \"NULL\"", "normalizedArtistName", "artist?.Id ?? \"NULL\"", "template")]
@@ -183,8 +183,8 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>SpotifyHomeFeedMvcActivationTest.cs - reads a buffered response body inside a synchronous assertion helper.</item>
     ///         <item>PublicApiSessionStatusControllerTest.cs - xUnit constructor serializes a DEEZSPOTAG_DATA_DIR override with a gate; constructors cannot await.</item>
     ///         <item>PublicApiVerificationStartTest.cs - SynchronouslyBlockingResolveSink deliberately blocks its calling thread inside ResolveAsync to simulate a notification sink that stalls synchronously; the test proves verification-retry scheduling on the bounded post-download scheduler is not blocked by such a sink. Making the fake async would remove the behavior under test.</item>
-    ///         <item>ZarzPublicApiParityTest.cs - same synchronous environment gate in an xUnit constructor.</item>
-    ///         <item>ZarzSignedSessionCoordinatorTest.cs - same synchronous environment gate in an xUnit constructor.</item>
+    ///         <item>PublicApiParityTest.cs - same synchronous environment gate in an xUnit constructor.</item>
+    ///         <item>SignedSessionCoordinatorTest.cs - same synchronous environment gate in an xUnit constructor.</item>
     ///         <item>PublicApiDefinitionCatalog.cs - singleton construction loads the small overrides file once at startup (sync-over-async); any failure is caught and falls back to the shipped defaults.</item>
     ///         <item>PublicSessionRefreshHostedServiceTest.cs - xUnit constructor gate serializing the DEEZSPOTAG_DATA_DIR override; constructors cannot await.</item>
     ///         <item>WatchlistFinalizationRecoveryTest.cs - deliberate synchronous gates: one test blocks an attempt forever to prove the deadline race still wins, another uses a bounded entered.Wait(timeout) to coordinate racing threads.</item>
@@ -220,8 +220,8 @@ public sealed class SecurityHardeningGuardrailTest
         "SpotifyHomeFeedMvcActivationTest.cs",
         "WatchlistFinalizationRecoveryTest.cs",
         "WatchlistRunCoordinatorHardeningTest.cs",
-        "ZarzPublicApiParityTest.cs",
-        "ZarzSignedSessionCoordinatorTest.cs"
+        "PublicApiParityTest.cs",
+        "SignedSessionCoordinatorTest.cs"
     };
 
     /// <summary>

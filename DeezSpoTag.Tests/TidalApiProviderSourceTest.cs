@@ -14,7 +14,7 @@ namespace DeezSpoTag.Tests;
 public sealed class TidalApiProviderSourceTest
 {
     [Fact]
-    public async Task GetRotatedProvidersAsync_UsesZarzProvider()
+    public async Task GetRotatedProvidersAsync_UsesProvider()
     {
         var rootPath = Path.Combine(Path.GetTempPath(), "deezspotag-tests", Guid.NewGuid().ToString("N"));
         using var scope = new TestConfigRootScope(rootPath);
@@ -93,18 +93,18 @@ public sealed class TidalApiProviderSourceTest
         Assert.Contains("_publicProviderAdapters.Resolve(provider)", service, StringComparison.Ordinal);
         Assert.DoesNotContain("Unsupported Tidal public provider kind", service, StringComparison.Ordinal);
         Assert.Contains("ITidalPublicDownloadProviderAdapter", adapters, StringComparison.Ordinal);
-        Assert.Contains("ZarzTidalPublicDownloadProviderAdapter", adapters, StringComparison.Ordinal);
+        Assert.Contains("TidalPublicDownloadProviderAdapter", adapters, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void TidalDownloadService_ZarzAdapterUsesSessionRecoveryProbeInsteadOfLocalSnapshot()
+    public void TidalDownloadService_AdapterUsesSessionRecoveryProbeInsteadOfLocalSnapshot()
     {
         var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../.."));
         var service = File.ReadAllText(Path.Combine(
             root,
             "DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs"));
 
-        Assert.Contains("ZarzTidalPublicDownloadProviderAdapter(", service, StringComparison.Ordinal);
+        Assert.Contains("TidalPublicDownloadProviderAdapter(", service, StringComparison.Ordinal);
         Assert.Contains("RefreshPublicDownloadSessionIfDueAsync)]);", service, StringComparison.Ordinal);
     }
 

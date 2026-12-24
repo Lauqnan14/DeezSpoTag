@@ -21,35 +21,35 @@ namespace DeezSpoTag.Tests;
 public sealed class ProviderIntegrationSurfaceTest
 {
     [Theory]
-    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ZarzResponseDisposition.SessionInvalid)]
-    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ZarzResponseDisposition.VerificationRequired)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ZarzResponseDisposition.RequestAuthenticationInvalid)]
-    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ZarzResponseDisposition.None)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
-    public void ZarzSessionCoordinator_ClassifiesOnlyCanonicalGatewayContracts(
+    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ResponseDisposition.SessionInvalid)]
+    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ResponseDisposition.VerificationRequired)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ResponseDisposition.RequestAuthenticationInvalid)]
+    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ResponseDisposition.None)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ResponseDisposition.None)]
+    public void SessionCoordinator_ClassifiesOnlyCanonicalGatewayContracts(
         int statusCode,
         string code,
         string origin,
         string action,
-        ZarzResponseDisposition expected)
+        ResponseDisposition expected)
     {
-        var method = typeof(ZarzSignedSessionCoordinator).GetMethod(
+        var method = typeof(SignedSessionCoordinator).GetMethod(
             "Classify",
             BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(method);
 
         var result = method!.Invoke(null, [
             (HttpStatusCode)statusCode,
-            new ZarzErrorContract { Code = code, Origin = origin, Action = action }
+            new ErrorContract { Code = code, Origin = origin, Action = action }
         ]);
 
         Assert.Equal(expected, result);
     }
 
     [Fact]
-    public void ZarzSessionRateLimitException_ParsesRetryAfterFromGatewayBody()
+    public void SessionRateLimitException_ParsesRetryAfterFromGatewayBody()
     {
-        var exception = ZarzSessionRateLimitException.TryCreate(
+        var exception = SessionRateLimitException.TryCreate(
             "Amazon session bootstrap",
             HttpStatusCode.TooManyRequests,
             """{"error":"Temporarily blocked. Please try again later.","retry_after":50239}""");
@@ -60,18 +60,18 @@ public sealed class ProviderIntegrationSurfaceTest
     }
 
     [Fact]
-    public void ZarzSignedSessionContract_UsesOnlyDeezSpoTagWebCallbackForVerification()
+    public void SignedSessionContract_UsesOnlyDeezSpoTagWebCallbackForVerification()
     {
-        Assert.Equal("extension", ZarzSignedSessionContract.Platform);
-        Assert.Equal("ZARZ-HMAC-V1", ZarzSignedSessionContract.SchemeLabel);
+        Assert.Equal("extension", SignedSessionContract.Platform);
+        Assert.Equal("ZARZ-HMAC-V1", SignedSessionContract.SchemeLabel);
 
-        var bootstrap = ZarzSignedSessionContract.BuildBootstrapQuery("abc123", "tidal-web@1.1.0");
+        var bootstrap = SignedSessionContract.BuildBootstrapQuery("abc123", "tidal-web@1.1.0");
         Assert.Contains("app_version=tidal-web%401.1.0", bootstrap, StringComparison.Ordinal);
         Assert.Contains("install_id=abc123", bootstrap, StringComparison.Ordinal);
         Assert.DoesNotContain("platform=", bootstrap, StringComparison.Ordinal);
         Assert.DoesNotContain("callback_url=", bootstrap, StringComparison.Ordinal);
 
-        var challengeWithoutWebCallback = ZarzSignedSessionContract.BuildChallengeUrl(
+        var challengeWithoutWebCallback = SignedSessionContract.BuildChallengeUrl(
             "https://api.zarz.moe/v2",
             "/challenge",
             "challenge-1",
@@ -79,7 +79,7 @@ public sealed class ProviderIntegrationSurfaceTest
             publicAppBaseUrl: string.Empty);
         Assert.Equal(string.Empty, challengeWithoutWebCallback);
 
-        var webChallenge = ZarzSignedSessionContract.BuildChallengeUrl(
+        var webChallenge = SignedSessionContract.BuildChallengeUrl(
             "https://api.zarz.moe/v2",
             "/challenge",
             "challenge-1",
@@ -92,7 +92,7 @@ public sealed class ProviderIntegrationSurfaceTest
     }
 
     [Fact]
-    public void ZarzEnginePorts_UseSharedWebVerificationContract()
+    public void EnginePorts_UseSharedWebVerificationContract()
     {
         var sources = new[]
         {
@@ -103,19 +103,19 @@ public sealed class ProviderIntegrationSurfaceTest
 
         foreach (var source in sources)
         {
-            Assert.Contains("ZarzSignedSessionContract.BuildBootstrapQuery", source, StringComparison.Ordinal);
-            Assert.Contains("ZarzSignedSessionContract.ResolveVerificationUrl", source, StringComparison.Ordinal);
-            Assert.Contains("ZarzSignedSessionContract.ExchangeGrantAsync", source, StringComparison.Ordinal);
-            Assert.Contains("ZarzSignedSessionContract.RefreshPath", source, StringComparison.Ordinal);
+            Assert.Contains("SignedSessionContract.BuildBootstrapQuery", source, StringComparison.Ordinal);
+            Assert.Contains("SignedSessionContract.ResolveVerificationUrl", source, StringComparison.Ordinal);
+            Assert.Contains("SignedSessionContract.ExchangeGrantAsync", source, StringComparison.Ordinal);
+            Assert.Contains("SignedSessionContract.RefreshPath", source, StringComparison.Ordinal);
             Assert.DoesNotContain("spotiflac://session-grant", source, StringComparison.Ordinal);
             Assert.DoesNotContain("https://api.zarz.moe/v2/session/callback", source, StringComparison.Ordinal);
-            Assert.DoesNotContain("""["callback_url"] = ZarzCallbackUrl""", source, StringComparison.Ordinal);
-            Assert.DoesNotContain("""["platform"] = ZarzPlatform""", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("""["callback_url"] = CallbackUrl""", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("""["platform"] = Platform""", source, StringComparison.Ordinal);
         }
     }
 
     [Fact]
-    public void PublicDownloadVerificationScript_AcceptsSameOriginCallbackAndZarzChallengeGrantMessages()
+    public void PublicDownloadVerificationScript_AcceptsSameOriginCallbackAndChallengeGrantMessages()
     {
         var source = ReadSource("DeezSpoTag.Web", "Views", "Login", "Index.cshtml");
 
@@ -147,7 +147,7 @@ public sealed class ProviderIntegrationSurfaceTest
     [Fact]
     public void PublicDownloadVerificationStart_DoesNotReuseSingleUseChallengeUrls()
     {
-        var source = ReadSource("DeezSpoTag.Services", "Download", "Shared", "ZarzSignedSessionCoordinator.cs");
+        var source = ReadSource("DeezSpoTag.Services", "Download", "Shared", "SignedSessionCoordinator.cs");
 
         Assert.Contains("public async Task<string?> BeginVerificationAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("return current!.VerificationUrl;", source, StringComparison.Ordinal);
@@ -161,7 +161,7 @@ public sealed class ProviderIntegrationSurfaceTest
             NullLogger<QobuzDownloadService>.Instance,
             Options.Create(new QobuzApiConfig()),
             credentialProvider: new StubQobuzCredentialProvider(),
-            zarzSessions: new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            zarzSessions: new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             publicProviderRegistry: registry);
         var method = typeof(QobuzDownloadService).GetMethod("BuildPublicProvidersAsync", BindingFlags.NonPublic | BindingFlags.Instance);
 
@@ -240,7 +240,7 @@ public sealed class ProviderIntegrationSurfaceTest
             NullLogger<QobuzDownloadService>.Instance,
             Options.Create(new QobuzApiConfig()),
             credentialProvider: new StubQobuzCredentialProvider(authToken: authToken, appSecret: appSecret),
-            zarzSessions: new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            zarzSessions: new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             publicProviderRegistry: new StubQobuzProviderRegistry());
         // A registry with enabled and disabled entries must be used for acquisition even
         // when personal lookup credentials are available. The production public resolver
@@ -333,33 +333,33 @@ public sealed class ProviderIntegrationSurfaceTest
     }
 
     [Theory]
-    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ZarzResponseDisposition.SessionInvalid)]
-    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ZarzResponseDisposition.VerificationRequired)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ZarzResponseDisposition.RequestAuthenticationInvalid)]
-    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ZarzResponseDisposition.None)]
-    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
-    [InlineData(401, "SESSION_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
+    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ResponseDisposition.SessionInvalid)]
+    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ResponseDisposition.VerificationRequired)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ResponseDisposition.RequestAuthenticationInvalid)]
+    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ResponseDisposition.None)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ResponseDisposition.None)]
+    [InlineData(401, "SESSION_INVALID", "gateway", "verify", ResponseDisposition.None)]
     public void CanonicalGatewayActions_RequireExactStatusOriginCodeAndAction(
-        int status, string code, string origin, string action, ZarzResponseDisposition expected)
+        int status, string code, string origin, string action, ResponseDisposition expected)
     {
-        var method = typeof(ZarzSignedSessionCoordinator).GetMethod(
+        var method = typeof(SignedSessionCoordinator).GetMethod(
             "Classify", BindingFlags.NonPublic | BindingFlags.Static);
         Assert.NotNull(method);
         var result = method!.Invoke(null, [
             (HttpStatusCode)status,
-            new ZarzErrorContract { Code = code, Origin = origin, Action = action }
+            new ErrorContract { Code = code, Origin = origin, Action = action }
         ]);
         Assert.Equal(expected, result);
     }
 
     [Fact]
-    public void SharedClient_IsTheOnlyZarzSignedTransport()
+    public void SharedClient_IsTheOnlySignedTransport()
     {
         var tidal = ReadSource("DeezSpoTag.Services", "Download", "Tidal", "TidalDownloadService.cs");
-        Assert.Contains("_zarz = new ZarzSessionClient", tidal, StringComparison.Ordinal);
+        Assert.Contains("_zarz = new SessionClient", tidal, StringComparison.Ordinal);
         Assert.Contains("_zarz.RequestTicketAsync", tidal, StringComparison.Ordinal);
         Assert.Contains("_zarz.SendSignedRequestAsync", tidal, StringComparison.Ordinal);
-        Assert.DoesNotContain("SendZarzSignedRequestAsync", tidal, StringComparison.Ordinal);
+        Assert.DoesNotContain("SendSignedRequestAsync", tidal, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -1894,8 +1894,8 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
 
     private sealed class AuthenticatedQobuzDownloads : IQobuzDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(true, "authenticated", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(true, "authenticated", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)

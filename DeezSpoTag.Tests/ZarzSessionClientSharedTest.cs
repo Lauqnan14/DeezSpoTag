@@ -21,10 +21,10 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Tests for the single Zarz session client shared by the Amazon and Qobuz download services,
+/// Tests for the single  session client shared by the Amazon and Qobuz download services,
 /// including each service's provider-specific identity.
 /// </summary>
-public sealed class ZarzSessionClientSharedTest
+public sealed class SessionClientSharedTest
 {
     [Fact]
     public void BuildUri_TrimsBaseAndPath()
@@ -41,7 +41,7 @@ public sealed class ZarzSessionClientSharedTest
         {
             Content = new StringContent("  retry later  ")
         };
-        var message = ZarzSessionClient.BuildFailure("Amazon session bootstrap", response, "  retry later  ");
+        var message = SessionClient.BuildFailure("Amazon session bootstrap", response, "  retry later  ");
         Assert.Equal("Amazon session bootstrap failed with HTTP 429: retry later", message);
     }
 
@@ -50,7 +50,7 @@ public sealed class ZarzSessionClientSharedTest
     [InlineData("not-a-date", false)]
     [InlineData(null, false)]
     public void ParseExpiry_AcceptsOnlyParseableDates(string? value, bool expected)
-        => Assert.Equal(expected, ZarzSessionClient.ParseExpiry(value).HasValue);
+        => Assert.Equal(expected, SessionClient.ParseExpiry(value).HasValue);
 
     [Fact]
     public void AmazonAndQobuz_ConfigureTheSameProtocolWithDifferentIdentities()
@@ -77,9 +77,9 @@ public sealed class ZarzSessionClientSharedTest
         var qobuz = CreateClient(typeof(QobuzDownloadService), CreateQobuzService());
         var tidalField = typeof(TidalDownloadService).GetField("_zarz", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(tidalField);
-        var tidal = Assert.IsType<ZarzSessionClient>(tidalField!.GetValue(
+        var tidal = Assert.IsType<SessionClient>(tidalField!.GetValue(
             new TidalDownloadService(NullLogger<TidalDownloadService>.Instance, null!, null!,
-                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance)))).Options;
+                new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance)))).Options;
         var deezer = CreateClient(typeof(DeezerPublicDownloadService), CreateDeezerService());
 
         Assert.Equal(new[] { "amazon", "qobuz", "tidal", "deezer" }, new[] { amazon.Source, qobuz.Source, tidal.Source, deezer.Source });
@@ -96,7 +96,7 @@ public sealed class ZarzSessionClientSharedTest
     private static DeezerPublicDownloadService CreateDeezerService()
         => new(NullLogger<DeezerPublicDownloadService>.Instance,
             new StubDeezerProviderRegistry(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             null!);
 
     private sealed class StubDeezerProviderRegistry : IDeezerPublicProviderRegistry
@@ -113,27 +113,27 @@ public sealed class ZarzSessionClientSharedTest
             => Task.CompletedTask;
     }
 
-    private static ZarzSessionClient Client(string providerName, string source, string appVersion, string downloadPath, string prefix)
-        => new(new ZarzSessionClientOptions(source, providerName, appVersion, "https://api.zarz.moe/v2", downloadPath, prefix,
-            ZarzSignedSessionContract.BuildBootstrapQuery, ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync, ZarzSignedSessionContract.RefreshPath),
-            () => new HttpClient(new StubHandler()), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+    private static SessionClient Client(string providerName, string source, string appVersion, string downloadPath, string prefix)
+        => new(new SessionClientOptions(source, providerName, appVersion, "https://api.zarz.moe/v2", downloadPath, prefix,
+            SignedSessionContract.BuildBootstrapQuery, SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync, SignedSessionContract.RefreshPath),
+            () => new HttpClient(new StubHandler()), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
 
-    private static ZarzSessionClientOptions CreateClient(Type serviceType, object service)
+    private static SessionClientOptions CreateClient(Type serviceType, object service)
     {
         var field = serviceType.GetField("_zarz", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(field);
-        var client = Assert.IsType<ZarzSessionClient>(field.GetValue(service));
+        var client = Assert.IsType<SessionClient>(field.GetValue(service));
         return client.Options;
     }
 
     private static AmazonDownloadService CreateAmazonService()
         => new(NullLogger<AmazonDownloadService>.Instance, null!,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), null);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), null);
 
     private static QobuzDownloadService CreateQobuzService()
         => new(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            null!, new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            null!, new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             new StubProviderRegistry());
 
     private sealed class StubHandler : HttpMessageHandler

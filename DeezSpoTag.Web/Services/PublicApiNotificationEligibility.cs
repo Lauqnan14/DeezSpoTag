@@ -29,7 +29,7 @@ public sealed class PublicApiNotificationEligibility
     private readonly ILogger<PublicApiNotificationEligibility> _logger;
 
     public PublicApiNotificationEligibility(
-        ZarzSignedSessionCoordinator sessions,
+        SignedSessionCoordinator sessions,
         DeezSpoTagSettingsService settings,
         ILoginStorageService? deezerLoginStorage = null,
         ILogger<PublicApiNotificationEligibility>? logger = null)

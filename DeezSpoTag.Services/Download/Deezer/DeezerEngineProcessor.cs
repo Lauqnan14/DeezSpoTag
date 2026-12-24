@@ -598,7 +598,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             bool? completedPublic;
             try
             {
-                completedPublic = await TryExecuteZarzPublicDownloadAsync(request, cancellationToken);
+                completedPublic = await TryExecutePublicDownloadAsync(request, cancellationToken);
             }
             catch (Exception ex) when (purePublicRoute
                 && FallbackFailureClassifier.GetDeferredUntilUtc(ex).HasValue)
@@ -639,7 +639,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             // ARL metadata resolution (track lookup / gateway enrichment) failed before
             // the download attempt even started. The public route needs only the
             // payload's Deezer id, so try it before conceding the step.
-            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            if (await TryExecutePublicDownloadAsync(request, cancellationToken) is { } completed)
             {
                 return completed;
             }
@@ -650,7 +650,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         if (track == null)
         {
             if (ShouldAttemptPublicApiFallback("Track metadata unavailable", request.Payload)
-                && await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+                && await TryExecutePublicDownloadAsync(request, cancellationToken) is { } completed)
             {
                 return completed;
             }
@@ -709,7 +709,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
         catch (Exception ex) when (ShouldAttemptPublicApiFallback(ex, request.Payload))
         {
-            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            if (await TryExecutePublicDownloadAsync(request, cancellationToken) is { } completed)
             {
                 return completed;
             }
@@ -720,7 +720,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         if (string.IsNullOrWhiteSpace(result.Path))
         {
             if (ShouldAttemptPublicApiFallback(result.Error?.Message, request.Payload)
-                && await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+                && await TryExecutePublicDownloadAsync(request, cancellationToken) is { } completed)
             {
                 return completed;
             }
@@ -751,7 +751,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     /// Returns null if no public route can be selected, false if audio was acquired but
     /// finalization is pending, and true when the queue item completed.
     /// </summary>
-    private async Task<bool?> TryExecuteZarzPublicDownloadAsync(
+    private async Task<bool?> TryExecutePublicDownloadAsync(
         TrackPayloadProcessingRequest request,
         CancellationToken cancellationToken)
     {
@@ -766,9 +766,9 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
 
         var descriptor = await downloads.ResolveDownloadAsync(trackId, cancellationToken);
-        var track = await ResolveTrackForZarzFallbackAsync(request, cancellationToken);
+        var track = await ResolveTrackForFallbackAsync(request, cancellationToken);
         var preparation = BuildTrackDownloadPreparation(request, track);
-        var bitrateCode = ResolveZarzDescriptorBitrateCode(descriptor.SourceFormat, preparation.Track.Bitrate);
+        var bitrateCode = ResolveDescriptorBitrateCode(descriptor.SourceFormat, preparation.Track.Bitrate);
         preparation.Track.Bitrate = bitrateCode;
         preparation.DownloadObject.Bitrate = bitrateCode;
 
@@ -856,7 +856,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         return true;
     }
 
-    private static int ResolveZarzDescriptorBitrateCode(string? sourceFormat, int fallback)
+    private static int ResolveDescriptorBitrateCode(string? sourceFormat, int fallback)
     {
         var format = (sourceFormat ?? string.Empty).Trim().ToUpperInvariant();
         if (format.StartsWith("MP3", StringComparison.Ordinal)) return 3;
@@ -864,7 +864,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         return fallback;
     }
 
-    private async Task<CoreTrack> ResolveTrackForZarzFallbackAsync(
+    private async Task<CoreTrack> ResolveTrackForFallbackAsync(
         TrackPayloadProcessingRequest request,
         CancellationToken cancellationToken)
     {
@@ -879,7 +879,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Authenticated Deezer track build unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
+            _logger.LogDebug(ex, "Authenticated Deezer track build unavailable for  fallback {QueueUuid}.", request.QueueUuid);
         }
 
         try
@@ -905,7 +905,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Public Deezer track lookup unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
+            _logger.LogDebug(ex, "Public Deezer track lookup unavailable for  fallback {QueueUuid}.", request.QueueUuid);
         }
 
         return BuildPayloadOnlyTrack(request.Payload);

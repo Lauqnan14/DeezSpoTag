@@ -7,7 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace DeezSpoTag.Web.Services;
 
 /// <summary>
-/// Keeps verified Zarz public download sessions alive without user interaction.
+/// Keeps verified  public download sessions alive without user interaction.
 /// Not currently registered in application composition (see Program.cs); retained
 /// pending redesign of session renewal and status representation.
 ///

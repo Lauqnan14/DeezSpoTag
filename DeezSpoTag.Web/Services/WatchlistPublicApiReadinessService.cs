@@ -77,7 +77,7 @@ public sealed class WatchlistPublicApiReadinessService
         if (await HasUsableQobuzProviderAsync(cancellationToken)) sources.Add("qobuz");
         if (await HasUsableTidalProviderAsync(cancellationToken)) sources.Add("tidal");
         if (await HasUsableAmazonProviderAsync(cancellationToken)) sources.Add("amazon");
-        if (await HasUsableDeezerZarzProviderAsync(cancellationToken)) sources.Add("deezer");
+        if (await HasUsableDeezerProviderAsync(cancellationToken)) sources.Add("deezer");
         return sources;
     }
 
@@ -110,7 +110,7 @@ public sealed class WatchlistPublicApiReadinessService
                 "qobuz" => await HasUsableQobuzProviderAsync(cancellationToken),
                 "tidal" => await HasUsableTidalProviderAsync(cancellationToken),
                 "deezer" => await HasUsableDeezerLoginAsync(cancellationToken)
-                    || await HasUsableDeezerZarzProviderAsync(cancellationToken),
+                    || await HasUsableDeezerProviderAsync(cancellationToken),
                 "soulseek" => await HasUsableSoulseekAsync(cancellationToken),
                 _ => true
             };
@@ -140,7 +140,7 @@ public sealed class WatchlistPublicApiReadinessService
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var status = await _amazonDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
-        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
         QueueVerificationNotification("Amazon Music", "amazon", requiresVerification, status.Authenticated);
@@ -159,7 +159,7 @@ public sealed class WatchlistPublicApiReadinessService
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var status = await _qobuzDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
-        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
         QueueVerificationNotification("Qobuz", "qobuz", requiresVerification, status.Authenticated);
@@ -178,14 +178,14 @@ public sealed class WatchlistPublicApiReadinessService
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var status = await _tidalDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
-        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
         QueueVerificationNotification("Tidal", "tidal", requiresVerification, status.Authenticated);
         return eligible;
     }
 
-    private async Task<bool> HasUsableDeezerZarzProviderAsync(CancellationToken cancellationToken)
+    private async Task<bool> HasUsableDeezerProviderAsync(CancellationToken cancellationToken)
     {
         if (_deezerProviders is null || _deezerDownloads is null)
         {
@@ -202,7 +202,7 @@ public sealed class WatchlistPublicApiReadinessService
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var status = await _deezerDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
-        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
         QueueVerificationNotification("Deezer", "deezer", requiresVerification, status.Authenticated);

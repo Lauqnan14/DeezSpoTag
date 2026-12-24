@@ -47,7 +47,7 @@ public static class PublicApiVerificationRetry
         {
             try
             {
-                var sessions = scope.ServiceProvider.GetRequiredService<ZarzSignedSessionCoordinator>();
+                var sessions = scope.ServiceProvider.GetRequiredService<SignedSessionCoordinator>();
                 var providers = string.IsNullOrWhiteSpace(verifiedProviders) ? new[] { slug } : verifiedProviders.Split(',');
                 var verified = new List<string>();
                 foreach (var provider in providers)
@@ -159,7 +159,7 @@ public static class PublicApiVerificationRetry
         // recovery notification: the durable gateway-confirmation stamp on the saved session
         // is replayed through the same epoch recording explicit verification uses. The
         // guarded requeue transition makes a repeat sweep converge on exactly one release.
-        var sessions = scope.ServiceProvider.GetService<ZarzSignedSessionCoordinator>();
+        var sessions = scope.ServiceProvider.GetService<SignedSessionCoordinator>();
         var store = scope.ServiceProvider.GetService<DeezSpoTag.Services.Download.PublicApiSessionVerificationStore>();
         if (sessions is not null && store is not null)
         {

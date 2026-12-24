@@ -781,7 +781,7 @@ public class ActivitiesController : Controller
             }
         }
 
-        var sessionCoordinator = _serviceProvider.GetService<ZarzSignedSessionCoordinator>();
+        var sessionCoordinator = _serviceProvider.GetService<SignedSessionCoordinator>();
         if (sessionCoordinator is not null)
         {
             foreach (var slug in PublicApiSessionVerificationStore.PublicApiSlugs)

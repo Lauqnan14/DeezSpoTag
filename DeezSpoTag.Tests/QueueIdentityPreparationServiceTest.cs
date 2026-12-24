@@ -264,36 +264,118 @@ public sealed class QueueIdentityPreparationServiceTest
 
         var resolver = new ProgressiveIdentityResolver();
         await using var harness = CreateHarness(context, resolver);
-        await harness.StartAsync();
-        // The background flight owns the row's persistence sink; the consumer joins it.
-        await resolver.Started.WaitAsync(TimeSpan.FromSeconds(10));
-
-        var request = new TrackIdentityResolutionRequest(
-            "qobuz", null, "Connected Song", "Artist", "Album", "ISRCCONNECT", 180000,
-            TargetPlatforms: ["qobuz"]);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var prepared = await harness.Service.PrepareAsync(request, "rev-connected", deadline.Token);
-
-        Assert.NotNull(prepared);
-        Assert.True(
-            prepared!.QobuzId == "qobuz-Connected Song",
-            $"qobuz={prepared.QobuzId ?? "null"} published=[{string.Join(",", resolver.Published.Select(snapshot => snapshot.QobuzId ?? "null"))}] logs=[{harness.Logs}]");
-        Assert.False(resolver.AmazonReleased);
-        var stored = await context.QueueRepository.GetByUuidAsync("uuid-connected", CancellationToken.None);
-        var storedPayload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
-        Assert.True(
-            storedPayload["QobuzId"]?.ToString() == "qobuz-Connected Song",
-            $"stored={stored.PayloadJson![..Math.Min(600, stored.PayloadJson.Length)]} logs=[{harness.Logs}]");
-        Assert.Contains(QueuePreResolutionPayload.ReadMatrixOutcomes(storedPayload),
-            outcome => outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.Resolved);
-
-        resolver.ReleaseAmazon();
-        await WaitUntilAsync(async () =>
+        try
         {
-            var latest = await context.QueueRepository.GetByUuidAsync("uuid-connected", CancellationToken.None);
-            return QueuePreResolutionPayload.ReadMatrixOutcomes(QueuePreResolutionPayload.ParseOrEmpty(latest!.PayloadJson))
-                .Any(outcome => outcome.Platform == "amazon");
-        }, "Amazon preparation to continue after release", () => harness.Logs);
+            await harness.StartAsync();
+            // The background flight owns the row's persistence sink; prove Amazon is actually
+            // in progress before invoking the foreground Qobuz dispatch.
+            await resolver.AmazonStarted.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var request = new TrackIdentityResolutionRequest(
+                "qobuz", null, "Connected Song", "Artist", "Album", "ISRCCONNECT", 180000,
+                TargetPlatforms: ["qobuz"]);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var prepared = await harness.Service.PrepareAsync(request, "rev-connected", deadline.Token);
+
+            Assert.NotNull(prepared);
+            Assert.True(
+                prepared!.QobuzId == "qobuz-Connected Song",
+                $"qobuz={prepared.QobuzId ?? "null"} published=[{string.Join(",", resolver.Published.Select(snapshot => snapshot.QobuzId ?? "null"))}] logs=[{harness.Logs}]");
+            Assert.Equal(1, resolver.QobuzLookupCount);
+            Assert.Equal(1, resolver.AmazonLookupCount);
+            Assert.False(resolver.AmazonReleased);
+            var stored = await context.QueueRepository.GetByUuidAsync("uuid-connected", CancellationToken.None);
+            var storedPayload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
+            Assert.True(
+                storedPayload["QobuzId"]?.ToString() == "qobuz-Connected Song",
+                $"stored={stored.PayloadJson![..Math.Min(600, stored.PayloadJson.Length)]} logs=[{harness.Logs}]");
+            Assert.Contains(QueuePreResolutionPayload.ReadMatrixOutcomes(storedPayload),
+                outcome => outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.Resolved);
+
+            resolver.ReleaseAmazon();
+            await WaitUntilAsync(async () =>
+            {
+                var latest = await context.QueueRepository.GetByUuidAsync("uuid-connected", CancellationToken.None);
+                return QueuePreResolutionPayload.ReadMatrixOutcomes(QueuePreResolutionPayload.ParseOrEmpty(latest!.PayloadJson))
+                    .Any(outcome => outcome.Platform == "amazon");
+            }, "Amazon preparation to continue after release", () => harness.Logs);
+        }
+        finally
+        {
+            resolver.ReleaseAmazon();
+        }
+    }
+
+    /// <summary>
+    /// When foreground Qobuz resolution starts first, it dispatches promptly and later
+    /// background preparation reuses that validated result without another Qobuz search.
+    /// </summary>
+    [Fact]
+    public async Task ForegroundQobuzResolutionReusesResultForLaterBackgroundPreparation()
+    {
+        await using var context = CreateContext();
+        var item = CreateQueueItem("uuid-foreground-first", "qobuz", new JsonObject
+        {
+            ["Title"] = "Foreground Song",
+            ["Artist"] = "Artist",
+            ["Isrc"] = "ISRCFOREGROUND",
+            ["RecordingRevision"] = "rev-foreground",
+            ["ResolutionStatus"] = "pending",
+            ["FallbackPlan"] = new JsonArray(
+                new JsonObject
+                {
+                    ["StepId"] = "step-0", ["Engine"] = "qobuz", ["Quality"] = "7",
+                    ["RequiredInputs"] = new JsonArray(), ["ResolutionStrategy"] = "isrc"
+                },
+                new JsonObject
+                {
+                    ["StepId"] = "step-1", ["Engine"] = "amazon", ["Quality"] = "ULTRA_HD_FLAC",
+                    ["RequiredInputs"] = new JsonArray(), ["ResolutionStrategy"] = "mapped_url"
+                })
+        }.ToJsonString()) with { TrackTitle = "Foreground Song" };
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+
+        var resolver = new ProgressiveIdentityResolver();
+        await using var harness = CreateHarness(context, resolver);
+        try
+        {
+            var request = new TrackIdentityResolutionRequest(
+                "qobuz", null, "Foreground Song", "Artist", "Album", "ISRCFOREGROUND", 180000,
+                TargetPlatforms: ["qobuz"]);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var prepared = await harness.Service.PrepareAsync(request, "rev-foreground", deadline.Token);
+
+            Assert.NotNull(prepared);
+            Assert.Equal("qobuz-Foreground Song", prepared!.QobuzId);
+            Assert.Equal(1, resolver.QobuzLookupCount);
+            Assert.Equal(0, resolver.AmazonLookupCount);
+            Assert.False(resolver.AmazonReleased);
+
+            await harness.StartAsync();
+            await WaitUntilAsync(() => Task.FromResult(resolver.AmazonLookupCount == 1),
+                "background preparation to start the remaining Amazon lookup", () => harness.Logs);
+
+            resolver.ReleaseAmazon();
+            await WaitUntilAsync(async () =>
+            {
+                var latest = await context.QueueRepository.GetByUuidAsync("uuid-foreground-first", CancellationToken.None);
+                var payload = QueuePreResolutionPayload.ParseOrEmpty(latest!.PayloadJson);
+                return payload["QobuzId"]?.ToString() == "qobuz-Foreground Song"
+                       && QueuePreResolutionPayload.ReadMatrixOutcomes(payload)
+                           .Any(outcome => outcome.Platform == "amazon");
+            }, "background preparation to reuse Qobuz and complete Amazon", () => harness.Logs);
+
+            Assert.Equal(1, resolver.QobuzLookupCount);
+            Assert.Equal(1, resolver.AmazonLookupCount);
+
+            var stored = await context.QueueRepository.GetByUuidAsync("uuid-foreground-first", CancellationToken.None);
+            var storedPayload = QueuePreResolutionPayload.ParseOrEmpty(stored!.PayloadJson);
+            Assert.Equal("qobuz-Foreground Song", storedPayload["QobuzId"]?.ToString());
+        }
+        finally
+        {
+            resolver.ReleaseAmazon();
+        }
     }
 
     /// <summary>
@@ -404,9 +486,18 @@ public sealed class QueueIdentityPreparationServiceTest
         private readonly TaskCompletionSource<bool> _started =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        private readonly TaskCompletionSource<bool> _amazonStarted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _qobuzLookups;
+        private int _amazonLookups;
+
         public bool AmazonReleased => _amazonGate.Task.IsCompleted;
         public List<TrackIdentityResolution> Published { get; } = new();
         public Task Started => _started.Task;
+        public Task AmazonStarted => _amazonStarted.Task;
+        public int QobuzLookupCount => _qobuzLookups;
+        public int AmazonLookupCount => _amazonLookups;
 
         public void ReleaseAmazon() => _amazonGate.TrySetResult(true);
 
@@ -425,8 +516,15 @@ public sealed class QueueIdentityPreparationServiceTest
             var candidates = new List<PlatformIdentityCandidate>();
             foreach (var target in request.TargetPlatforms ?? [])
             {
+                if (string.Equals(target, "qobuz", StringComparison.OrdinalIgnoreCase))
+                {
+                    Interlocked.Increment(ref _qobuzLookups);
+                }
+
                 if (string.Equals(target, "amazon", StringComparison.OrdinalIgnoreCase))
                 {
+                    Interlocked.Increment(ref _amazonLookups);
+                    _amazonStarted.TrySetResult(true);
                     await _amazonGate.Task.WaitAsync(cancellationToken);
                 }
 

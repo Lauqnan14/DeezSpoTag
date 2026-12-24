@@ -12,7 +12,7 @@ public sealed class DeezerConnectionStateNotifier : IHostedService
     public const string PublicDownloadSessionEventName = "publicDownloadSessionStateChanged";
 
     private readonly DeezerSessionManager _sessionManager;
-    private readonly ZarzSignedSessionCoordinator _zarzSessions;
+    private readonly SignedSessionCoordinator _zarzSessions;
     private readonly IHubContext<CrossDeviceSyncHub> _hubContext;
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<DeezerConnectionStateNotifier> _logger;
@@ -21,7 +21,7 @@ public sealed class DeezerConnectionStateNotifier : IHostedService
 
     public DeezerConnectionStateNotifier(
         DeezerSessionManager sessionManager,
-        ZarzSignedSessionCoordinator zarzSessions,
+        SignedSessionCoordinator zarzSessions,
         IHubContext<CrossDeviceSyncHub> hubContext,
         IServiceProvider serviceProvider,
         ILogger<DeezerConnectionStateNotifier> logger)
@@ -56,7 +56,7 @@ public sealed class DeezerConnectionStateNotifier : IHostedService
 
     private void HandlePublicDownloadSessionStateChanged(
         object? sender,
-        ZarzSessionStateChangedEventArgs eventArgs)
+        SessionStateChangedEventArgs eventArgs)
     {
         _ = PublishPublicDownloadSessionAsync(eventArgs);
         // The event fires only on usable <-> not-usable transitions. A transition back to
@@ -121,7 +121,7 @@ public sealed class DeezerConnectionStateNotifier : IHostedService
         }
     }
 
-    private async Task PublishPublicDownloadSessionAsync(ZarzSessionStateChangedEventArgs state)
+    private async Task PublishPublicDownloadSessionAsync(SessionStateChangedEventArgs state)
     {
         try
         {

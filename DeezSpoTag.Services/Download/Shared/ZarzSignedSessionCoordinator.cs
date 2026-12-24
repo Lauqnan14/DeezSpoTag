@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 
 namespace DeezSpoTag.Services.Download.Shared;
 
-public sealed class ZarzSignedSessionCoordinator
+public sealed class SignedSessionCoordinator
 {
     private static readonly TimeSpan PendingChallengeLifetime = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan SessionStageTimeout = TimeSpan.FromSeconds(30);
@@ -35,25 +35,25 @@ public sealed class ZarzSignedSessionCoordinator
     private const string PrePlanBaseUrl = "https://api.zarz.moe/v2";
     private const string Namespace = "zarz-v2";
 
-    private readonly ILogger<ZarzSignedSessionCoordinator> _logger;
+    private readonly ILogger<SignedSessionCoordinator> _logger;
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gatesLock = new();
     private readonly Dictionary<string, ScopeState> _states = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _statesLock = new();
 
-    public ZarzSignedSessionCoordinator(ILogger<ZarzSignedSessionCoordinator> logger)
+    public SignedSessionCoordinator(ILogger<SignedSessionCoordinator> logger)
         : this(logger, TimeProvider.System)
     {
     }
 
-    public ZarzSignedSessionCoordinator(ILogger<ZarzSignedSessionCoordinator> logger, TimeProvider clock)
+    public SignedSessionCoordinator(ILogger<SignedSessionCoordinator> logger, TimeProvider clock)
     {
         _logger = logger;
         _clock = clock;
     }
 
-    public event EventHandler<ZarzSessionStateChangedEventArgs>? StateChanged;
+    public event EventHandler<SessionStateChangedEventArgs>? StateChanged;
 
     private DateTimeOffset Now => _clock.GetUtcNow();
 
@@ -62,8 +62,8 @@ public sealed class ZarzSignedSessionCoordinator
         public object Sync { get; } = new();
         public long InvalidationVersion { get; set; }
         public string ScopeFingerprint { get; set; } = string.Empty;
-        public Task<ZarzSessionBootstrapResult>? Bootstrap { get; set; }
-        public Task<ZarzSignedSession>? Refresh { get; set; }
+        public Task<SessionBootstrapResult>? Bootstrap { get; set; }
+        public Task<SignedSession>? Refresh { get; set; }
         public Task? ExchangeSlot { get; set; }
         public ConcurrentDictionary<string, Task> Exchanges { get; } = new(StringComparer.OrdinalIgnoreCase);
         public string? CompletedGrantHash { get; set; }
@@ -87,7 +87,7 @@ public sealed class ZarzSignedSessionCoordinator
     /// Associates this client's immutable scope with the persisted provider session. Callers
     /// await this before any status, verification or signed-request entry point.
     /// </summary>
-    public async Task RegisterScopeAsync(ZarzSessionClientOptions options, CancellationToken cancellationToken)
+    public async Task RegisterScopeAsync(SessionClientOptions options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
         var provider = NormalizeProvider(options.Source);
@@ -159,14 +159,14 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private static string BuildScopeFingerprint(string provider, ZarzSessionClientOptions options)
+    private static string BuildScopeFingerprint(string provider, SessionClientOptions options)
     {
         var scope = string.Join('\n',
             provider,
             Namespace,
             NormalizeBaseUrl(options.BaseUrl),
             options.AppVersion.Trim(),
-            ZarzSignedSessionContract.Platform);
+            SignedSessionContract.Platform);
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             Encoding.UTF8.GetBytes(scope))).ToLowerInvariant();
     }
@@ -174,7 +174,7 @@ public sealed class ZarzSignedSessionCoordinator
     private static string NormalizeBaseUrl(string value)
         => value.Trim().TrimEnd('/').ToLowerInvariant();
 
-    private static bool IsUnchangedPrePlanIdentity(string provider, ZarzSessionClientOptions options)
+    private static bool IsUnchangedPrePlanIdentity(string provider, SessionClientOptions options)
         => PrePlanAppVersions.TryGetValue(provider, out var version)
             && string.Equals(version, options.AppVersion.Trim(), StringComparison.Ordinal)
             && string.Equals(PrePlanBaseUrl, NormalizeBaseUrl(options.BaseUrl), StringComparison.Ordinal);
@@ -198,7 +198,7 @@ public sealed class ZarzSignedSessionCoordinator
     }
 
     /// <summary>Current local session state. This never mints a ticket or probes the gateway.</summary>
-    public async Task<ZarzSessionStatus> GetStatusAsync(string provider, CancellationToken cancellationToken)
+    public async Task<SessionStatus> GetStatusAsync(string provider, CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
         var gate = GetGate(normalized);
@@ -216,7 +216,7 @@ public sealed class ZarzSignedSessionCoordinator
                         : "verified";
             var statusScopeMatches = session?.IsUsableAt(now) == true
                 && !IsScopeMismatch(normalized, session);
-            return new ZarzSessionStatus(
+            return new SessionStatus(
                 session?.IsUsableAt(now) == true, status, session?.ExpiresAt, now,
                 statusScopeMatches ? session!.DownloadEntitlementConfirmedAtUtc : null,
                 statusScopeMatches ? session!.GatewayConfirmedAtUtc : null);
@@ -259,7 +259,7 @@ public sealed class ZarzSignedSessionCoordinator
     /// fence still discards stale confirmations.
     /// </summary>
     public async Task ConfirmDownloadEntitlementAsync(
-        string provider, ZarzSignedSession requestSession, CancellationToken cancellationToken)
+        string provider, SignedSession requestSession, CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
         var gate = GetGate(normalized);
@@ -307,7 +307,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private bool IsScopeMismatch(string provider, ZarzSignedSession? record = null)
+    private bool IsScopeMismatch(string provider, SignedSession? record = null)
     {
         var state = GetState(provider);
         string registered;
@@ -324,7 +324,7 @@ public sealed class ZarzSignedSessionCoordinator
             && !string.Equals(record.ScopeFingerprint, registered, StringComparison.Ordinal);
     }
 
-    internal async Task<ZarzSignedSession?> ReadSessionAsync(string provider, CancellationToken cancellationToken)
+    internal async Task<SignedSession?> ReadSessionAsync(string provider, CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
         var gate = GetGate(normalized);
@@ -339,20 +339,20 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    public Task<ZarzSignedSession> EnsureSessionAsync(
+    public Task<SignedSession> EnsureSessionAsync(
         string provider,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
         => EnsureSessionAsync(provider, bootstrap, refresh: null, cancellationToken);
 
-    public async Task<ZarzSignedSession> EnsureSessionAsync(
+    public async Task<SignedSession> EnsureSessionAsync(
         string provider,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
-        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>>? refresh,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
+        Func<SignedSession, CancellationToken, Task<SignedSession>>? refresh,
         CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
-        ZarzSignedSession? observed;
+        SignedSession? observed;
         bool refreshDue;
         var gate = GetGate(normalized);
         await gate.WaitAsync(cancellationToken);
@@ -382,20 +382,20 @@ public sealed class ZarzSignedSessionCoordinator
             : await BootstrapFlightAsync(normalized, observed, bootstrap, cancellationToken);
     }
 
-    private async Task<ZarzSignedSession> RefreshFlightAsync(
+    private async Task<SignedSession> RefreshFlightAsync(
         string provider,
-        ZarzSignedSession observed,
-        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>> refresh,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        SignedSession observed,
+        Func<SignedSession, CancellationToken, Task<SignedSession>> refresh,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
         var state = GetState(provider);
-        Task<ZarzSignedSession> flight;
+        Task<SignedSession> flight;
         lock (state.Sync)
         {
             if (state.Refresh is null)
             {
-                var completion = new TaskCompletionSource<ZarzSignedSession>(
+                var completion = new TaskCompletionSource<SignedSession>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 flight = completion.Task;
                 state.Refresh = flight;
@@ -419,7 +419,7 @@ public sealed class ZarzSignedSessionCoordinator
             // reloaded persisted state; retry the owner's current session once via bootstrap.
             var gate = GetGate(provider);
             await gate.WaitAsync(cancellationToken);
-            ZarzSignedSession? latest;
+            SignedSession? latest;
             try
             {
                 latest = await LoadNoLockAsync(provider, cancellationToken);
@@ -442,7 +442,7 @@ public sealed class ZarzSignedSessionCoordinator
             // published concurrently is reused instead of bootstrapping again.
             var gate = GetGate(provider);
             await gate.WaitAsync(cancellationToken);
-            ZarzSignedSession? latest;
+            SignedSession? latest;
             try
             {
                 latest = await LoadNoLockAsync(provider, cancellationToken);
@@ -471,7 +471,7 @@ public sealed class ZarzSignedSessionCoordinator
             return false;
         }
 
-        var contract = FallbackFailureClassifier.GetZarzErrorContract(exception);
+        var contract = FallbackFailureClassifier.GetErrorContract(exception);
         if (contract is { Code: "SESSION_INVALID" or "VERIFY_REQUIRED" })
         {
             return true;
@@ -490,13 +490,13 @@ public sealed class ZarzSignedSessionCoordinator
 
     private async Task RunRefreshWorkerAsync(
         string provider,
-        ZarzSignedSession observed,
-        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>> refresh,
+        SignedSession observed,
+        Func<SignedSession, CancellationToken, Task<SignedSession>> refresh,
         long fence,
         string scope,
-        TaskCompletionSource<ZarzSignedSession> completion)
+        TaskCompletionSource<SignedSession> completion)
     {
-        ZarzSignedSession? refreshed = null;
+        SignedSession? refreshed = null;
         Exception? failure = null;
         try
         {
@@ -560,7 +560,7 @@ public sealed class ZarzSignedSessionCoordinator
                     LogSanitizer.OneLine(provider), "refresh", "failed_continuing_current_lease",
                     failure?.GetType().Name ?? "none",
                     failure is null ? null : FallbackFailureClassifier.GetHttpStatusCode(failure),
-                    failure is null ? null : FallbackFailureClassifier.GetZarzErrorContract(failure)?.Code);
+                    failure is null ? null : FallbackFailureClassifier.GetErrorContract(failure)?.Code);
                 completion.TrySetResult(latest.Copy());
                 return;
             }
@@ -588,19 +588,19 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private async Task<ZarzSignedSession> BootstrapFlightAsync(
+    private async Task<SignedSession> BootstrapFlightAsync(
         string provider,
-        ZarzSignedSession? observed,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        SignedSession? observed,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
         var state = GetState(provider);
-        Task<ZarzSessionBootstrapResult> flight;
+        Task<SessionBootstrapResult> flight;
         lock (state.Sync)
         {
             if (state.Bootstrap is null)
             {
-                var completion = new TaskCompletionSource<ZarzSessionBootstrapResult>(
+                var completion = new TaskCompletionSource<SessionBootstrapResult>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 flight = completion.Task;
                 state.Bootstrap = flight;
@@ -639,13 +639,13 @@ public sealed class ZarzSignedSessionCoordinator
 
     private async Task RunBootstrapWorkerAsync(
         string provider,
-        ZarzSignedSession? observed,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        SignedSession? observed,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
         long fence,
         string scope,
-        TaskCompletionSource<ZarzSessionBootstrapResult> completion)
+        TaskCompletionSource<SessionBootstrapResult> completion)
     {
-        ZarzSessionBootstrapResult? result = null;
+        SessionBootstrapResult? result = null;
         try
         {
             result = await RunBoundedAsync(
@@ -658,7 +658,7 @@ public sealed class ZarzSignedSessionCoordinator
                 "{Provider} signed-session stage={Stage} outcome={Outcome} failureType={FailureType} httpStatus={HttpStatus} code={Code}.",
                 LogSanitizer.OneLine(provider), "bootstrap", "failed", ex.GetType().Name,
                 FallbackFailureClassifier.GetHttpStatusCode(ex),
-                FallbackFailureClassifier.GetZarzErrorContract(ex)?.Code);
+                FallbackFailureClassifier.GetErrorContract(ex)?.Code);
             completion.TrySetException(ex);
         }
 
@@ -723,7 +723,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private void ClearBootstrapFlight(string provider, TaskCompletionSource<ZarzSessionBootstrapResult> completion)
+    private void ClearBootstrapFlight(string provider, TaskCompletionSource<SessionBootstrapResult> completion)
     {
         var state = GetState(provider);
         lock (state.Sync)
@@ -735,7 +735,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private bool Superseded(ScopeState state, long fence, string scope, ZarzSignedSession? latest)
+    private bool Superseded(ScopeState state, long fence, string scope, SignedSession? latest)
     {
         lock (state.Sync)
         {
@@ -778,12 +778,12 @@ public sealed class ZarzSignedSessionCoordinator
 
     public async Task<string?> BeginVerificationAsync(
         string provider,
-        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        Func<SignedSession?, CancellationToken, Task<SessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
         var gate = GetGate(normalized);
-        ZarzSignedSession? observed;
+        SignedSession? observed;
         await gate.WaitAsync(cancellationToken);
         try
         {
@@ -800,12 +800,12 @@ public sealed class ZarzSignedSessionCoordinator
 
         // Reuse the coalesced bootstrap flight so two verification requests mint one challenge.
         var state = GetState(normalized);
-        Task<ZarzSessionBootstrapResult> flight;
+        Task<SessionBootstrapResult> flight;
         lock (state.Sync)
         {
             if (state.Bootstrap is null)
             {
-                var completion = new TaskCompletionSource<ZarzSessionBootstrapResult>(
+                var completion = new TaskCompletionSource<SessionBootstrapResult>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 flight = completion.Task;
                 state.Bootstrap = flight;
@@ -839,14 +839,14 @@ public sealed class ZarzSignedSessionCoordinator
     public async Task CompleteVerificationAsync(
         string provider,
         string grant,
-        Func<ZarzSignedSession, string, CancellationToken, Task<ZarzSignedSession>> exchange,
+        Func<SignedSession, string, CancellationToken, Task<SignedSession>> exchange,
         CancellationToken cancellationToken)
     {
         var normalized = NormalizeProvider(provider);
-        var grantHash = ZarzSignedSessionContract.HashGrant(grant);
+        var grantHash = SignedSessionContract.HashGrant(grant);
         var state = GetState(normalized);
         var gate = GetGate(normalized);
-        ZarzSignedSession current;
+        SignedSession current;
         Task exchangeTask;
         await gate.WaitAsync(cancellationToken);
         try
@@ -893,10 +893,10 @@ public sealed class ZarzSignedSessionCoordinator
 
     private async Task RunExchangeWorkerAsync(
         string provider,
-        ZarzSignedSession current,
+        SignedSession current,
         string grant,
         string grantHash,
-        Func<ZarzSignedSession, string, CancellationToken, Task<ZarzSignedSession>> exchange,
+        Func<SignedSession, string, CancellationToken, Task<SignedSession>> exchange,
         long fence,
         string scope,
         TaskCompletionSource completion)
@@ -915,7 +915,7 @@ public sealed class ZarzSignedSessionCoordinator
                 await previous.WaitAsync(CancellationToken.None);
             }
 
-            ZarzSignedSession? exchanged = null;
+            SignedSession? exchanged = null;
             try
             {
                 exchanged = await RunBoundedAsync(
@@ -1007,9 +1007,9 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    public async Task<ZarzResponseDisposition> ProcessResponseAsync(
+    public async Task<ResponseDisposition> ProcessResponseAsync(
         string provider,
-        ZarzSignedSession requestSession,
+        SignedSession requestSession,
         HttpStatusCode statusCode,
         string responseBody,
         CancellationToken cancellationToken,
@@ -1017,9 +1017,9 @@ public sealed class ZarzSignedSessionCoordinator
     {
         var contract = ParseContract(responseBody);
         var disposition = Classify(statusCode, contract);
-        if (disposition is not (ZarzResponseDisposition.SessionInvalid
-            or ZarzResponseDisposition.VerificationRequired
-            or ZarzResponseDisposition.RequestAuthenticationInvalid))
+        if (disposition is not (ResponseDisposition.SessionInvalid
+            or ResponseDisposition.VerificationRequired
+            or ResponseDisposition.RequestAuthenticationInvalid))
         {
             return disposition;
         }
@@ -1032,7 +1032,7 @@ public sealed class ZarzSignedSessionCoordinator
             var current = await LoadNoLockAsync(normalized, cancellationToken);
             if (current is null || !SameGeneration(current, requestSession))
             {
-                return ZarzResponseDisposition.RetryWithCurrentSession;
+                return ResponseDisposition.RetryWithCurrentSession;
             }
 
             // Restored published behaviour (v0.1.30.1-pre): a request-authentication
@@ -1040,7 +1040,7 @@ public sealed class ZarzSignedSessionCoordinator
             // reporting it as-is and the next dispatch retries the same credentials (or a
             // concurrent replacement). Only SessionInvalid / VerificationRequired mutate
             // the stored session below.
-            if (disposition == ZarzResponseDisposition.RequestAuthenticationInvalid)
+            if (disposition == ResponseDisposition.RequestAuthenticationInvalid)
             {
                 return disposition;
             }
@@ -1053,7 +1053,7 @@ public sealed class ZarzSignedSessionCoordinator
             }
 
             var previous = current.Copy();
-            if (disposition == ZarzResponseDisposition.SessionInvalid)
+            if (disposition == ResponseDisposition.SessionInvalid)
             {
                 current.SessionId = string.Empty;
                 current.SessionSecret = string.Empty;
@@ -1068,7 +1068,7 @@ public sealed class ZarzSignedSessionCoordinator
             else
             {
                 current.BlockedGeneration = current.Generation;
-                current.BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification;
+                current.BlockedReason = SignedSessionContract.BlockedReasonVerification;
                 current.DownloadEntitlementConfirmedAtUtc = null;
             }
             current.InvalidationVersion = state.InvalidationVersion;
@@ -1096,38 +1096,38 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    internal static ZarzResponseDisposition Classify(HttpStatusCode statusCode, ZarzErrorContract contract)
+    internal static ResponseDisposition Classify(HttpStatusCode statusCode, ErrorContract contract)
     {
         if (contract.Origin != "gateway")
         {
-            return ZarzResponseDisposition.None;
+            return ResponseDisposition.None;
         }
 
         if (statusCode == HttpStatusCode.Unauthorized
             && contract.Code == "SESSION_INVALID"
             && contract.Action == "bootstrap_session")
         {
-            return ZarzResponseDisposition.SessionInvalid;
+            return ResponseDisposition.SessionInvalid;
         }
 
         if (statusCode == HttpStatusCode.PreconditionRequired
             && contract.Code == "VERIFY_REQUIRED"
             && contract.Action == "verify")
         {
-            return ZarzResponseDisposition.VerificationRequired;
+            return ResponseDisposition.VerificationRequired;
         }
 
         if (statusCode == HttpStatusCode.Forbidden
             && contract.Code == "REQUEST_AUTH_INVALID"
             && string.IsNullOrWhiteSpace(contract.Action))
         {
-            return ZarzResponseDisposition.RequestAuthenticationInvalid;
+            return ResponseDisposition.RequestAuthenticationInvalid;
         }
 
-        return ZarzResponseDisposition.None;
+        return ResponseDisposition.None;
     }
 
-    internal static ZarzErrorContract ParseContract(string responseBody)
+    internal static ErrorContract ParseContract(string responseBody)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -1136,7 +1136,7 @@ public sealed class ZarzSignedSessionCoordinator
 
         try
         {
-            var parsed = JsonSerializer.Deserialize<ZarzErrorContract>(responseBody, JsonOptions) ?? new();
+            var parsed = JsonSerializer.Deserialize<ErrorContract>(responseBody, JsonOptions) ?? new();
             parsed.Code = (parsed.Code ?? string.Empty).Trim().ToUpperInvariant();
             parsed.Origin = (parsed.Origin ?? string.Empty).Trim().ToLowerInvariant();
             parsed.Action = (parsed.Action ?? string.Empty).Trim().ToLowerInvariant();
@@ -1149,7 +1149,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private async Task<ZarzSignedSession?> LoadNoLockAsync(string provider, CancellationToken cancellationToken)
+    private async Task<SignedSession?> LoadNoLockAsync(string provider, CancellationToken cancellationToken)
     {
         var path = ResolvePath(provider);
         if (!File.Exists(path))
@@ -1160,7 +1160,7 @@ public sealed class ZarzSignedSessionCoordinator
         try
         {
             var json = await File.ReadAllTextAsync(path, cancellationToken);
-            var record = JsonSerializer.Deserialize<ZarzSignedSession>(json, JsonOptions);
+            var record = JsonSerializer.Deserialize<SignedSession>(json, JsonOptions);
             if (record is not null && string.IsNullOrWhiteSpace(record.InstallId))
             {
                 using var document = JsonDocument.Parse(json);
@@ -1183,7 +1183,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            _logger.LogWarning(ex, "Failed to load {Provider} Zarz signed session.", LogSanitizer.OneLine(provider));
+            _logger.LogWarning(ex, "Failed to load {Provider}  signed session.", LogSanitizer.OneLine(provider));
             return null;
         }
     }
@@ -1210,8 +1210,8 @@ public sealed class ZarzSignedSessionCoordinator
 
     private async Task SaveAndPublishNoLockAsync(
         string provider,
-        ZarzSignedSession? previous,
-        ZarzSignedSession current,
+        SignedSession? previous,
+        SignedSession current,
         CancellationToken cancellationToken)
     {
         var path = ResolvePath(provider);
@@ -1236,7 +1236,7 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    private ZarzSignedSession NormalizeReplacement(ZarzSignedSession? current, ZarzSignedSession replacement)
+    private SignedSession NormalizeReplacement(SignedSession? current, SignedSession replacement)
     {
         replacement.DownloadEntitlementConfirmedAtUtc = null;
         replacement.InstallId = string.IsNullOrWhiteSpace(replacement.InstallId)
@@ -1266,7 +1266,7 @@ public sealed class ZarzSignedSessionCoordinator
         return replacement;
     }
 
-    private void ApplyChallenge(ZarzSignedSession session, string? verificationUrl)
+    private void ApplyChallenge(SignedSession session, string? verificationUrl)
     {
         if (string.IsNullOrWhiteSpace(verificationUrl))
         {
@@ -1278,7 +1278,7 @@ public sealed class ZarzSignedSessionCoordinator
         session.ChallengeCreatedAtUtc = Now;
     }
 
-    private bool HasFreshChallenge(ZarzSignedSession? session)
+    private bool HasFreshChallenge(SignedSession? session)
         => session is not null
            && !string.IsNullOrWhiteSpace(session.VerificationUrl)
            && session.ChallengeCreatedAtUtc.HasValue
@@ -1308,7 +1308,7 @@ public sealed class ZarzSignedSessionCoordinator
             "qobuz" => "qobuz",
             "tidal" => "tidal",
             "deezer" => "deezer",
-            _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported Zarz session provider.")
+            _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported  session provider.")
         };
 
     private static string DisplayName(string provider)
@@ -1323,16 +1323,16 @@ public sealed class ZarzSignedSessionCoordinator
     private static InvalidOperationException VerificationRequired(string provider)
         => new($"{DisplayName(provider)} public download verification is required.");
 
-    private static bool SameGeneration(ZarzSignedSession left, ZarzSignedSession right)
+    private static bool SameGeneration(SignedSession left, SignedSession right)
         => left.Generation == right.Generation && SameCredentials(left, right);
 
-    private static bool SameCredentials(ZarzSignedSession? left, ZarzSignedSession? right)
+    private static bool SameCredentials(SignedSession? left, SignedSession? right)
         => left is not null && right is not null
            && string.Equals(left.SessionId, right.SessionId, StringComparison.Ordinal)
            && string.Equals(left.SessionSecret, right.SessionSecret, StringComparison.Ordinal);
 }
 
-public sealed class ZarzSignedSession
+public sealed class SignedSession
 {
     [JsonPropertyName("install_id")]
     public string InstallId { get; set; } = string.Empty;
@@ -1414,14 +1414,14 @@ public sealed class ZarzSignedSession
         => IsUsableAt(utcNow)
            && ExpiresAt.HasValue
            && ExpiresAt.Value > utcNow
-           && ExpiresAt.Value - utcNow <= ZarzSignedSessionContract.RefreshSkew;
+           && ExpiresAt.Value - utcNow <= SignedSessionContract.RefreshSkew;
 
-    public ZarzSignedSession Copy() => (ZarzSignedSession)MemberwiseClone();
+    public SignedSession Copy() => (SignedSession)MemberwiseClone();
 }
 
-public sealed record ZarzSessionBootstrapResult(ZarzSignedSession Session, string? VerificationUrl);
+public sealed record SessionBootstrapResult(SignedSession Session, string? VerificationUrl);
 
-public sealed record ZarzSessionStatus(
+public sealed record SessionStatus(
     bool Authenticated,
     string Status,
     DateTimeOffset? ExpiresAtUtc,
@@ -1429,11 +1429,11 @@ public sealed record ZarzSessionStatus(
     DateTimeOffset? DownloadEntitlementConfirmedAtUtc = null,
     DateTimeOffset? GatewayConfirmedAtUtc = null);
 
-public sealed record ZarzSessionStateChangedEventArgs(string Provider, bool IsUsable, bool VerificationRequired);
+public sealed record SessionStateChangedEventArgs(string Provider, bool IsUsable, bool VerificationRequired);
 
-public sealed class ZarzSessionRateLimitException : InvalidOperationException
+public sealed class SessionRateLimitException : InvalidOperationException
 {
-    public ZarzSessionRateLimitException(string message, int? retryAfterSeconds = null)
+    public SessionRateLimitException(string message, int? retryAfterSeconds = null)
         : base(message)
     {
         RetryAfterSeconds = retryAfterSeconds;
@@ -1441,7 +1441,7 @@ public sealed class ZarzSessionRateLimitException : InvalidOperationException
 
     public int? RetryAfterSeconds { get; }
 
-    public static ZarzSessionRateLimitException? TryCreate(
+    public static SessionRateLimitException? TryCreate(
         string operation,
         HttpStatusCode statusCode,
         string responseBody,
@@ -1452,16 +1452,16 @@ public sealed class ZarzSessionRateLimitException : InvalidOperationException
             return null;
         }
 
-        var retryAfter = ZarzSignedSessionContract.ReadRetryAfterSeconds(response, responseBody);
+        var retryAfter = SignedSessionContract.ReadRetryAfterSeconds(response, responseBody);
         var suffix = retryAfter.HasValue ? $" Retry after {retryAfter.Value} seconds." : string.Empty;
         return new($"{operation} is temporarily rate limited.{suffix}", retryAfter);
     }
 }
 
 /// <summary>
-/// Shared SpotiFLAC-compatible signed-session request contract (Zarz gateway).
+/// Shared SpotiFLAC-compatible signed-session request contract ( gateway).
 /// </summary>
-public static class ZarzSignedSessionContract
+public static class SignedSessionContract
 {
     public const string Platform = "extension";
     public const string SchemeLabel = "ZARZ-HMAC-V1";
@@ -1617,7 +1617,7 @@ public static class ZarzSignedSessionContract
             && (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout
                 || (int)response.StatusCode >= 500);
         var mode = legacyTransient ? "new_ticket" : contract?.RetryMode?.Trim().ToLowerInvariant();
-        var sameOperation = ZarzSessionClient.IsProviderRetry(response.StatusCode, contract ?? new ZarzErrorContract());
+        var sameOperation = SessionClient.IsProviderRetry(response.StatusCode, contract ?? new ErrorContract());
         if (attempt >= MaxTicketedDownloadAttempts - 1
             || (!legacyTransient && contract?.Retryable != true)
             || sameOperation
@@ -1635,9 +1635,9 @@ public static class ZarzSignedSessionContract
         if (delay >= resolutionBudget - elapsed.Elapsed)
         {
             var timeout = new TimeoutException("Provider retry exceeds the remaining stream resolution budget.");
-            var retryContract = contract ?? new ZarzErrorContract();
+            var retryContract = contract ?? new ErrorContract();
             retryContract.RetryAfterSeconds = Math.Max(retryContract.RetryAfterSeconds, advertisedSeconds);
-            timeout.Data["ZarzErrorContract"] = retryContract;
+            timeout.Data["ErrorContract"] = retryContract;
             timeout.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] =
                 clock.GetUtcNow().AddSeconds(Math.Max(advertisedSeconds, delay.TotalSeconds));
             throw timeout;
@@ -1646,7 +1646,7 @@ public static class ZarzSignedSessionContract
         return new TicketedRetry(mode!, delay);
     }
 
-    private static (ZarzErrorContract? Contract, bool HasContract) TryParseTicketedErrorContract(string body)
+    private static (ErrorContract? Contract, bool HasContract) TryParseTicketedErrorContract(string body)
     {
         try
         {
@@ -1659,7 +1659,7 @@ public static class ZarzSignedSessionContract
             var hasContract = document.RootElement.TryGetProperty("retryable", out _)
                 || document.RootElement.TryGetProperty("retry_mode", out _)
                 || document.RootElement.TryGetProperty("code", out _);
-            return (ZarzSignedSessionCoordinator.ParseContract(body), hasContract);
+            return (SignedSessionCoordinator.ParseContract(body), hasContract);
         }
         catch (JsonException)
         {
@@ -1763,7 +1763,7 @@ public static class ZarzSignedSessionContract
     }
 
     /// <summary>
-    /// Dispatch eligibility for the three public Zarz routes. Diagnostic health is deliberately
+    /// Dispatch eligibility for the three public  routes. Diagnostic health is deliberately
     /// not an argument: an uncertain probe is not proof that a valid session cannot be used.
     /// </summary>
     public static bool IsPublicRouteEligible(
@@ -1777,13 +1777,13 @@ public static class ZarzSignedSessionContract
            && (!retryAtUtc.HasValue || retryAtUtc.Value <= utcNow);
 
     /// <summary>
-    /// One classification decision for all three Zarz providers. A null HealthCategory means the
+    /// One classification decision for all three  providers. A null HealthCategory means the
     /// operation must not mutate provider health at all; it is never a provider success verdict.
     /// </summary>
-    public static ZarzProviderFailure ClassifyProviderFailure(Exception exception, DateTimeOffset utcNow)
+    public static ProviderFailure ClassifyProviderFailure(Exception exception, DateTimeOffset utcNow)
     {
         ArgumentNullException.ThrowIfNull(exception);
-        var contract = FallbackFailureClassifier.GetZarzErrorContract(exception);
+        var contract = FallbackFailureClassifier.GetErrorContract(exception);
         var status = FallbackFailureClassifier.GetHttpStatusCode(exception);
         var retryAt = FallbackFailureClassifier.GetRetryAfterUtc(exception);
         var message = exception.Message;
@@ -1829,7 +1829,7 @@ public static class ZarzSignedSessionContract
     }
 
     private static bool IsTerminalRecordingEvidence(
-        int? status, ZarzErrorContract? contract, string message)
+        int? status, ErrorContract? contract, string message)
     {
         if (contract is null && status != 404)
         {
@@ -1950,7 +1950,7 @@ public static class ZarzSignedSessionContract
                 continue;
             }
 
-            var rateLimit = ZarzSessionRateLimitException.TryCreate(
+            var rateLimit = SessionRateLimitException.TryCreate(
                 "session exchange",
                 response.StatusCode,
                 lastBody,
@@ -1969,7 +1969,7 @@ public static class ZarzSignedSessionContract
     }
 }
 
-public enum ZarzResponseDisposition
+public enum ResponseDisposition
 {
     None,
     SessionInvalid,
@@ -1978,13 +1978,13 @@ public enum ZarzResponseDisposition
     RetryWithCurrentSession
 }
 
-public sealed record ZarzProviderFailure(
+public sealed record ProviderFailure(
     string FailureClass,
     string? HealthCategory,
     DateTimeOffset? RetryAtUtc,
     bool RequiresVerification);
 
-public sealed class ZarzErrorContract
+public sealed class ErrorContract
 {
     [JsonPropertyName("code")]
     public string Code { get; set; } = string.Empty;

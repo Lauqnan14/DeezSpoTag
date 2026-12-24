@@ -208,18 +208,18 @@ public sealed class AcquisitionAttributionRegressionTest
 
             // The exception comes from the production Amazon acquisition path under a
             // controlled HTTP response: generic 404, no provider absence contract.
-            var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            var sessions = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
             // Production entry points register the scope first; the seeded session must
             // carry the same fingerprint the downloader's client will present.
-            await sessions.RegisterScopeAsync(new ZarzSessionClientOptions(
+            await sessions.RegisterScopeAsync(new SessionClientOptions(
                 "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
-                new ZarzSessionBootstrapResult(
-                    new ZarzSignedSession
+                new SessionBootstrapResult(
+                    new SignedSession
                     {
                         InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret",
                         ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
@@ -315,18 +315,18 @@ public sealed class AcquisitionAttributionRegressionTest
                 Assert.True(process.ExitCode == 0, await errors);
             }
             var audio = await System.IO.File.ReadAllBytesAsync(fixture);
-            var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            var sessions = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
             // Production entry points register the scope first; the seeded session must
             // carry the same fingerprint the downloader's client will present.
-            await sessions.RegisterScopeAsync(new ZarzSessionClientOptions(
+            await sessions.RegisterScopeAsync(new SessionClientOptions(
                 "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
-                new ZarzSessionBootstrapResult(
-                    new ZarzSignedSession
+                new SessionBootstrapResult(
+                    new SignedSession
                     {
                         InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret",
                         ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)

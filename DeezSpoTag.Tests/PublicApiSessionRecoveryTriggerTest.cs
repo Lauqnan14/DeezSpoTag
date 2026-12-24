@@ -74,7 +74,7 @@ public sealed class PublicApiSessionRecoveryTriggerTest : IDisposable
         initial.VerificationRetryInitialSweepCompleted = true;
         settings.SaveSettings(initial);
         var store = new PublicApiSessionVerificationStore(settings);
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         var verification = new VerificationRetryService(
             repository, store, settings, new NullActivityLogWriter(),
             NullLogger<VerificationRetryService>.Instance);
@@ -222,9 +222,9 @@ public sealed class PublicApiSessionRecoveryTriggerTest : IDisposable
     }
 
     private static void InvokeStateChanged(
-        ZarzSignedSessionCoordinator coordinator,
+        SignedSessionCoordinator coordinator,
         DeezerConnectionStateNotifier notifier,
-        ZarzSessionStateChangedEventArgs args)
+        SessionStateChangedEventArgs args)
     {
         var handler = typeof(DeezerConnectionStateNotifier)
             .GetMethod("HandlePublicDownloadSessionStateChanged", BindingFlags.NonPublic | BindingFlags.Instance);
@@ -236,7 +236,7 @@ public sealed class PublicApiSessionRecoveryTriggerTest : IDisposable
     {
         var path = Path.Join(_root, provider, "zarz-signed-session.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new ZarzSignedSession
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new SignedSession
         {
             InstallId = "install-fixture",
             SessionId = "session-fixture",

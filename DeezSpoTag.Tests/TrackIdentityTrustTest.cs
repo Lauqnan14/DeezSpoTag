@@ -1387,7 +1387,7 @@ public sealed class TrackIdentityTrustTest
                 NullLogger<TidalDownloadService>.Instance,
                 new TidalApiProviderSource(new EmptyTidalProviderRegistry()),
                 new UnauthenticatedTidalAccessTokenProvider(),
-                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+                new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
                 new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
                     new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(_tidalHandler))
                     {

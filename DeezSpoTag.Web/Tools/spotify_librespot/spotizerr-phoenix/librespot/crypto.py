@@ -2,7 +2,7 @@ from __future__ import annotations
 from Cryptodome import Random
 from librespot import util
 import io
-import re
+***REMOVED***
 import struct
 import typing
 

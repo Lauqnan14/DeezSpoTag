@@ -94,7 +94,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
     }
 
     [Fact]
-    public void VerificationButtons_RenderInTheZarzRowWithVerifyFirstThenTheSharedVerifyAllControl()
+    public void VerificationButtons_RenderInTheRowWithVerifyFirstThenTheSharedVerifyAllControl()
     {
         var login = ReadSource("DeezSpoTag.Web/Views/Login/Index.cshtml");
         var rowFactory = ExtractBetween(
@@ -115,7 +115,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
 
         // The shared control is an addition beside the per-platform one, not a replacement for it: it is
         // appended after Verify, shares Verify's exact class list so the two read as the same action at two
-        // scopes, and stays inside the same unverified Zarz-only gate.
+        // scopes, and stays inside the same unverified -only gate.
         Assert.Contains("verifyAll.textContent = '(Verify all)';", rowFactory, StringComparison.Ordinal);
         Assert.Contains("verifyAll.dataset.publicApiProviderVerifyAll = config.platformId;", rowFactory, StringComparison.Ordinal);
         Assert.Equal(

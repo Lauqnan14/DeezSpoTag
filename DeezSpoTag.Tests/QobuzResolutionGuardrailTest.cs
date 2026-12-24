@@ -169,7 +169,7 @@ public sealed class QobuzResolutionGuardrailTest
         Assert.Contains("if (publicTrack != null && HasTidalAtmosMode(publicTrack))", tidalSource, StringComparison.Ordinal);
         Assert.DoesNotContain("allTracks.AddRange(result.Where(HasTidalAtmosMode))", tidalSource, StringComparison.Ordinal);
         Assert.DoesNotContain("return null;\n                }\n            }\n\n            var trackInfo = await SearchAtmosTrackByMetadataWithIsrcAsync", tidalSource, StringComparison.Ordinal);
-        // The authenticated personal manifest path was removed when the public Zarz route became
+        // The authenticated personal manifest path was removed when the public  route became
         // the authoritative acquisition route for these downloads: personal credentials may
         // assist lookup but must not preempt public acquisition. The preview-asset refusal
         // still guards the surviving route through the provider adapter.
@@ -177,7 +177,7 @@ public sealed class QobuzResolutionGuardrailTest
         Assert.DoesNotContain("HasAuthenticatedSessionAsync", tidalSource, StringComparison.Ordinal);
         Assert.Contains("BodyContainsPreviewAsset", tidalSource, StringComparison.Ordinal);
         var providerAdapter = ReadSource("DeezSpoTag.Services/Download/Tidal/TidalPublicDownloadProviderAdapter.cs");
-        Assert.Contains("Tidal Zarz provider returned a preview asset", providerAdapter, StringComparison.Ordinal);
+        Assert.Contains("Tidal  provider returned a preview asset", providerAdapter, StringComparison.Ordinal);
 
         Assert.Contains("ResolveAtmosTrackAsync", amazonSource, StringComparison.Ordinal);
         Assert.Contains("candidate.HasAtmos && IsAcceptedResolvedTrack", amazonSource, StringComparison.Ordinal);

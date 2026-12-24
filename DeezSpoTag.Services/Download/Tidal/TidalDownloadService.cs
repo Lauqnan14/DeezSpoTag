@@ -42,7 +42,7 @@ public sealed class TidalDownloadService
     ///     Tidal's own source id, taken from the canonical definition rather than spelled out.
     /// </summary>
     /// <remarks>
-    ///     Every call below hands this to the shared Zarz session coordinator, which keys its
+    ///     Every call below hands this to the shared  session coordinator, which keys its
     ///     session record and its verification grant by source id. A copy of this literal that
     ///     drifted would store the session under a key nothing reads back, and every request would
     ///     look like it had no session.
@@ -56,21 +56,21 @@ public sealed class TidalDownloadService
     private const int MaxConcurrentProviderResolutions = 2;
     private const int MaxConcurrentSegmentDownloads = 4;
     private const int MaxProviderStageAttempts = 4;
-    private const string ZarzSignedDownloadPath = "/dl/tid";
-    private const string ZarzTicketsPath = "/tickets";
-    private const string ZarzBootstrapPath = "/bootstrap";
-    private const string ZarzChallengePath = "/challenge";
-    private const string ZarzExchangePath = "/session/exchange";
-    private const string ZarzAppVersion = "tidal-web@1.2.5";
-    private const string ZarzPlatform = ZarzSignedSessionContract.Platform;
-    private const string ZarzSchemeLabel = ZarzSignedSessionContract.SchemeLabel;
-    private const string ZarzRefreshPath = ZarzSignedSessionContract.RefreshPath;
-    private const int ZarzTimeWindowSeconds = ZarzSignedSessionContract.TimeWindowSeconds;
+    private const string SignedDownloadPath = "/dl/tid";
+    private const string TicketsPath = "/tickets";
+    private const string BootstrapPath = "/bootstrap";
+    private const string ChallengePath = "/challenge";
+    private const string ExchangePath = "/session/exchange";
+    private const string AppVersion = "tidal-web@1.2.5";
+    private const string Platform = SignedSessionContract.Platform;
+    private const string SchemeLabel = SignedSessionContract.SchemeLabel;
+    private const string RefreshPath = SignedSessionContract.RefreshPath;
+    private const int TimeWindowSeconds = SignedSessionContract.TimeWindowSeconds;
     private const string RetainedAudioSuffix = ".m4a.tmp";
     private const string RetainedIdentitySuffix = ".identity";
     private const string DolbyAtmosQuality = "DOLBY_ATMOS";
     private const string JsonContentType = "application/json";
-    private static readonly Uri ZarzSignedBaseUri = new(new Uri(TidalPublicProviderDefaults.Endpoints[0]), "..");
+    private static readonly Uri SignedBaseUri = new(new Uri(TidalPublicProviderDefaults.Endpoints[0]), "..");
     private static readonly string[] FallbackCatalogMarkets = ["ZA", "GB", "FR"];
     private static readonly string[] PlaylistLineSeparators = { "\r\n", "\n" };
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
@@ -93,8 +93,8 @@ public sealed class TidalDownloadService
     private readonly TidalApiProviderSource _providerSource;
     private readonly ITidalAccessTokenProvider _accessTokenProvider;
     private readonly TidalPublicDownloadProviderAdapterRegistry _publicProviderAdapters;
-    private readonly ZarzSignedSessionCoordinator _zarzSessions;
-    private readonly ZarzSessionClient _zarz;
+    private readonly SignedSessionCoordinator _zarzSessions;
+    private readonly SessionClient _zarz;
     private readonly DeezSpoTag.Integrations.Tidal.TidalCatalogClient? _catalogClient;
 
     public sealed record TidalResolvedTrack(
@@ -138,9 +138,9 @@ public sealed class TidalDownloadService
         ILogger<TidalDownloadService> logger,
         TidalApiProviderSource providerSource,
         ITidalAccessTokenProvider accessTokenProvider,
-        ZarzSignedSessionCoordinator zarzSessions,
+        SignedSessionCoordinator zarzSessions,
         DeezSpoTag.Integrations.Tidal.TidalCatalogClient? catalogClient = null,
-        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
+        Func<SessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _providerSource = providerSource;
@@ -148,22 +148,22 @@ public sealed class TidalDownloadService
         _zarzSessions = zarzSessions;
         _catalogClient = catalogClient;
         _publicProviderAdapters = new TidalPublicDownloadProviderAdapterRegistry(
-            [new ZarzTidalPublicDownloadProviderAdapter(
-                (payload, trackId, token) => SendZarzDownloadJsonAsync(payload, trackId, token),
+            [new TidalPublicDownloadProviderAdapter(
+                (payload, trackId, token) => SendDownloadJsonAsync(payload, trackId, token),
                 FetchProviderTextWithRetryAsync,
                 RefreshPublicDownloadSessionIfDueAsync)]);
         _client = new HttpClient
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
-        _zarz = new ZarzSessionClient(
-            new ZarzSessionClientOptions(
-                TidalSource, "Tidal", ZarzAppVersion, ZarzSignedBaseUri.ToString().TrimEnd('/'),
-                ZarzSignedDownloadPath, "tid",
-                ZarzSignedSessionContract.BuildBootstrapQuery,
-                ZarzSignedSessionContract.ResolveVerificationUrl,
-                ZarzSignedSessionContract.ExchangeGrantAsync,
-                ZarzSignedSessionContract.RefreshPath),
+        _zarz = new SessionClient(
+            new SessionClientOptions(
+                TidalSource, "Tidal", AppVersion, SignedBaseUri.ToString().TrimEnd('/'),
+                SignedDownloadPath, "tid",
+                SignedSessionContract.BuildBootstrapQuery,
+                SignedSessionContract.ResolveVerificationUrl,
+                SignedSessionContract.ExchangeGrantAsync,
+                SignedSessionContract.RefreshPath),
             () => _client,
             _zarzSessions, zarzOptionsResolver,
             (stage, elapsedMs, succeeded) => _logger.LogInformation(
@@ -2074,31 +2074,31 @@ public sealed class TidalDownloadService
         }
     }
 
-    private async Task<string> SendZarzDownloadJsonAsync<TPayload>(
+    private async Task<string> SendDownloadJsonAsync<TPayload>(
         TPayload payload,
         long trackId,
         CancellationToken cancellationToken)
     {
         var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(payload, SerializerOptions);
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
-            token => RequestZarzTicketAsync(trackId, token),
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
+            token => RequestTicketAsync(trackId, token),
             (ticket, token) => _zarz.SendSignedRequestAsync(
-                HttpMethod.Post, ZarzSignedDownloadPath, bodyBytes,
+                HttpMethod.Post, SignedDownloadPath, bodyBytes,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             var failure = new HttpRequestException(
-                BuildZarzHttpFailureMessage("Tidal Zarz provider", response, body), null, response.StatusCode);
+                BuildHttpFailureMessage("Tidal  provider", response, body), null, response.StatusCode);
             DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
             throw failure;
         }
-        if (string.IsNullOrWhiteSpace(body)) throw new InvalidDataException("Tidal Zarz provider returned an empty response.");
+        if (string.IsNullOrWhiteSpace(body)) throw new InvalidDataException("Tidal  provider returned an empty response.");
         return body;
     }
 
-    private Task<string> RequestZarzTicketAsync(long trackId, CancellationToken cancellationToken)
+    private Task<string> RequestTicketAsync(long trackId, CancellationToken cancellationToken)
         => _zarz.RequestTicketAsync(trackId.ToString(CultureInfo.InvariantCulture), cancellationToken);
 
     private static async Task<string> ExecuteProviderJsonStageWithRetryAsync(
@@ -2122,7 +2122,7 @@ public sealed class TidalDownloadService
                 Exception failure = response.IsSuccessStatusCode
                     ? new InvalidDataException($"{stage} returned an empty response.")
                     : new HttpRequestException(
-                        BuildZarzHttpFailureMessage(stage, response, body),
+                        BuildHttpFailureMessage(stage, response, body),
                         null,
                         response.StatusCode);
                 DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
@@ -2162,7 +2162,7 @@ public sealed class TidalDownloadService
             cancellationToken);
     }
 
-    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+    public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
         => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
@@ -3296,7 +3296,7 @@ public sealed class TidalDownloadService
             {
                 stopwatch.Stop();
                 lastFailure = ex;
-                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
+                var decision = SignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
                 FallbackFailureClassifier.AttachProviderRetryAfterUtc(ex, decision.RetryAtUtc);
                 if (decision.HealthCategory is not null)
                 {
@@ -3350,7 +3350,7 @@ public sealed class TidalDownloadService
             {
                 probeStopwatch.Stop();
                 probeFailure ??= ex;
-                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
+                var decision = SignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
                 FallbackFailureClassifier.AttachProviderRetryAfterUtc(ex, decision.RetryAtUtc);
                 if (decision.HealthCategory is not null)
                 {
@@ -3364,7 +3364,7 @@ public sealed class TidalDownloadService
                     DeezSpoTag.Core.Security.LogSanitizer.OneLine(candidate.DisplayName),
                     ex.GetType().Name,
                     DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetHttpStatusCode(ex),
-                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(ex)?.Code);
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetErrorContract(ex)?.Code);
             }
         }
         return (availableProviders, probeFailure);
@@ -3736,7 +3736,7 @@ public sealed class TidalDownloadService
     private static bool IsProviderCoolingDown(TidalPublicProvider provider)
         => provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
 
-    private static string BuildZarzHttpFailureMessage(string providerName, HttpResponseMessage response, string body)
+    private static string BuildHttpFailureMessage(string providerName, HttpResponseMessage response, string body)
     {
         var status = (int)response.StatusCode;
         var retryAfter = response.Headers.RetryAfter?.Delta?.TotalSeconds;
@@ -3782,7 +3782,7 @@ public sealed class TidalDownloadService
         }
     }
 
-    internal static bool TryExtractZarzAtmosManifestUri(string body, out string manifestUri)
+    internal static bool TryExtractAtmosManifestUri(string body, out string manifestUri)
     {
         manifestUri = string.Empty;
         if (string.IsNullOrWhiteSpace(body))
@@ -4078,7 +4078,7 @@ public sealed class TidalDownloadService
         Atmos = 5
     }
 
-    private sealed class ZarzBootstrapResponse
+    private sealed class BootstrapResponse
     {
         [JsonPropertyName("session_id")]
         public string? SessionId { get; set; }
@@ -4099,7 +4099,7 @@ public sealed class TidalDownloadService
         public string? ChallengeId { get; set; }
     }
 
-    private sealed class ZarzTicketResponse
+    private sealed class TicketResponse
     {
         [JsonPropertyName("ticket_id")]
         public string? TicketId { get; set; }

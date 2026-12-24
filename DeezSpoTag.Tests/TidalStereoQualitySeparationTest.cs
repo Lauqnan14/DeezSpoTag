@@ -682,15 +682,15 @@ public sealed class TidalStereoQualitySeparationTest
 
     private static async Task<TidalDownloadService> CreateSignedDownloadServiceAsync(HttpClient http, ITidalAccessTokenProvider authentication)
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
-        await coordinator.RegisterScopeAsync(new ZarzSessionClientOptions(
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
+        await coordinator.RegisterScopeAsync(new SessionClientOptions(
             "tidal", "Tidal", "tidal-web@1.2.5", "https://api.zarz.moe/v2", "/dl/tid", "tid",
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
-        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
-            new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath), CancellationToken.None);
+        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(new SessionBootstrapResult(
+            new SignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
         var registry = new EmptyTidalPublicProviderRegistry { Providers = [new TidalPublicProvider(
             "fixture-" + Guid.NewGuid().ToString("N"), "zarz", "zarz", "https://api.zarz.moe/v2/dl/tid", null, null, true, "online", null, null, null, null, null, null,
             true, new TidalPublicProviderCapabilities(false, true, true, true, true))] };
@@ -946,7 +946,7 @@ public sealed class TidalStereoQualitySeparationTest
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { CountryCode = country },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, new HttpClient(handler, false));
         return service;
     }
@@ -1086,7 +1086,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, new HttpClient(nativeHandler, false));
@@ -1122,7 +1122,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, new HttpClient(new StubHttpMessageHandler(_ =>
@@ -1182,7 +1182,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var result = await service.ResolveTrackUrlForQualityAsync(
             new TidalTrackUrlResolutionRequest(null, "Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS"),
@@ -1202,7 +1202,7 @@ public sealed class TidalStereoQualitySeparationTest
         var tokens = new UnauthenticatedTidalAccessTokenProvider { CountryCode = configured };
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), tokens,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var method = typeof(TidalDownloadService).GetMethod("SearchTracksViaPublicApiAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         await (Task)method.Invoke(service, new object[] { "Song Artist", 25, CancellationToken.None })!;
@@ -1218,7 +1218,7 @@ public sealed class TidalStereoQualitySeparationTest
         var tokens = new UnauthenticatedTidalAccessTokenProvider();
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), tokens,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         Assert.Equal("US Song", (await service.ResolveTrackMetadataAsync("812345678901", CancellationToken.None))?.Title);
         tokens.CountryCode = "ZA";
@@ -1249,7 +1249,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var task = service.ResolveTrackUrlForQualityAsync(
             new TidalTrackUrlResolutionRequest("157768510", "Song", "Artist", "Album",
@@ -1277,7 +1277,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
 
         // The saved track validates as this recording but cannot satisfy Hi-Res: the
@@ -1298,7 +1298,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
 
         // Unique track ID: the by-ID metadata cache is process-wide.
@@ -1318,7 +1318,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var tidalService = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(tidalService, client);
         var search = new EngineFallbackSearchService(null!,
             NullLogger<EngineFallbackSearchService>.Instance, tidalDownloadService: tidalService);
@@ -1341,7 +1341,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(handler);
         var tidalService = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(tidalService, client);
         var search = new EngineFallbackSearchService(null!,
             NullLogger<EngineFallbackSearchService>.Instance, tidalDownloadService: tidalService);
@@ -1412,7 +1412,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var client = new HttpClient(new SearchPageHandler(requests));
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new UnauthenticatedTidalAccessTokenProvider(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var method = typeof(TidalDownloadService).GetMethod("SearchTracksViaPublicApiAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var task = (Task)method.Invoke(service, new object[] { "Song Artist", 100, CancellationToken.None })!;
@@ -1729,9 +1729,9 @@ public sealed class TidalStereoQualitySeparationTest
         Assert.DoesNotContain("EnsureSessionAsync", readiness);
         Assert.DoesNotContain("Bootstrap", readiness);
         Assert.DoesNotContain("Refresh", readiness);
-        Assert.Contains("_zarz = new ZarzSessionClient", source);
+        Assert.Contains("_zarz = new SessionClient", source);
         Assert.Contains("_zarz.SendSignedRequestAsync", source);
-        Assert.DoesNotContain("SendZarzSignedRequestAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("SendSignedRequestAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("private static string Base64UrlNoPadding", source, StringComparison.Ordinal);
     }
 
@@ -1753,7 +1753,7 @@ public sealed class TidalStereoQualitySeparationTest
             System.Text.Json.JsonSerializer.Serialize(new { items })));
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var method = typeof(TidalDownloadService).GetMethod("SearchTrackByMetadataWithIsrcForQualityAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var task = (Task)method.Invoke(service, new object[]
@@ -1798,7 +1798,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         using var client = new HttpClient(handler);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
         var method = typeof(TidalDownloadService).GetMethod("SendTidalPublicJsonOrDefaultAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -1963,7 +1963,7 @@ public sealed class TidalStereoQualitySeparationTest
                 NullLogger<TidalDownloadService>.Instance,
                 new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
                 new UnauthenticatedTidalAccessTokenProvider(),
-                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+                new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
             var method = typeof(TidalDownloadService).GetMethod(
                 "DownloadSegmentsAsync",
                 BindingFlags.Instance | BindingFlags.NonPublic);
@@ -2146,7 +2146,7 @@ public sealed class TidalStereoQualitySeparationTest
         EnsureManifestMatchesRequest(manifest, "HI_RES");
     }
 
-    // Regression coverage for the real Atmos manifest structure captured live from the Zarz
+    // Regression coverage for the real Atmos manifest structure captured live from the 
     // provider for Tidal track 360943742 ("Espresso" by Sabrina Carpenter, a genuine Dolby Atmos
     // release, captured 2026-08-07): mimeType="audio/mp4" and codecs="ec-3" carry NO Atmos
     // signal at all -- the only indicator anywhere on that manifest is the DASH Representation's
@@ -2324,7 +2324,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, new HttpClient(nativeHandler));
@@ -2356,7 +2356,7 @@ public sealed class TidalStereoQualitySeparationTest
             _ => Task.FromResult<TidalTargetCredentials?>(new("app", "US")));
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, http);
         var resolver = new DeezSpoTag.Web.Services.TrackIdentityResolver(
             null!, null!, service, null!, null!, null!, null!, null!, null,
@@ -2396,7 +2396,7 @@ public sealed class TidalStereoQualitySeparationTest
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, nativeHttp);
         var method = typeof(TidalDownloadService).GetMethod("SearchTrackByMetadataWithIsrcForQualityAsync",
@@ -2414,7 +2414,7 @@ public sealed class TidalStereoQualitySeparationTest
         var credentials = new UnauthenticatedTidalAccessTokenProvider { SessionToken = "personal-token" };
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), credentials,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         using var http = new HttpClient(new StubHttpMessageHandler(_ => new(HttpStatusCode.Unauthorized)));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, http);
         var method = typeof(TidalDownloadService).GetMethod("GetDownloadUrlCandidatesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -2440,7 +2440,7 @@ public sealed class TidalStereoQualitySeparationTest
         var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(registry),
             new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         var method = typeof(TidalDownloadService).GetMethod("GetDownloadUrlCandidatesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => (Task)method.Invoke(service,
@@ -2518,26 +2518,26 @@ public sealed class TidalStereoQualitySeparationTest
         EmptyTidalPublicProviderRegistry registry,
         int bootstrapTransportFailures)
     {
-        var options = new ZarzSessionClientOptions(
+        var options = new SessionClientOptions(
             "tidal", "Tidal", "tidal-web@1.2.5", "https://api.zarz.moe/v2", "/dl/tid", "tid",
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath);
-        var seedCoordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath);
+        var seedCoordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await seedCoordinator.RegisterScopeAsync(options, CancellationToken.None);
         await seedCoordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
-            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            new SessionBootstrapResult(new SignedSession
             {
                 InstallId = "fixture-install", SessionId = "fixture-session",
                 SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
             }, null)), CancellationToken.None);
         var sessionPath = Path.Join(rootPath, "tidal", "zarz-signed-session.json");
-        var stored = JsonSerializer.Deserialize<ZarzSignedSession>(await File.ReadAllTextAsync(sessionPath))!;
+        var stored = JsonSerializer.Deserialize<SignedSession>(await File.ReadAllTextAsync(sessionPath))!;
         stored.ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1);
         await File.WriteAllTextAsync(sessionPath, JsonSerializer.Serialize(stored));
 
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
         await coordinator.RegisterScopeAsync(options, CancellationToken.None);
         var service = new TidalDownloadService(
             NullLogger<TidalDownloadService>.Instance,
@@ -2639,7 +2639,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             catalog);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, new HttpClient(new StubHttpMessageHandler(Respond)));
@@ -2666,7 +2666,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance),
             new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
                 new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(new StubHttpMessageHandler(RespondLive)))
                     { SkipPacing = true, MaxAttempts = 1 },
@@ -2731,7 +2731,7 @@ public sealed class TidalStereoQualitySeparationTest
         return "MANIFEST:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest));
     }
 
-    // Mirrors the structure of the live Zarz Atmos DASH manifest captured for track 360943742:
+    // Mirrors the structure of the live  Atmos DASH manifest captured for track 360943742:
     // mimeType="audio/mp4", codecs="ec-3", and a Representation id="EAC3_JOC" -- the only
     // Atmos-indicating attribute on the whole document -- alongside CDN-signed init/media URLs
     // carrying an opaque, non-"joc" token (so this test can't accidentally pass for the wrong
@@ -2784,7 +2784,7 @@ public sealed class TidalStereoQualitySeparationTest
             NullLogger<TidalDownloadService>.Instance,
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider(),
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance));
         var method = typeof(TidalDownloadService).GetMethod(
             "DownloadSegmentsAsync",
             BindingFlags.Instance | BindingFlags.NonPublic);

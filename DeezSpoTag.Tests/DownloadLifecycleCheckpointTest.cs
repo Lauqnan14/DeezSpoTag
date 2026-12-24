@@ -24,7 +24,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     public async Task ProviderRecovery_ExpiredTicketBudgetDoesNotSendARequest()
     {
         var sent = 0;
-        await Assert.ThrowsAsync<TimeoutException>(() => ZarzSignedSessionContract.SendTicketedDownloadWithinBudgetAsync(
+        await Assert.ThrowsAsync<TimeoutException>(() => SignedSessionContract.SendTicketedDownloadWithinBudgetAsync(
             async _ => { await Task.Delay(100); return "ticket"; },
             (_, _) => { sent++; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)); },
             TimeSpan.FromMilliseconds(20), CancellationToken.None));
@@ -36,7 +36,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     {
         var sent = 0;
         var tickets = 0;
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             _ => Task.FromResult($"ticket-{++tickets}"),
             (_, _) => Task.FromResult(new HttpResponseMessage(++sent == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
             { Content = new StringContent(sent == 1 ? """{"origin":" Provider ","code":" provider_unavailable ","retryable":true,"retry_mode":" POLL_EXISTING ","retry_after_seconds":1}""" : "{}") }),
@@ -49,7 +49,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     [Fact]
     public async Task ProviderRecovery_DoesNotWaitOrRetryPastTheRemainingBudget()
     {
-        var method = typeof(ZarzSignedSessionContract).GetMethod("SendTicketedDownloadWithinBudgetAsync");
+        var method = typeof(SignedSessionContract).GetMethod("SendTicketedDownloadWithinBudgetAsync");
         Assert.NotNull(method);
         var sent = 0;
         var tickets = 0;
@@ -73,7 +73,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     {
         var requests = 0;
         var tickets = 0;
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             _ => Task.FromResult($"ticket-{++tickets}"),
             (_, _) => ++requests == 1
                 ? throw new HttpRequestException("connection reset")
@@ -122,7 +122,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     {
         var requests = 0;
         var issued = 0;
-        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+        using var response = await SignedSessionContract.SendTicketedDownloadAsync(
             _ => Task.FromResult($"ticket-{++issued}"),
             (_, _) => Task.FromResult(new HttpResponseMessage(++requests == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
             { Content = new StringContent(requests == 1 ? "{\"error\":\"Temporarily unavailable\"}" : "{}") }),
@@ -188,7 +188,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
             });
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            ZarzSignedSessionContract.SendTicketedDownloadWithinBudgetAsync(issue, send, TimeSpan.FromSeconds(90), cancellation.Token));
+            SignedSessionContract.SendTicketedDownloadWithinBudgetAsync(issue, send, TimeSpan.FromSeconds(90), cancellation.Token));
         Assert.Equal(1, issued);
         Assert.Equal(1, sent);
     }
@@ -216,7 +216,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     [InlineData("new_ticket", 2)]
     public async Task ProviderRecovery_UsesTheTicketRequiredByTheProvider(string mode, int expectedTickets)
     {
-        var method = typeof(ZarzSignedSessionContract).GetMethod("SendTicketedDownloadAsync");
+        var method = typeof(SignedSessionContract).GetMethod("SendTicketedDownloadAsync");
         Assert.NotNull(method);
         var tickets = 0;
         var used = new List<string>();
@@ -242,7 +242,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     [InlineData("unknown_mode", true)]
     public async Task ProviderRecovery_DoesNotRepeatTerminalOrUnknownInstructions(string mode, bool retryable)
     {
-        var method = typeof(ZarzSignedSessionContract).GetMethod("SendTicketedDownloadAsync");
+        var method = typeof(SignedSessionContract).GetMethod("SendTicketedDownloadAsync");
         Assert.NotNull(method);
         var requests = 0;
         Func<CancellationToken, Task<string>> issue = _ => Task.FromResult("ticket");

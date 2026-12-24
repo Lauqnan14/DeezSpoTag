@@ -486,8 +486,8 @@ public class TrackDownloader
             track);
     }
 
-    /// <summary>Zarz fallback after the ARL gateway route cannot produce a URL. Verification failures propagate preserving their message so the fallback classifier can record typed evidence; other failures return null and preserve the original ARL outcome.</summary>
-    private async Task<TrackDownloadUrlResolution?> TryResolveZarzDownloadUrlAsync(Track track, CancellationToken cancellationToken, bool allowPublicApiFallback = true)
+    /// <summary> fallback after the ARL gateway route cannot produce a URL. Verification failures propagate preserving their message so the fallback classifier can record typed evidence; other failures return null and preserve the original ARL outcome.</summary>
+    private async Task<TrackDownloadUrlResolution?> TryResolveDownloadUrlAsync(Track track, CancellationToken cancellationToken, bool allowPublicApiFallback = true)
     {
         if (!allowPublicApiFallback || _deezerPublicDownloads is null || string.IsNullOrWhiteSpace(track.Id)) return null;
         try
@@ -1779,7 +1779,7 @@ public class TrackDownloader
             if (string.IsNullOrEmpty(track.TrackToken))
             {
                 _logger.LogError("Track {TrackId} has no track token", track.Id);
-                return await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+                return await TryResolveDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             }
 
             var formatString = ResolveDownloadFormatName(format);
@@ -1795,14 +1795,14 @@ public class TrackDownloader
             if (string.IsNullOrEmpty(downloadUrl) && mediaResult.ErrorCode == 2002)
             {
                 _logger.LogWarning("Track {TrackId} is geolocked for format {Format}", track.Id, formatString);
-                return await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+                return await TryResolveDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             }
 
             if (string.IsNullOrEmpty(downloadUrl))
             {
                 var cryptedFallbackUrl = TryBuildCryptedFallbackUrl(track, format, formatString);
                 return string.IsNullOrEmpty(cryptedFallbackUrl)
-                    ? await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback)
+                    ? await TryResolveDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback)
                     : new TrackDownloadUrlResolution(cryptedFallbackUrl, null, null);
             }
 
@@ -1813,7 +1813,7 @@ public class TrackDownloader
         }
         catch (DownloadException ex) when (ex.ErrorId is "notAuthenticated" or "downloadUrlError")
         {
-            var zarzResolution = await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+            var zarzResolution = await TryResolveDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             if (zarzResolution is not null) return zarzResolution;
             throw;
         }
@@ -1824,7 +1824,7 @@ public class TrackDownloader
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Failed to get download URL for track {TrackId}", track.Id);
-            var zarzResolution = await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+            var zarzResolution = await TryResolveDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             if (zarzResolution is not null) return zarzResolution;
             throw new DownloadException($"Failed to get download URL: {ex.Message}", "downloadUrlError");
         }

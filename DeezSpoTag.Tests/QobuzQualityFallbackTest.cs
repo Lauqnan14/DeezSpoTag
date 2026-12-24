@@ -98,7 +98,7 @@ public sealed class QobuzQualityFallbackTest
     public void VerificationAndTerminalEvidence_DoNotBecomeProviderOutages()
     {
         var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
-        var verification = ZarzSignedSessionContract.ClassifyProviderFailure(
+        var verification = SignedSessionContract.ClassifyProviderFailure(
             new InvalidOperationException("Qobuz public download verification is required."), now);
         Assert.True(verification.RequiresVerification);
         Assert.Null(verification.RetryAtUtc);
@@ -106,7 +106,7 @@ public sealed class QobuzQualityFallbackTest
         var terminal = new HttpRequestException("not found", null, HttpStatusCode.NotFound);
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
             terminal, """{"origin":"provider","code":"TRACK_NOT_FOUND","retryable":false,"retry_mode":"none"}""");
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(terminal, now);
+        var decision = SignedSessionContract.ClassifyProviderFailure(terminal, now);
         Assert.Equal("track_unavailable", decision.FailureClass);
         Assert.Null(decision.HealthCategory);
     }
@@ -118,7 +118,7 @@ public sealed class QobuzQualityFallbackTest
         var failure = new HttpRequestException("rate limited", null, HttpStatusCode.TooManyRequests);
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
             failure, """{"origin":"gateway","code":"RATE_LIMITED","retryable":true,"retry_mode":"new_ticket","retry_after_seconds":37}""");
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
+        var decision = SignedSessionContract.ClassifyProviderFailure(failure, now);
 
         Assert.Equal("rate_limited", decision.FailureClass);
         Assert.Equal(now.AddSeconds(37), decision.RetryAtUtc);
@@ -138,7 +138,7 @@ public sealed class QobuzQualityFallbackTest
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
             failure, """{"error":"Upstream request failed"}""");
 
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
+        var decision = SignedSessionContract.ClassifyProviderFailure(failure, now);
 
         Assert.Equal("track_unavailable", decision.FailureClass);
         Assert.Null(decision.HealthCategory);
@@ -147,7 +147,7 @@ public sealed class QobuzQualityFallbackTest
         var unattached = new HttpRequestException(
             "Amazon download API failed with HTTP 404: {\"error\":\"Upstream request failed\"}",
             null, HttpStatusCode.NotFound);
-        var unattachedDecision = ZarzSignedSessionContract.ClassifyProviderFailure(unattached, now);
+        var unattachedDecision = SignedSessionContract.ClassifyProviderFailure(unattached, now);
 
         Assert.Equal("track_unavailable", unattachedDecision.FailureClass);
         Assert.Null(unattachedDecision.HealthCategory);
@@ -158,7 +158,7 @@ public sealed class QobuzQualityFallbackTest
     public void TimeoutFailure_HasNoSyntheticProviderCooldown()
     {
         var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
-        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(
+        var decision = SignedSessionContract.ClassifyProviderFailure(
             new TimeoutException("provider timed out"), now);
 
         Assert.Equal("timeout", decision.FailureClass);
@@ -240,15 +240,15 @@ public sealed class QobuzQualityFallbackTest
     private static async Task<QobuzDownloadService> CreateSignedQualityServiceAsync(
         IQobuzCredentialProvider credentials, ILogger<QobuzDownloadService>? logger = null)
     {
-        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
-        await coordinator.RegisterScopeAsync(new ZarzSessionClientOptions(
+        var coordinator = new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance);
+        await coordinator.RegisterScopeAsync(new SessionClientOptions(
             "qobuz", "Qobuz", "qobuz-web@1.2.21", "https://api.zarz.moe/v2", "/dl/qbz", "qbz",
-            ZarzSignedSessionContract.BuildBootstrapQuery,
-            ZarzSignedSessionContract.ResolveVerificationUrl,
-            ZarzSignedSessionContract.ExchangeGrantAsync,
-            ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
-        await coordinator.EnsureSessionAsync("qobuz", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
-            new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
+            SignedSessionContract.BuildBootstrapQuery,
+            SignedSessionContract.ResolveVerificationUrl,
+            SignedSessionContract.ExchangeGrantAsync,
+            SignedSessionContract.RefreshPath), CancellationToken.None);
+        await coordinator.EnsureSessionAsync("qobuz", (_, _) => Task.FromResult(new SessionBootstrapResult(
+            new SignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
         var registry = new EmptyQualityProviders { Providers = [new QobuzPublicProvider(
             "zarz", "fixture-" + Guid.NewGuid().ToString("N"), "zarz-v2", "https://api.zarz.moe/v2/dl/qbz", null, null, null,
             true, "online", null, null, null, null, null, null)] };
@@ -377,7 +377,7 @@ public sealed class QobuzQualityFallbackTest
                 true, "degraded", null, null, "timeout", "Provider check timed out.", null, retryAt)]
         };
         var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            new ValidCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), registry);
+            new ValidCredentials(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), registry);
 
         var failure = await Assert.ThrowsAsync<AggregateException>(
             () => service.ResolveQualityAsync(74444082, "7", CancellationToken.None));
@@ -392,7 +392,7 @@ public sealed class QobuzQualityFallbackTest
         var failure = new HttpRequestException("public registry unavailable", null, HttpStatusCode.ServiceUnavailable);
         var registry = new EmptyQualityProviders { Failure = failure };
         var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            new ValidCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), registry);
+            new ValidCredentials(), new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), registry);
         var result = await Assert.ThrowsAsync<HttpRequestException>(() => service.ResolveQualityAsync(74444082, "7", CancellationToken.None));
         Assert.Same(failure, result);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, result.StatusCode);
@@ -409,7 +409,7 @@ public sealed class QobuzQualityFallbackTest
 
     private static QobuzDownloadService CreateQualityService(IQobuzCredentialProvider credentials)
         => new(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()), credentials,
-            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), new EmptyQualityProviders());
+            new SignedSessionCoordinator(NullLogger<SignedSessionCoordinator>.Instance), new EmptyQualityProviders());
 
     private sealed class FailingCredentials(Exception failure) : IQobuzCredentialProvider
     {

@@ -37,16 +37,16 @@ public sealed record PublicApiDefinition(
     string SourceExtensionVersion,
     IReadOnlyList<string> ProtocolFeatures)
 {
-    public ZarzSessionClientOptions ToZarzOptions() => new(
+    public SessionClientOptions ToOptions() => new(
         Slug,
         ServiceName,
         AppVersion,
         BaseUrl,
         DownloadPath,
         ResourcePrefix,
-        ZarzSignedSessionContract.BuildBootstrapQuery,
-        ZarzSignedSessionContract.ResolveVerificationUrl,
-        ZarzSignedSessionContract.ExchangeGrantAsync,
+        SignedSessionContract.BuildBootstrapQuery,
+        SignedSessionContract.ResolveVerificationUrl,
+        SignedSessionContract.ExchangeGrantAsync,
         RefreshPath)
     {
         BootstrapPath = BootstrapPath,
@@ -116,10 +116,10 @@ public sealed class PublicApiDefinitionCatalog
             BootstrapPath: "/bootstrap",
             ChallengePath: "/challenge",
             ExchangePath: "/session/exchange",
-            RefreshPath: ZarzSignedSessionContract.RefreshPath,
+            RefreshPath: SignedSessionContract.RefreshPath,
             TicketPath: "/tickets",
-            SchemeLabel: ZarzSignedSessionContract.SchemeLabel,
-            TimeWindowSeconds: ZarzSignedSessionContract.TimeWindowSeconds,
+            SchemeLabel: SignedSessionContract.SchemeLabel,
+            TimeWindowSeconds: SignedSessionContract.TimeWindowSeconds,
             SourceExtensionId: "amazon",
             SourceExtensionVersion: "2.3.21",
             ProtocolFeatures: ["signedSession@1", "sessionGrant@1", "preparedContext@1"]),
@@ -142,10 +142,10 @@ public sealed class PublicApiDefinitionCatalog
             BootstrapPath: "/bootstrap",
             ChallengePath: "/challenge",
             ExchangePath: "/session/exchange",
-            RefreshPath: ZarzSignedSessionContract.RefreshPath,
+            RefreshPath: SignedSessionContract.RefreshPath,
             TicketPath: "/tickets",
-            SchemeLabel: ZarzSignedSessionContract.SchemeLabel,
-            TimeWindowSeconds: ZarzSignedSessionContract.TimeWindowSeconds,
+            SchemeLabel: SignedSessionContract.SchemeLabel,
+            TimeWindowSeconds: SignedSessionContract.TimeWindowSeconds,
             SourceExtensionId: "qobuz-web",
             SourceExtensionVersion: "1.2.28",
             ProtocolFeatures: ["signedSession@3", "sessionGrant@1", "preparedContext@1", "deferredPreview@1"]),
@@ -173,10 +173,10 @@ public sealed class PublicApiDefinitionCatalog
             BootstrapPath: "/bootstrap",
             ChallengePath: "/challenge",
             ExchangePath: "/session/exchange",
-            RefreshPath: ZarzSignedSessionContract.RefreshPath,
+            RefreshPath: SignedSessionContract.RefreshPath,
             TicketPath: "/tickets",
-            SchemeLabel: ZarzSignedSessionContract.SchemeLabel,
-            TimeWindowSeconds: ZarzSignedSessionContract.TimeWindowSeconds,
+            SchemeLabel: SignedSessionContract.SchemeLabel,
+            TimeWindowSeconds: SignedSessionContract.TimeWindowSeconds,
             SourceExtensionId: "tidal-web",
             SourceExtensionVersion: "1.2.18",
             ProtocolFeatures: ["signedSession@3", "sessionGrant@1", "downloadSegments@1"]),
@@ -199,10 +199,10 @@ public sealed class PublicApiDefinitionCatalog
             BootstrapPath: "/bootstrap",
             ChallengePath: "/challenge",
             ExchangePath: "/session/exchange",
-            RefreshPath: ZarzSignedSessionContract.RefreshPath,
+            RefreshPath: SignedSessionContract.RefreshPath,
             TicketPath: "/tickets",
-            SchemeLabel: ZarzSignedSessionContract.SchemeLabel,
-            TimeWindowSeconds: ZarzSignedSessionContract.TimeWindowSeconds,
+            SchemeLabel: SignedSessionContract.SchemeLabel,
+            TimeWindowSeconds: SignedSessionContract.TimeWindowSeconds,
             SourceExtensionId: "deezer",
             SourceExtensionVersion: "1.3.12",
             ProtocolFeatures: ["signedSession@1", "sessionGrant@1", "patternedFileTransform@1", "preparedContext@1"])
@@ -222,8 +222,8 @@ public sealed class PublicApiDefinitionCatalog
             ? definition
             : throw new ArgumentOutOfRangeException(nameof(slug), slug, "Unknown public API slug.");
 
-    public Func<ZarzSessionClientOptions> BuildOptionsResolver(string slug)
-        => () => Get(slug).ToZarzOptions();
+    public Func<SessionClientOptions> BuildOptionsResolver(string slug)
+        => () => Get(slug).ToOptions();
 
     public bool HasPrevious(string slug)
     {

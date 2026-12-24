@@ -23,7 +23,7 @@ Re-run it after replacing the source map. It is idempotent.
 from __future__ import annotations
 
 import gzip
-import re
+***REMOVED***
 import sys
 from pathlib import Path
 

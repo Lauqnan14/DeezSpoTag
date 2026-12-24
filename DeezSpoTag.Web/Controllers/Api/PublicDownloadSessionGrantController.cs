@@ -4,7 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace DeezSpoTag.Web.Controllers.Api;
 
 /// <summary>
-/// HTTPS return target for Zarz public-download verification when running as a web app.
+/// HTTPS return target for  public-download verification when running as a web app.
 /// The challenge <c>cb</c> points here and the page hands the grant back to the Login opener.
 /// </summary>
 [ApiController]

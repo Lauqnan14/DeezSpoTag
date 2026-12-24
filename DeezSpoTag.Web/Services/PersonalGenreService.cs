@@ -1360,7 +1360,7 @@ public sealed class PersonalGenreService
                 existingDecisions.Add(saved);
                 decisionsImported++;
                 // Keep the legacy counters meaningful for an older UI reading the
-                // import result: they describe the same rows by provenance.
+                // ***REMOVED***sult: they describe the same rows by provenance.
                 if (string.Equals(saved.Origin, "rule", StringComparison.Ordinal))
                 {
                     rulesImported++;

@@ -5,7 +5,7 @@
 import CanvazMeta_pb2 as canvaz__meta__pb2
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
-from google.protobuf import reflection as _reflection
+from google.protobuf ***REMOVED***flection as _reflection
 from google.protobuf import symbol_database as _symbol_database
 
 # @@protoc_insertion_point(imports)

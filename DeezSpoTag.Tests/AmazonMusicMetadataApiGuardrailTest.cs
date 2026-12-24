@@ -74,17 +74,17 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
             var audio = await File.ReadAllBytesAsync(fixture);
             using var handler = new AmazonDownloadHandler(audio) { FailTransfers = interruptFirstRun ? 4 : 0 };
             using var client = new HttpClient(handler);
-            var sessions = new DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator(
-                NullLogger<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>.Instance);
-            await sessions.RegisterScopeAsync(new DeezSpoTag.Services.Download.Shared.ZarzSessionClientOptions(
+            var sessions = new DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator(
+                NullLogger<DeezSpoTag.Services.Download.Shared.SignedSessionCoordinator>.Instance);
+            await sessions.RegisterScopeAsync(new DeezSpoTag.Services.Download.Shared.SessionClientOptions(
                 "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
-                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.BuildBootstrapQuery,
-                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.ResolveVerificationUrl,
-                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.ExchangeGrantAsync,
-                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
+                DeezSpoTag.Services.Download.Shared.SignedSessionContract.BuildBootstrapQuery,
+                DeezSpoTag.Services.Download.Shared.SignedSessionContract.ResolveVerificationUrl,
+                DeezSpoTag.Services.Download.Shared.SignedSessionContract.ExchangeGrantAsync,
+                DeezSpoTag.Services.Download.Shared.SignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
-                new DeezSpoTag.Services.Download.Shared.ZarzSessionBootstrapResult(
-                    new DeezSpoTag.Services.Download.Shared.ZarzSignedSession { InstallId = "fixture", SessionId = "fixture",
+                new DeezSpoTag.Services.Download.Shared.SessionBootstrapResult(
+                    new DeezSpoTag.Services.Download.Shared.SignedSession { InstallId = "fixture", SessionId = "fixture",
                         SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2) }, null)), CancellationToken.None);
             var auth = new PlatformAuthService(new BootstrapEnvironment(root), NullLogger<PlatformAuthService>.Instance,
                 new EphemeralDataProtectionProvider());
@@ -170,12 +170,12 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
             });
         }
 
-        using var good = await DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        using var good = await DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .SendTicketedDownloadAsync(_ => Task.FromResult("ticket-1"), SendAsync, CancellationToken.None);
         Assert.Equal(HttpStatusCode.OK, good.StatusCode);
         Assert.Contains("\"audio\"", await good.Content.ReadAsStringAsync(CancellationToken.None));
 
-        using var bad = await DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+        using var bad = await DeezSpoTag.Services.Download.Shared.SignedSessionContract
             .SendTicketedDownloadAsync(_ => Task.FromResult("ticket-2"), SendAsync, CancellationToken.None);
         Assert.Equal(HttpStatusCode.NotFound, bad.StatusCode);
         var body = await bad.Content.ReadAsStringAsync(CancellationToken.None);

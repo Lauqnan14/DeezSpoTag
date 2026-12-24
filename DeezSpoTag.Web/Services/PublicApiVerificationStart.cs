@@ -31,7 +31,7 @@ public static class PublicApiVerificationStart
                 var anyConfirmed = false;
                 await using (var scope = serviceProvider.CreateAsyncScope())
                 {
-                    var sessions = scope.ServiceProvider.GetService<ZarzSignedSessionCoordinator>();
+                    var sessions = scope.ServiceProvider.GetService<SignedSessionCoordinator>();
                     if (sessions is not null)
                     {
                         foreach (var provider in verifiedProviders.Split(','))
@@ -72,7 +72,7 @@ public static class PublicApiVerificationStart
                 recoveryFailed = outcome.Failed
             });
         }
-        catch (ZarzSessionRateLimitException ex)
+        catch (SessionRateLimitException ex)
         {
             return new ObjectResult(new
             {

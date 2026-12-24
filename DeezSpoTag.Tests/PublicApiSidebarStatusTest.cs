@@ -36,7 +36,7 @@ public sealed class PublicApiSidebarStatusTest
 
     [Theory]
     // The Deezer ring follows the other platforms exactly: it is driven by the
-    // public (Zarz) session alone. A valid ARL login must not turn it green
+    // public () session alone. A valid ARL login must not turn it green
     // while the public session still requires verification.
     [InlineData(false, "offline", false)]
     [InlineData(true, "online", true)]
@@ -103,8 +103,8 @@ public sealed class PublicApiSidebarStatusTest
 
     private sealed class StubDeezerPublicDownloads(bool sessionValid) : IDeezerPublicDownloadService
     {
-        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(new ZarzSessionStatus(sessionValid, sessionValid ? "valid" : "missing", null, DateTimeOffset.UtcNow));
+        public Task<SessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(new SessionStatus(sessionValid, sessionValid ? "valid" : "missing", null, DateTimeOffset.UtcNow));
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(sessionValid);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(sessionValid);
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)
