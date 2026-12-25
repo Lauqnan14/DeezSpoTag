@@ -3888,7 +3888,8 @@ public static partial class EngineAudioPostDownloadHelper
                     payload.SourceSettingsSnapshot,
                     payload.RetryGeneration,
                     DateTimeOffset.UtcNow,
-                    out var deferredUntilUtc))
+                    out var deferredUntilUtc,
+                    payload.MultiQualityAtmosSecondary, payload.ContentType, payload.QualityBucket))
             {
                 await context.RetryScheduler.DeferRetryAsync(
                     queueUuid, failureMessage, deferredUntilUtc, CancellationToken.None);
@@ -4020,7 +4021,10 @@ public static partial class EngineAudioPostDownloadHelper
                 payload.FallbackPlan,
                 payload.FallbackHistory,
                 payload.SourceSettingsSnapshot,
-                payload.RetryGeneration);
+                payload.RetryGeneration,
+                multiQualityAtmosSecondary: payload.MultiQualityAtmosSecondary,
+                contentType: payload.ContentType,
+                qualityBucket: payload.QualityBucket);
     }
 
     /// <summary>

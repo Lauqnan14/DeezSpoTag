@@ -475,7 +475,10 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         }
 
         if (FallbackFailureClassifier.TryGetDeferredRetryUntil(
-                plan, history, snapshot, generation, DateTimeOffset.UtcNow, out var deferredUntilUtc))
+                plan, history, snapshot, generation, DateTimeOffset.UtcNow, out var deferredUntilUtc,
+                string.Equals((payload["MultiQualityAtmosSecondary"] ?? payload["multiQualityAtmosSecondary"])?.ToString(), "true", StringComparison.OrdinalIgnoreCase),
+                (payload["ContentType"] ?? payload["contentType"])?.ToString(),
+                (payload["QualityBucket"] ?? payload["qualityBucket"])?.ToString()))
         {
             await _retryScheduler.DeferRetryAsync(item.QueueUuid, reason, deferredUntilUtc, cancellationToken);
             return;
@@ -648,7 +651,10 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             var terminalStatus = FallbackFailureClassifier.ResolveTerminalStatus(
                 savedPlan, history, QueueSourceSettingsSnapshot.ReadFromPayload(resolvedPayload),
                 QueueSourceSettingsSnapshot.ReadRetryGeneration(resolvedPayload),
-                matrixLookupFailureCount: normalizedItem.MatrixLookupFailureCount);
+                matrixLookupFailureCount: normalizedItem.MatrixLookupFailureCount,
+                multiQualityAtmosSecondary: string.Equals((resolvedPayload["MultiQualityAtmosSecondary"] ?? resolvedPayload["multiQualityAtmosSecondary"])?.ToString(), "true", StringComparison.OrdinalIgnoreCase),
+                contentType: (resolvedPayload["ContentType"] ?? resolvedPayload["contentType"])?.ToString(),
+                qualityBucket: (resolvedPayload["QualityBucket"] ?? resolvedPayload["qualityBucket"])?.ToString());
             await _queueRepository.UpdateStatusAsync(
                 resolution.Item.QueueUuid,
                 terminalStatus,

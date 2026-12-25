@@ -12,6 +12,40 @@ namespace DeezSpoTag.Tests;
 
 public sealed class ActivitiesControllerContractTest
 {
+    [Theory]
+    [InlineData("provider_rate_limited", "failed", true)]
+    [InlineData("provider_transient", "failed", true)]
+    [InlineData("unavailable", "unavailable", true)]
+    [InlineData("provider_rate_limited", "unavailable", false)]
+    public void SecondaryAtmosOutcome_UsesMultiQualitySelection(string errorClass, string expected, bool secondary)
+    {
+        var settings = new DeezSpoTagSettings();
+        settings.MultiQuality = new MultiQualityDownloadSettings
+        {
+            Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality == "LOSSLESS";
+        }
+        var payload = new DeezSpoTag.Services.Download.Tidal.TidalQueueItem
+        {
+            Engine = "tidal", ContentType = "atmos", QualityBucket = "atmos", Quality = "DOLBY_ATMOS",
+            MultiQualityAtmosSecondary = secondary,
+            SourceSettingsSnapshot = DeezSpoTag.Services.Download.Shared.QueueSourceSettingsSnapshot.Capture(settings),
+            FallbackPlan = [new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")],
+            FallbackHistory = [new("step-0", "failed", errorClass, "synthetic provider answer", Generation: 0)]
+        };
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var result = (Dictionary<string, object>)method.Invoke(null,
+            [FailureItem("unavailable", "synthetic provider answer", System.Text.Json.JsonSerializer.Serialize(payload)),
+                settings, null, null, null])!;
+        Assert.Equal(expected, result["displayOutcome"]);
+    }
+
     [Fact]
     public async System.Threading.Tasks.Task LyricsLookupMessage_UsesActiveGoalInsteadOfAllRemainingOutputs()
     {

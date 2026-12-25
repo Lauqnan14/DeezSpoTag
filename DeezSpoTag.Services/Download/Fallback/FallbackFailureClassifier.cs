@@ -214,7 +214,10 @@ public static class FallbackFailureClassifier
         QueueSourceSettingsSnapshot? snapshot,
         int? currentGeneration,
         string? lifecycleStatus = null,
-        int matrixLookupFailureCount = 0)
+        int matrixLookupFailureCount = 0,
+        bool multiQualityAtmosSecondary = false,
+        string? contentType = null,
+        string? qualityBucket = null)
     {
         if (IsCompleteLifecycleStatus(lifecycleStatus))
         {
@@ -236,7 +239,7 @@ public static class FallbackFailureClassifier
                 : DownloadOutcome.Failed;
         }
 
-        var enabledSteps = EnabledSavedPlanSteps(plan, snapshot);
+        var enabledSteps = EnabledSavedPlanSteps(plan, snapshot, multiQualityAtmosSecondary, contentType, qualityBucket);
         if (enabledSteps.Count == 0)
         {
             // Filtering the saved plan by the user's enabled engines/qualities leaves no
@@ -263,8 +266,12 @@ public static class FallbackFailureClassifier
         QueueSourceSettingsSnapshot? snapshot,
         int? currentGeneration,
         string? lifecycleStatus = null,
-        int matrixLookupFailureCount = 0)
-        => ResolveOutcome(plan, history, snapshot, currentGeneration, lifecycleStatus, matrixLookupFailureCount) switch
+        int matrixLookupFailureCount = 0,
+        bool multiQualityAtmosSecondary = false,
+        string? contentType = null,
+        string? qualityBucket = null)
+        => ResolveOutcome(plan, history, snapshot, currentGeneration, lifecycleStatus, matrixLookupFailureCount,
+            multiQualityAtmosSecondary, contentType, qualityBucket) switch
         {
             DownloadOutcome.Complete => "complete",
             DownloadOutcome.Unavailable => Unavailable,
@@ -572,7 +579,10 @@ public static class FallbackFailureClassifier
         QueueSourceSettingsSnapshot? snapshot,
         int? currentGeneration,
         DateTimeOffset nowUtc,
-        out DateTimeOffset deferredUntilUtc)
+        out DateTimeOffset deferredUntilUtc,
+        bool multiQualityAtmosSecondary = false,
+        string? contentType = null,
+        string? qualityBucket = null)
     {
         deferredUntilUtc = default;
         if (plan is null || plan.Count == 0 || history is null || history.Count == 0
@@ -582,7 +592,7 @@ public static class FallbackFailureClassifier
         }
 
         var effectiveSnapshot = snapshot?.HasValues == true ? snapshot : null;
-        var enabledSteps = EnabledSavedPlanSteps(plan, effectiveSnapshot);
+        var enabledSteps = EnabledSavedPlanSteps(plan, effectiveSnapshot, multiQualityAtmosSecondary, contentType, qualityBucket);
         if (enabledSteps.Count == 0)
         {
             return false;

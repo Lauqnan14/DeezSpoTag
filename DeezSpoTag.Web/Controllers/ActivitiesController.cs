@@ -1037,7 +1037,10 @@ public class ActivitiesController : Controller
         return FallbackFailureClassifier.ResolveOutcome(
             plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload),
             QueueSourceSettingsSnapshot.ReadRetryGeneration(payload), item.Status,
-            item.MatrixLookupFailureCount) == DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable;
+            item.MatrixLookupFailureCount,
+            multiQualityAtmosSecondary: string.Equals((payload["MultiQualityAtmosSecondary"] ?? payload["multiQualityAtmosSecondary"])?.ToString(), "true", StringComparison.OrdinalIgnoreCase),
+            contentType: (payload["ContentType"] ?? payload["contentType"])?.ToString(),
+            qualityBucket: (payload["QualityBucket"] ?? payload["qualityBucket"])?.ToString()) == DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable;
     }
 
     private DeezSpoTag.Services.Download.Shared.DeezSpoTagApp GetDeezSpoTagApp()
@@ -1135,7 +1138,10 @@ public class ActivitiesController : Controller
         var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload);
         return DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveOutcome(
             DownloadExecutionPlan.Read(payload), history, snapshot, generation, status,
-            matrixLookupFailureCount) switch
+            matrixLookupFailureCount,
+            multiQualityAtmosSecondary: string.Equals((payload["MultiQualityAtmosSecondary"] ?? payload["multiQualityAtmosSecondary"])?.ToString(), "true", StringComparison.OrdinalIgnoreCase),
+            contentType: (payload["ContentType"] ?? payload["contentType"])?.ToString(),
+            qualityBucket: (payload["QualityBucket"] ?? payload["qualityBucket"])?.ToString()) switch
         {
             DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable => UnavailableStatus,
             DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Complete => null,

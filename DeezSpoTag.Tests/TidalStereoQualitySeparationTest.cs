@@ -723,6 +723,41 @@ public sealed class TidalStereoQualitySeparationTest
         finally { Directory.Delete(root, true); }
     }
 
+    [Theory]
+    [InlineData("DOLBY_ATMOS")]
+    [InlineData("LOSSLESS")]
+    public async Task DescriptorRateLimit_PreservesAdvertisedRetryInstant(string quality)
+    {
+        var root = Path.Join(Path.GetTempPath(), "tidal-retry-after-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var config = new TestConfigRootScope(root);
+        try
+        {
+            using var client = new HttpClient(new StubHttpMessageHandler(request =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"ticket":"fixture"}""") };
+                var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                {
+                    Content = new StringContent("""{"error":"Too many requests","code":"RATE_LIMITED","retryable":false}""")
+                };
+                response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(37));
+                return response;
+            }));
+            var service = await CreateSignedDownloadServiceAsync(client, new UnauthenticatedTidalAccessTokenProvider());
+            var before = DateTimeOffset.UtcNow;
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadAsync(
+                new TidalDownloadRequest { TidalId = "247387560", Quality = quality, OutputDir = root },
+                false, null, null, CancellationToken.None));
+
+            Assert.Equal(FallbackFailureClassifier.ProviderRateLimited, FallbackFailureClassifier.Classify(failure));
+            var retryAt = FallbackFailureClassifier.GetRetryAfterUtc(failure);
+            Assert.NotNull(retryAt);
+            Assert.InRange(retryAt.Value, before.AddSeconds(37), DateTimeOffset.UtcNow.AddSeconds(38));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task AcquisitionCallerCancellation_IsNotChangedToTimeoutOrNoManifest()
     {

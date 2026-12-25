@@ -2092,6 +2092,12 @@ public sealed class TidalDownloadService
             var failure = new HttpRequestException(
                 BuildHttpFailureMessage("Tidal  provider", response, body), null, response.StatusCode);
             DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
+            var retryAfter = SignedSessionContract.ReadRetryAfterSeconds(response, body);
+            if (retryAfter.HasValue)
+            {
+                FallbackFailureClassifier.AttachProviderRetryAfterUtc(
+                    failure, DateTimeOffset.UtcNow.AddSeconds(retryAfter.Value));
+            }
             throw failure;
         }
         if (string.IsNullOrWhiteSpace(body)) throw new InvalidDataException("Tidal  provider returned an empty response.");

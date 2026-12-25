@@ -67,7 +67,10 @@ public sealed class DownloadIntentQueuedPayloadResolver : IQueuedDownloadPayload
 
         return FallbackFailureClassifier.ResolveTerminalStatus(
             plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload),
-            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload));
+            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload),
+            multiQualityAtmosSecondary: string.Equals((payload["MultiQualityAtmosSecondary"] ?? payload["multiQualityAtmosSecondary"])?.ToString(), "true", StringComparison.OrdinalIgnoreCase),
+            contentType: (payload["ContentType"] ?? payload["contentType"])?.ToString(),
+            qualityBucket: (payload["QualityBucket"] ?? payload["qualityBucket"])?.ToString());
     }
 
     private static DownloadQueueItem BuildIdentityUpdateItem(

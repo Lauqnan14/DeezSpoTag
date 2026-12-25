@@ -49,6 +49,90 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
 
     private readonly string _root = Path.Join(Path.GetTempPath(), "fallback-provider-" + Path.GetRandomFileName());
 
+    [Theory]
+    [InlineData(429)]
+    [InlineData(503)]
+    public async Task SecondaryAtmosTransientAcquisition_RequeuesSelectedTidalStep(int status)
+    {
+        var settings = _settings.LoadSettings();
+        settings.MaxRetries = 3;
+        settings.MultiQuality = new MultiQualityDownloadSettings
+        {
+            Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality == "LOSSLESS";
+        }
+        _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        payload.Engine = "tidal";
+        payload.Quality = "DOLBY_ATMOS";
+        payload.ContentType = "atmos";
+        payload.QualityBucket = "atmos";
+        payload.MultiQualityAtmosSecondary = true;
+        payload.TidalId = "247387560";
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(settings);
+        payload.FallbackPlan = [new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")];
+        payload.FallbackHistory.Clear();
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var coordinator = BuildCoordinator(new ThrowingAmazonResolver(false));
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            (uuid, engine, p, ct) => coordinator.TryAdvanceAsync(uuid, engine, p, ct),
+            p => p.ToQueuePayload(), "tidal", NullLogger.Instance);
+        var failure = new HttpRequestException("Synthetic provider response", null, (HttpStatusCode)status);
+        var retryAt = DateTimeOffset.UtcNow.AddSeconds(37);
+        FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAt);
+
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+
+        var row = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(1, row.RetryAttemptCount);
+        Assert.True(row.RetryNextAtUtc >= retryAt);
+        var saved = JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!;
+        Assert.Equal("tidal", Assert.Single(saved.FallbackPlan).Engine);
+        Assert.Equal("DOLBY_ATMOS", saved.FallbackPlan[0].Quality);
+        var attempt = Assert.Single(saved.FallbackHistory);
+        Assert.Equal(status, attempt.HttpStatusCode);
+        Assert.Equal(FallbackFailureClassifier.AcquisitionStage, attempt.FailureStage);
+        Assert.Equal(retryAt, attempt.RetryAfterUtc);
+    }
+
+    [Fact]
+    public void SecondaryAtmosCooldown_UsesSelectedRouteWithoutClaimingRecordingAbsence()
+    {
+        var settings = _settings.LoadSettings();
+        settings.MultiQuality = new MultiQualityDownloadSettings
+        {
+            Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        var tidal = settings.DownloadEngineOrder.Engines.Find(engine => engine.Engine == "tidal")!;
+        tidal.Enabled = true;
+        tidal.Qualities.Find(quality => quality.Quality == "DOLBY_ATMOS")!.Enabled = false;
+        var now = DateTimeOffset.UtcNow;
+        var until = now.AddSeconds(37);
+        var plan = new List<FallbackPlanStep> { new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url") };
+        var history = new List<FallbackAttempt>
+        {
+            new("step-0", "failed", "provider_rate_limited", "provider cooldown", Generation: 0,
+                FailureStage: "acquisition", ValidatedIdentity: "247387560", RetryAfterUtc: until, DeferredBeforeRequest: true)
+        };
+        Assert.True(FallbackFailureClassifier.TryGetDeferredRetryUntil(plan, history,
+            QueueSourceSettingsSnapshot.Capture(settings), 0, now, out var actual,
+            multiQualityAtmosSecondary: true, contentType: "atmos", qualityBucket: "atmos"));
+        Assert.Equal(until, actual);
+    }
+
     [Fact]
     public async Task WrappedAcquisitionBudgetTimeout_RecordsCausalDetailThroughQueuePersistence()
     {
