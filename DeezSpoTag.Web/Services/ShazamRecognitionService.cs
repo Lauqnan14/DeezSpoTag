@@ -713,6 +713,7 @@ public sealed class ShazamRecognitionService : IDisposable
 
         var pythonExecutable = ResolvePythonExecutable();
         var startInfo = CreateRecognizerProcessStartInfo(scriptPath, filePath, pythonExecutable, signatureWindowSeconds);
+        string? decodeTempPath = null;
         await _recognizerGate.WaitAsync(cancellationToken);
         try
         {
@@ -743,7 +744,11 @@ public sealed class ShazamRecognitionService : IDisposable
                 var stageIndex = 0;
                 var stageClock = Stopwatch.StartNew();
                 string[] stages = ["startup", "fingerprint", "request", "complete"];
-                TimeSpan[] budgets = [RecognizerStartupTimeout, TimeSpan.FromSeconds(RecognizerFingerprintTimeoutSeconds),
+                // Fingerprint and request budgets carry +1s of headroom over the
+                // script's own internal deadlines so the script's richer per-stage
+                // failure is reported before the host's watchdog cleans up.
+                TimeSpan[] budgets = [RecognizerStartupTimeout,
+                    TimeSpan.FromSeconds(RecognizerFingerprintTimeoutSeconds + 1),
                     TimeSpan.FromSeconds(RecognizerScriptTimeoutSeconds + 1), TimeSpan.FromSeconds(2)];
                 async Task<string> ReadDiagnosticsAsync()
                 {
@@ -754,8 +759,17 @@ public sealed class ShazamRecognitionService : IDisposable
                         try
                         {
                             using var doc = JsonDocument.Parse(line);
-                            if (doc.RootElement.ValueKind != JsonValueKind.Object
-                                || !doc.RootElement.TryGetProperty("shazamStage", out var phase)
+                            if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                            // Track the recognizer's temporary decode target so the
+                            // host can delete it after a hard process-tree kill that
+                            // removes the script before its own cleanup could run.
+                            if (doc.RootElement.TryGetProperty("decodeTempPath", out var decodeTemp)
+                                && decodeTemp.ValueKind == JsonValueKind.String)
+                            {
+                                decodeTempPath = decodeTemp.GetString();
+                            }
+
+                            if (!doc.RootElement.TryGetProperty("shazamStage", out var phase)
                                 || phase.ValueKind != JsonValueKind.String) continue;
                             var next = Array.IndexOf(stages, phase.GetString());
                             if (next <= Volatile.Read(ref stageIndex)) continue;
@@ -833,6 +847,11 @@ public sealed class ShazamRecognitionService : IDisposable
                 catch (OperationCanceledException)
                 {
                     TryTerminateRecognizerProcess(process);
+                    // A cancelled run still must not leak the decode temp file:
+                    // wait bounded for the stderr drain that carries its path
+                    // before the finally below performs the cleanup.
+                    try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(1)); }
+                    catch (TimeoutException) { /* Leftover cleanup reads whatever arrived. */ }
                     throw;
                 }
 
@@ -902,7 +921,54 @@ public sealed class ShazamRecognitionService : IDisposable
         }
         finally
         {
+            // The script deletes its own temporary decode file on success, failure
+            // and cancellation; this covers a process-tree kill that removes the
+            // script before its cleanup could run.
+            CleanupLeftoverDecodeTemp(decodeTempPath);
             _recognizerGate.Release();
+        }
+    }
+
+    private void CleanupLeftoverDecodeTemp(string? decodeTempPath)
+    {
+        if (string.IsNullOrWhiteSpace(decodeTempPath) || !File.Exists(decodeTempPath))
+        {
+            return;
+        }
+
+        // The recognizer's decode targets always carry this mkstemp prefix
+        // inside the shared temp directory; reject anything else third-party
+        // stderr output could ever inject before touching the file system.
+        var expectedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+        var actualRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
+            Path.GetDirectoryName(decodeTempPath) ?? string.Empty));
+        var prefixOk = Path.GetFileName(decodeTempPath).StartsWith("shazam-decode-", StringComparison.Ordinal);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var rootOk = string.Equals(expectedRoot, actualRoot, comparison)
+            || actualRoot.StartsWith(expectedRoot + Path.DirectorySeparatorChar, comparison);
+        if (!prefixOk || !rootOk)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Ignoring unrecognized Shazam decode temp path {Path}.", decodeTempPath);
+            }
+            return;
+        }
+
+        try
+        {
+            File.Delete(decodeTempPath);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Deleted Shazam recognizer temporary decode file {Path}.", decodeTempPath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Could not delete Shazam recognizer temporary decode file {Path}.", decodeTempPath);
+            }
         }
     }
 
@@ -1006,6 +1072,23 @@ public sealed class ShazamRecognitionService : IDisposable
         startInfo.ArgumentList.Add(RecognizerFingerprintTimeoutSeconds.ToString(CultureInfo.InvariantCulture));
         startInfo.ArgumentList.Add("--max-retries");
         startInfo.ArgumentList.Add(RecognizerScriptMaxRetries.ToString(CultureInfo.InvariantCulture));
+        // E-AC-3/Atmos audio needs an FFmpeg decode before fingerprinting; reuse
+        // the host's existing FFmpeg configuration instead of making the script
+        // guess. The script keeps its direct path when no tool is resolvable.
+        var ffmpegPath = FfmpegPathResolver.ResolveExecutable();
+        if (!string.IsNullOrWhiteSpace(ffmpegPath))
+        {
+            startInfo.ArgumentList.Add("--ffmpeg");
+            startInfo.ArgumentList.Add(ffmpegPath);
+        }
+
+        var ffprobePath = FfmpegPathResolver.ResolveFfprobeExecutable();
+        if (!string.IsNullOrWhiteSpace(ffprobePath))
+        {
+            startInfo.ArgumentList.Add("--ffprobe");
+            startInfo.ArgumentList.Add(ffprobePath);
+        }
+
         startInfo.Environment["PYTHONUNBUFFERED"] = "1";
         return startInfo;
     }

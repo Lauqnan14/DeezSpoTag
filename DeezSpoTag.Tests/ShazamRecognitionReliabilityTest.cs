@@ -832,6 +832,490 @@ public sealed class ShazamRecognitionReliabilityTest
         Assert.Single(File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
     }
 
+    // ---------------------------------------------------------------------
+    // Audio preparation for fingerprinting (E-AC-3 Atmos decode support).
+    // The real recognize.py runs with a stubbed shazamio module so the tests
+    // exercise the full preparation flow (ffprobe probe, FFmpeg decode, temp
+    // cleanup) without touching the Shazam network.
+    // ---------------------------------------------------------------------
+
+    private const string RecognizerShimPython = """
+        import asyncio, importlib.util, sys, types
+        scenario = sys.argv[2]
+        audio = sys.argv[3]
+        log = sys.argv[4]
+        retry = types.ModuleType('aiohttp_retry')
+        retry.ExponentialRetry = lambda **kw: kw
+        sys.modules['aiohttp_retry'] = retry
+        fake = types.ModuleType('shazamio')
+        class RateLimited(Exception): pass
+        fake.RateLimited = RateLimited
+        fake.HTTPClient = lambda **kw: kw
+        fake.SearchParams = lambda **kw: kw
+        class Core:
+            async def recognize_path(self, value, options):
+                assert options['segment_duration_seconds'] == 12
+                with open(log, 'a') as f: f.write(value + '\n')
+                if scenario == 'slow-recognize':
+                    await asyncio.sleep(2)
+                return types.SimpleNamespace(timezone='UTC', timestamp=1,
+                    signature=types.SimpleNamespace(uri='sig-uri', samples=1000))
+        class Client:
+            async def request(self, method, url, **kw):
+                with open(log, 'a') as f: f.write('REQUEST ' + url + '\n')
+                return {'matches':[{}], 'track':{'key':'123','title':'Song','subtitle':'Artist'}}
+        class Shazam:
+            def __init__(self, **kw):
+                self.language = 'en-US'; self.endpoint_country = 'US'
+                self.core_recognizer = Core(); self.http_client = Client()
+            def headers(self): return {'Accept-Language': self.language}
+        fake.Shazam = Shazam
+        sys.modules['shazamio'] = fake
+        spec = importlib.util.spec_from_file_location('recognize', sys.argv[1])
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        argv = ['recognize.py', audio, '--signature-seconds', '12', '--timeout', '5']
+        if sys.argv[5] != '-':
+            argv += ['--ffmpeg', sys.argv[5]]
+        if sys.argv[6] != '-':
+            argv += ['--ffprobe', sys.argv[6]]
+        if sys.argv[7] != '-':
+            argv += ['--fingerprint-timeout', sys.argv[7]]
+        else:
+            argv += ['--fingerprint-timeout', '5']
+        sys.argv = argv
+        sys.exit(module.main())
+        """;
+
+    private sealed record RecognizerShimRun(int ExitCode, string Stdout, string Stderr);
+
+    private static async Task<RecognizerShimRun> RunRecognizerShimAsync(
+        string scriptPath, string scenario, string audioPath, string logPath, string tempDir,
+        string? ffmpeg = null, string? ffprobe = null, string? fingerprintTimeout = null)
+    {
+        var start = new ProcessStartInfo("python3")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        // Redirect the recognizer's temporary decode files into a test-owned
+        // directory so leftover files are observable assertions, not leaks.
+        start.Environment["TMPDIR"] = tempDir;
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add(RecognizerShimPython);
+        start.ArgumentList.Add(scriptPath);
+        start.ArgumentList.Add(scenario);
+        start.ArgumentList.Add(audioPath);
+        start.ArgumentList.Add(logPath);
+        start.ArgumentList.Add(ffmpeg ?? "-");
+        start.ArgumentList.Add(ffprobe ?? "-");
+        start.ArgumentList.Add(fingerprintTimeout ?? "-");
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await process.WaitForExitAsync(timeout.Token);
+        return new RecognizerShimRun(process.ExitCode, await stdout, await stderr);
+    }
+
+    private static string? ResolveFfmpegForFixture()
+    {
+        var type = typeof(ShazamRecognitionService).Assembly
+            .GetType("DeezSpoTag.Web.Services.FfmpegPathResolver");
+        var method = type?.GetMethod("ResolveExecutable",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+        return method?.Invoke(null, Array.Empty<object>()) as string;
+    }
+
+    private static async Task<string?> CreateAudioFixture(string directory, string fileName, string codecArguments)
+    {
+        var ffmpeg = ResolveFfmpegForFixture();
+        if (ffmpeg is null)
+        {
+            return null; // No ffmpeg on this host; the fake-runtime tests carry the flow coverage.
+        }
+
+        var output = Path.Combine(directory, fileName);
+        Directory.CreateDirectory(directory);
+        var start = new ProcessStartInfo(ffmpeg)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        start.ArgumentList.Add("-y");
+        start.ArgumentList.Add("-hide_banner");
+        start.ArgumentList.Add("-loglevel");
+        start.ArgumentList.Add("error");
+        start.ArgumentList.Add("-f");
+        start.ArgumentList.Add("lavfi");
+        start.ArgumentList.Add("-i");
+        start.ArgumentList.Add("sine=frequency=1000:duration=6");
+        foreach (var argument in codecArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            start.ArgumentList.Add(argument);
+        }
+        start.ArgumentList.Add(output);
+        using var process = Process.Start(start)!;
+        var fixtureStderr = process.StandardError.ReadToEndAsync();
+        process.WaitForExit(30000);
+        Assert.True(process.ExitCode == 0,
+            $"fixture generation failed: {process.ExitCode} {await fixtureStderr}");
+        Assert.True(File.Exists(output), "fixture file must exist after generation");
+        return output;
+    }
+
+    private static string Sha256Hex(string path)
+        => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+
+    private static string WriteFakeTool(string directory, string name, string logPath, string body)
+    {
+        var fake = Path.Combine(directory, name);
+        File.WriteAllText(fake, $"#!/usr/bin/env bash\necho \"$*\" >> '{logPath}'\n{body}");
+        File.SetUnixFileMode(fake, UnixFileMode.UserRead | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        return fake;
+    }
+
+    private static (IReadOnlyList<string> ValueLines, IReadOnlyList<string> RequestLines) ReadRecognizerLog(string logPath)
+    {
+        if (!File.Exists(logPath))
+        {
+            return (Array.Empty<string>(), Array.Empty<string>());
+        }
+
+        var lines = File.ReadAllLines(logPath).Where(line => line.Length > 0).ToList();
+        return (
+            lines.Where(line => !line.StartsWith("REQUEST ", StringComparison.Ordinal)).ToList(),
+            lines.Where(line => line.StartsWith("REQUEST ", StringComparison.Ordinal)).ToList());
+    }
+
+    [Fact]
+    public async Task Eac3AtmosFixture_IsDecodedIntoTemporaryPcmForFingerprinting()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return; // TMPDIR redirection and unix file modes below.
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "atmos-track.mp4", "-c:a eac3 -b:a 384k");
+        if (audio is null) return;
+        var before = Sha256Hex(audio);
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+
+        var run = await RunRecognizerShimAsync(script, "recognize", audio, log, tempDir);
+
+        Assert.True(run.ExitCode == 0, run.Stderr + run.Stdout);
+        var json = JsonDocument.Parse(run.Stdout).RootElement;
+        Assert.True(json.GetProperty("ok").GetBoolean(), run.Stdout);
+        Assert.Equal("123", json.GetProperty("summary").GetProperty("trackId").GetString());
+        Assert.True(json.GetProperty("timings").TryGetProperty("decode", out _), run.Stderr);
+        var (values, requests) = ReadRecognizerLog(log);
+        var value = Assert.Single(values);
+        _ = Assert.Single(requests);
+        Assert.EndsWith(".wav", value);
+        Assert.NotEqual(audio, value);
+        Assert.False(File.Exists(value), "the temporary decode file must be deleted after a successful run");
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+        Assert.Equal(before, Sha256Hex(audio));
+    }
+
+    [Fact]
+    public async Task SupportedFlacFixture_KeepsTheDirectRecognitionPath()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "track.flac", "-c:a flac");
+        if (audio is null) return;
+        var before = Sha256Hex(audio);
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+
+        var run = await RunRecognizerShimAsync(script, "recognize", audio, log, tempDir);
+
+        Assert.True(run.ExitCode == 0, run.Stderr + run.Stdout);
+        var json = JsonDocument.Parse(run.Stdout).RootElement;
+        Assert.True(json.GetProperty("ok").GetBoolean(), run.Stdout);
+        Assert.False(json.GetProperty("timings").TryGetProperty("decode", out _),
+            "a supported codec must not take the decode path");
+        var (values, requests) = ReadRecognizerLog(log);
+        Assert.Equal(audio, Assert.Single(values));
+        _ = Assert.Single(requests);
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+        Assert.Equal(before, Sha256Hex(audio));
+    }
+
+    [Theory]
+    [InlineData("failing-ffmpeg")]
+    [InlineData("missing-ffmpeg")]
+    public async Task Eac3DecodeFailure_IsReportedAsAudioDecodeWithoutShazamRequest(string scenario)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "atmos-track.mp4", "-c:a eac3 -b:a 384k");
+        if (audio is null) return;
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+        var ffmpeg = scenario == "failing-ffmpeg"
+            ? WriteFakeTool(env.ContentRootPath, "shazam-fake-ffmpeg-failing", log, "exit 3")
+            : Path.Combine(env.ContentRootPath, "no-such-ffmpeg");
+
+        var run = await RunRecognizerShimAsync(script, "recognize", audio, log, tempDir, ffmpeg: ffmpeg);
+
+        Assert.Equal(1, run.ExitCode);
+        var json = JsonDocument.Parse(run.Stdout).RootElement;
+        Assert.False(json.GetProperty("ok").GetBoolean(), run.Stdout);
+        Assert.Equal("decode", json.GetProperty("stage").GetString());
+        Assert.Equal("audio-decode", json.GetProperty("failureKind").GetString());
+        var error = json.GetProperty("error").GetString()!;
+        Assert.Contains("audio decode failed", error);
+        if (scenario == "failing-ffmpeg")
+        {
+            Assert.Contains("FFmpeg exited with code 3", error);
+        }
+        else
+        {
+            Assert.Contains("FFmpeg is not available", error);
+        }
+
+        var (_, requests) = ReadRecognizerLog(log);
+        Assert.Empty(requests);
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+    }
+
+    [Fact]
+    public async Task DecodeTimeout_TerminatesFfmpegAndCleansTheTemporaryFile()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "atmos-track.mp4", "-c:a eac3 -b:a 384k");
+        if (audio is null) return;
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+        var fake = WriteFakeTool(env.ContentRootPath, "shazam-fake-ffmpeg-timeout", log, "exec sleep 30");
+
+        var run = await RunRecognizerShimAsync(script, "recognize", audio, log, tempDir,
+            ffmpeg: fake, fingerprintTimeout: "0.3");
+
+        Assert.Equal(1, run.ExitCode);
+        var json = JsonDocument.Parse(run.Stdout).RootElement;
+        Assert.False(json.GetProperty("ok").GetBoolean(), run.Stdout);
+        Assert.Equal("decode", json.GetProperty("stage").GetString());
+        Assert.Equal("audio-decode", json.GetProperty("failureKind").GetString());
+        Assert.Contains("timed out", json.GetProperty("error").GetString());
+        var (values, requests) = ReadRecognizerLog(log);
+        Assert.Empty(requests);
+        var tempPath = Assert.Single(values).Split(' ')[^1];
+        Assert.False(File.Exists(tempPath), "the temporary decode file must be deleted after a timeout");
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+
+        // exec sleep 30 replaces the shell, so the killed pid is the fake ffmpeg itself.
+        try
+        {
+            using var pgrep = Process.Start(new ProcessStartInfo("pgrep", "-f shazam-fake-ffmpeg-timeout")
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!;
+            pgrep.WaitForExit(2000);
+            Assert.Equal(1, pgrep.ExitCode);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // pgrep is not installed; the exit-code and cleanup assertions above carry the proof.
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentEac3RecognitionAttempts_DecodeIntoSeparateTemporaryPaths()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "atmos-track.mp4", "-c:a eac3 -b:a 384k");
+        if (audio is null) return;
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+
+        var first = RunRecognizerShimAsync(script, "slow-recognize", audio, log, tempDir);
+        var second = RunRecognizerShimAsync(script, "slow-recognize", audio, log, tempDir);
+        await Task.WhenAll(first, second);
+
+        var runs = new[] { await first, await second };
+        Assert.All(runs, run => Assert.True(run.ExitCode == 0, run.Stderr + run.Stdout));
+        Assert.All(runs, run =>
+        {
+            var json = JsonDocument.Parse(run.Stdout).RootElement;
+            Assert.True(json.GetProperty("ok").GetBoolean(), run.Stdout);
+        });
+        var (values, requests) = ReadRecognizerLog(log);
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(2, values.Count);
+        Assert.NotEqual(values[0], values[1]);
+        Assert.All(values, value => Assert.EndsWith(".wav", value));
+        Assert.All(values, value => Assert.False(File.Exists(value)));
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+    }
+
+    [Fact]
+    public void RecognizerStartInfo_PassesResolvedFfmpegToolsToTheScript()
+    {
+        using var env = new EnvironmentFixture();
+        var bin = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "ffbin"));
+        var ffmpegFake = Path.Combine(bin.FullName, OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+        var ffprobeFake = Path.Combine(bin.FullName, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+        File.WriteAllText(ffmpegFake, string.Empty);
+        File.WriteAllText(ffprobeFake, string.Empty);
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, "print('stub recognizer')\n");
+        using var service = CreateService(env);
+        var method = typeof(ShazamRecognitionService).GetMethod(
+            "CreateRecognizerProcessStartInfo", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var originalFfmpeg = Environment.GetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH");
+        var originalFfprobe = Environment.GetEnvironmentVariable("DEEZSPOTAG_FFPROBE_PATH");
+        try
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", ffmpegFake);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFPROBE_PATH", ffprobeFake);
+
+            var startInfo = (ProcessStartInfo)method.Invoke(
+                service, [script, "song.flac", "python3", (int?)null])!;
+
+            var arguments = startInfo.ArgumentList;
+            Assert.Contains("--ffmpeg", arguments);
+            Assert.Equal(ffmpegFake, arguments[arguments.IndexOf("--ffmpeg") + 1]);
+            Assert.Contains("--ffprobe", arguments);
+            Assert.Equal(ffprobeFake, arguments[arguments.IndexOf("--ffprobe") + 1]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", originalFfmpeg);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFPROBE_PATH", originalFfprobe);
+        }
+    }
+
+    [Fact]
+    public async Task Cancellation_DeletesTheTemporaryDecodeFileAfterKillingTheTree()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        // The host only cleans up decode targets inside the shared temp root;
+        // the test must place its target where the production script does.
+        var tempDir = Directory.CreateTempSubdirectory("shazam-decode-test-").FullName;
+        var decodeTarget = Path.Combine(tempDir, "shazam-decode-launcher.wav");
+        File.WriteAllText(script, $$"""
+            import json,sys,time
+            print(json.dumps({"shazamStage": "fingerprint", "decodeTempPath": {{JsonSerializer.Serialize(decodeTarget)}}}), file=sys.stderr, flush=True)
+            open({{JsonSerializer.Serialize(decodeTarget)}}, 'w').close()
+            time.sleep(30)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+        try
+        {
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Run(service, cancellation.Token));
+
+            Assert.False(File.Exists(decodeTarget),
+                "the host must delete the temporary decode file after killing the recognizer tree");
+            Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task Cancellation_IgnoresAnnouncedDecodePathsOutsideTheRecognizerNamespace()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        var decoy = Path.Combine(env.ContentRootPath, "victim.txt");
+        File.WriteAllText(script, $$"""
+            import json,sys,time
+            print(json.dumps({"shazamStage": "fingerprint", "decodeTempPath": {{JsonSerializer.Serialize(decoy)}}}), file=sys.stderr, flush=True)
+            time.sleep(30)
+            """);
+        File.WriteAllText(decoy, "must not be deleted");
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Run(service, cancellation.Token));
+
+        Assert.True(File.Exists(decoy), "a non-decode-namespace path must never be deleted by the host");
+    }
+
+    [Fact]
+    public async Task HungFfprobe_FallsBackToTheDirectRecognitionPath()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var script = Path.Combine(RepoRoot(), "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py");
+        using var env = new EnvironmentFixture();
+        var audio = await CreateAudioFixture(env.ContentRootPath, "atmos-track.mp4", "-c:a eac3 -b:a 384k");
+        if (audio is null) return;
+        var before = Sha256Hex(audio);
+        var log = Path.Combine(env.ContentRootPath, "recognizer.log");
+        var tempDir = Directory.CreateDirectory(Path.Combine(env.ContentRootPath, "tmpdec")).FullName;
+        var fakeProbe = WriteFakeTool(env.ContentRootPath, "shazam-fake-ffprobe-hang", log, "exec sleep 30");
+
+        var run = await RunRecognizerShimAsync(script, "recognize", audio, log, tempDir,
+            ffprobe: fakeProbe, fingerprintTimeout: "8");
+
+        Assert.True(run.ExitCode == 0, run.Stderr + run.Stdout);
+        Assert.Contains("did not answer within", run.Stderr);
+        var (_, requests) = ReadRecognizerLog(log);
+        // An undeterminable codec must keep the existing direct path: the
+        // recognizer receives the original file, not a temporary decode. The
+        // fake probe also echoes its own arguments into the log; those lines
+        // start with the ffprobe flags and are not recognition values.
+        var values = ReadRecognizerLog(log).ValueLines
+            .Where(line => !line.StartsWith("-v ", StringComparison.Ordinal)).ToList();
+        Assert.Equal(audio, Assert.Single(values));
+        _ = Assert.Single(requests);
+        Assert.Empty(Directory.GetFiles(tempDir, "shazam-decode-*"));
+        Assert.Equal(before, Sha256Hex(audio));
+    }
+
     private static void WriteSecondWindowRateLimitScript(EnvironmentFixture env)
     {
         var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
