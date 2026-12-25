@@ -152,6 +152,8 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/ShazamRecognitionService.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs|DeezSpoTag.Web/Services/AutoTagService.JobLifecycle.cs)
         add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|EnhancementFingerprintRecoveryGuardrail|PreTagAlbumOrganizationBoundary|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|AutoTagTitleIdentity|AutoTagVariantTitleGuard|AutoTagRunnerMultiArtistHandling|ProviderAlbumIdentityReconciliation)Test$'
         add_test_names 'AutoTagReviewRoutingTest' ;;
+      DeezSpoTag.Web/Services/FfmpegPathResolver.cs)
+        add_tests_matching '^(ShazamRecognitionReliability)Test$' ;;
       DeezSpoTag.Web/Services/AutoTagService.Resume.cs|DeezSpoTag.Web/Services/AutoTagService.cs)
         add_tests_matching '^(AutoTagServiceEligibility|ManualEnhancementStartContract|AutoTagResumeTriggerPolicy)Test$'
         add_test_names 'AutoTagReviewBundleRoutingTest' ;;
