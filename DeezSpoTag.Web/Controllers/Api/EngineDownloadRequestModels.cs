@@ -29,5 +29,9 @@ public abstract class EngineDownloadTrackDtoBase
     public int SpotifyTrackNumber { get; set; }
     public int SpotifyDiscNumber { get; set; }
     public int SpotifyTotalTracks { get; set; }
+    public int TrackNumber { get; set; }
+    public int DiscNumber { get; set; }
+    public int TrackTotal { get; set; }
+    public int DiscTotal { get; set; }
     public bool UseAlbumTrackNumber { get; set; }
 }

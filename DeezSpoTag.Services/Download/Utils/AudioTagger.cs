@@ -458,20 +458,20 @@ public class AudioTagger
 
     private static void ApplyMp3TrackAndDiscMetadata(Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
-        if (save.TrackNumber)
+        if (save.TrackNumber && track.TrackNumber > 0)
         {
             tag.Track = (uint)track.TrackNumber;
-            if (save.TrackTotal && track.Album != null)
+            if (save.TrackTotal && track.Album?.TrackTotal > 0)
             {
                 tag.TrackCount = (uint)track.Album.TrackTotal;
             }
         }
 
-        if (save.DiscNumber)
+        if (save.DiscNumber && track.DiscNumber > 0)
         {
             tag.Disc = (uint)track.DiscNumber;
             var discTotal = track.Album?.DiscTotal;
-            if (save.DiscTotal && discTotal.HasValue)
+            if (save.DiscTotal && discTotal is > 0)
             {
                 tag.DiscCount = (uint)discTotal.Value;
             }
@@ -1614,17 +1614,17 @@ public class AudioTagger
             tag.AlbumArtists = new[] { ResolvePrimaryAlbumArtist(track) };
         }
 
-        if (save.TrackNumber)
+        if (save.TrackNumber && track.TrackNumber > 0)
         {
             tag.Track = (uint)track.TrackNumber;
         }
 
-        if (save.TrackTotal && track.Album != null)
+        if (save.TrackTotal && track.Album?.TrackTotal > 0)
         {
             tag.TrackCount = (uint)track.Album.TrackTotal;
         }
 
-        if (save.DiscNumber)
+        if (save.DiscNumber && track.DiscNumber > 0)
         {
             tag.Disc = (uint)track.DiscNumber;
         }
@@ -1632,7 +1632,7 @@ public class AudioTagger
         if (save.DiscTotal)
         {
             var discTotal = track.Album?.DiscTotal;
-            if (discTotal.HasValue)
+            if (discTotal is > 0)
             {
                 tag.DiscCount = (uint)discTotal.Value;
             }
@@ -1646,17 +1646,17 @@ public class AudioTagger
             file.AlbumArtist = ResolvePrimaryAlbumArtist(track);
         }
 
-        if (save.TrackNumber)
+        if (save.TrackNumber && track.TrackNumber > 0)
         {
             file.TrackNumber = track.TrackNumber;
         }
 
-        if (save.TrackTotal && track.Album != null)
+        if (save.TrackTotal && track.Album?.TrackTotal > 0)
         {
             file.TrackTotal = track.Album.TrackTotal;
         }
 
-        if (save.DiscNumber)
+        if (save.DiscNumber && track.DiscNumber > 0)
         {
             file.DiscNumber = track.DiscNumber;
         }
@@ -1664,7 +1664,7 @@ public class AudioTagger
         if (save.DiscTotal)
         {
             var discTotal = track.Album?.DiscTotal;
-            if (discTotal.HasValue)
+            if (discTotal is > 0)
             {
                 file.DiscTotal = discTotal.Value;
             }
@@ -1875,6 +1875,15 @@ public class AudioTagger
             var expectedAlbum = track.Album.Title;
             validators.Add(tag => MetadataValueEquals(tag.Album, expectedAlbum));
         }
+
+        if (save.TrackNumber && track.TrackNumber > 0)
+            validators.Add(tag => tag.TrackNumber == track.TrackNumber);
+        if (save.TrackTotal && track.Album?.TrackTotal > 0)
+            validators.Add(tag => tag.TrackTotal == track.Album.TrackTotal);
+        if (save.DiscNumber && track.DiscNumber > 0)
+            validators.Add(tag => tag.DiscNumber == track.DiscNumber);
+        if (save.DiscTotal && track.Album?.DiscTotal is > 0)
+            validators.Add(tag => tag.DiscTotal == track.Album.DiscTotal);
 
         if (save.Year && TryResolveMp4Year(track.Date, out var year))
         {
@@ -2662,10 +2671,10 @@ public class AudioTagger
 
     private static void ApplyGenericFallbackSequenceTags(TagLib.Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
-        if (save.TrackNumber) tag.Track = (uint)track.TrackNumber;
-        if (save.TrackTotal && track.Album != null) tag.TrackCount = (uint)track.Album.TrackTotal;
-        if (save.DiscNumber) tag.Disc = (uint)track.DiscNumber;
-        if (save.DiscTotal && track.Album?.DiscTotal.HasValue == true) tag.DiscCount = (uint)track.Album.DiscTotal.Value;
+        if (save.TrackNumber && track.TrackNumber > 0) tag.Track = (uint)track.TrackNumber;
+        if (save.TrackTotal && track.Album?.TrackTotal > 0) tag.TrackCount = (uint)track.Album.TrackTotal;
+        if (save.DiscNumber && track.DiscNumber > 0) tag.Disc = (uint)track.DiscNumber;
+        if (save.DiscTotal && track.Album?.DiscTotal is > 0) tag.DiscCount = (uint)track.Album.DiscTotal.Value;
     }
 
     private void ApplyGenericFallbackCatalogTags(TagLib.Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)

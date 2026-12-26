@@ -28,7 +28,10 @@ public sealed class SpotifyMetadataResolver : IMetadataResolver
 
     public async Task ResolveTrackAsync(Track track, DeezSpoTagSettings settings, CancellationToken cancellationToken)
     {
-        var spotifyId = await ResolveSpotifyIdAsync(track, cancellationToken);
+        var spotifyId = string.Equals(track.Source, SpotifySource, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(track.SourceId)
+            ? track.SourceId
+            : await ResolveSpotifyIdAsync(track, cancellationToken);
         if (string.IsNullOrWhiteSpace(spotifyId))
         {
             return;
@@ -39,7 +42,7 @@ public sealed class SpotifyMetadataResolver : IMetadataResolver
 
         var metadata = await _metadataService.FetchByUrlAsync($"https://open.spotify.com/track/{normalizedSpotifyId}", cancellationToken);
         var summary = metadata?.TrackList?.FirstOrDefault();
-        if (summary == null)
+        if (summary == null || !string.Equals(summary.Id, normalizedSpotifyId, StringComparison.Ordinal))
         {
             return;
         }
@@ -62,6 +65,9 @@ public sealed class SpotifyMetadataResolver : IMetadataResolver
         var artistName = ResolveArtistName(track, summary);
         ApplyArtist(track, artistName);
         ApplyAlbum(track, summary, artistName);
+        if (summary.TrackNumber is > 0) track.TrackNumber = summary.TrackNumber.Value;
+        if (summary.DiscNumber is > 0) track.DiscNumber = summary.DiscNumber.Value;
+        if (track.Album != null && summary.TrackTotal is > 0) track.Album.TrackTotal = summary.TrackTotal.Value;
         ApplyExplicit(track, summary);
         ApplyLabelAndGenres(track, summary);
         ApplyCopyright(track, summary);

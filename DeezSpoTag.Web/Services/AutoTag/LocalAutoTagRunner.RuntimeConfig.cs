@@ -229,6 +229,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             Platforms = raw.Platforms ?? new List<string>(),
             GenreIntelligence = raw.GenreIntelligence ?? new AutoTagGenreIntelligenceSettings(),
             DownloadTagSource = raw.DownloadTagSource,
+            QueuedReleaseNumbering = raw.QueuedReleaseNumbering == null
+                ? null
+                : new Dictionary<string, QueuedReleaseNumbering>(raw.QueuedReleaseNumbering, StringComparer.OrdinalIgnoreCase),
             Path = raw.Path,
             TargetFiles = raw.TargetFiles?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList(),
             PriorityTargetFiles = raw.PriorityTargetFiles?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList(),

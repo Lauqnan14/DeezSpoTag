@@ -101,6 +101,8 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public int SpotifyDiscNumber { get; set; }
     public int SpotifyTotalTracks { get; set; }
     public bool UseAlbumTrackNumber { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AppliedPlaylistCompilation { get; set; }
     public string SpotifyId { get; set; } = "";
 
     /// <summary>

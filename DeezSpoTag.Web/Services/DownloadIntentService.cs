@@ -2318,10 +2318,7 @@ public sealed class DownloadIntentService
             DisplayCoverUrl: intent.DisplayCoverUrl,
             DisplayCoverIdentityKey: intent.DisplayCoverIdentityKey,
             Album: ResolveResolvedAlbumForAtmos(intent.Album, resolvedAtmosTrack!.Album),
-            AlbumArtist: FirstNonEmpty(intent.AlbumArtist, resolvedAtmosTrack!.Artist, intent.Artist),
-            Metadata: new QueuePreResolutionPayload.ResolvedMetadata(
-                TrackNumber: resolvedAtmosTrack.TrackNumber > 0 ? resolvedAtmosTrack.TrackNumber : intent.TrackNumber,
-                DiscNumber: resolvedAtmosTrack.DiscNumber > 0 ? resolvedAtmosTrack.DiscNumber : intent.DiscNumber));
+            AlbumArtist: FirstNonEmpty(intent.AlbumArtist, resolvedAtmosTrack!.Artist, intent.Artist));
     }
 
     /// <summary>
@@ -8583,10 +8580,6 @@ public sealed class DownloadIntentService
         payload.MultiQualityAtmosSecondary = request.IsMultiQualitySecondary;
         ApplyIntentMetadata(payload, request.Intent);
         payload.TidalId = resolvedTidalAtmosId;
-        if (resolvedAtmosTrack!.TrackNumber > 0)
-            payload.TrackNumber = payload.SpotifyTrackNumber = resolvedAtmosTrack.TrackNumber;
-        if (resolvedAtmosTrack.DiscNumber > 0)
-            payload.DiscNumber = payload.SpotifyDiscNumber = resolvedAtmosTrack.DiscNumber;
         payload.Isrc = FirstNonEmpty(resolvedAtmosTrack?.Isrc, request.Intent.Isrc) ?? string.Empty;
         payload.Album = ResolveResolvedAlbumForAtmos(request.Intent.Album, resolvedAtmosTrack?.Album) ?? string.Empty;
         payload.AlbumArtist = FirstNonEmpty(
@@ -8663,10 +8656,6 @@ public sealed class DownloadIntentService
         payload.MultiQualityAtmosSecondary = request.IsMultiQualitySecondary;
         ApplyIntentMetadata(payload, request.Intent);
         payload.AmazonId = amazonTrack.Id;
-        if (amazonTrack.TrackNumber > 0)
-            payload.TrackNumber = payload.SpotifyTrackNumber = amazonTrack.TrackNumber;
-        if (amazonTrack.DiscNumber > 0)
-            payload.DiscNumber = payload.SpotifyDiscNumber = amazonTrack.DiscNumber;
 
         var enqueueDecision = await EnqueueItemAsync(
             payload,
@@ -9048,9 +9037,9 @@ public sealed class DownloadIntentService
         where TPayload : class
     {
         dynamic p = payload;
-        var trackNumber = ResolveIntentTrackNumber(intent, p.SpotifyTrackNumber);
-        var discNumber = ResolveIntentDiscNumber(intent, p.SpotifyDiscNumber);
-        var trackTotal = ResolveIntentTrackTotal(intent, p.SpotifyTotalTracks);
+        var trackNumber = ResolveIntentTrackNumber(intent, p.TrackNumber > 0 ? p.TrackNumber : p.SpotifyTrackNumber);
+        var discNumber = ResolveIntentDiscNumber(intent, p.DiscNumber > 0 ? p.DiscNumber : p.SpotifyDiscNumber);
+        var trackTotal = ResolveIntentTrackTotal(intent, p.TrackTotal > 0 ? p.TrackTotal : p.SpotifyTotalTracks);
 
         p.ReleaseDate = ResolveIntentReleaseDate(intent, p.ReleaseDate);
         p.TrackNumber = trackNumber;
@@ -9154,7 +9143,7 @@ public sealed class DownloadIntentService
             return existingDiscNumber;
         }
 
-        return 1;
+        return 0;
     }
 
     private static int ResolveIntentTrackTotal(DownloadIntent intent, int existingTrackTotal)
@@ -9574,6 +9563,10 @@ public sealed class DownloadIntentService
         payload.ReleaseDate = context.ReleaseDate;
         payload.DurationSeconds = ResolveTrustedQueueDurationSeconds(intent, context.ContentType, context.DurationSeconds);
         payload.Position = intent.Position;
+        payload.TrackNumber = intent.TrackNumber;
+        payload.DiscNumber = intent.DiscNumber;
+        payload.TrackTotal = intent.TrackTotal;
+        payload.DiscTotal = intent.DiscTotal;
         payload.SpotifyId = intent.SpotifyId ?? string.Empty;
         payload.SpotifyArtistId = intent.SpotifyArtistId ?? string.Empty;
         // The matrix identity is the resolved song; the exact selected video is provenance.

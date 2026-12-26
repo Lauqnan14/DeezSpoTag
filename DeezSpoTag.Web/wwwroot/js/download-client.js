@@ -897,6 +897,10 @@ DeezSpoTag.DownloadClient = {
                     displayCoverUrl: metadata?.displayCoverUrl || undefined,
                     durationMs: Number(metadata?.durationMs || 0) || undefined,
                     position: Number(metadata?.position || 0) || undefined,
+                    trackNumber: Number(metadata?.trackNumber || 0) || undefined,
+                    trackTotal: Number(metadata?.trackTotal || 0) || undefined,
+                    discNumber: Number(metadata?.discNumber || 0) || undefined,
+                    discTotal: Number(metadata?.discTotal || 0) || undefined,
                     allowQualityUpgrade: intentContext.allowQualityUpgrade,
 
                     // The peer file the reader chose in the Soulseek tab. Sent only when there is one: with
@@ -1088,7 +1092,8 @@ DeezSpoTag.DownloadClient = {
                     albumArtist: ctx.options?.metadata?.albumArtist || undefined,
                     cover: ctx.options?.metadata?.cover || undefined,
                     durationMs: Number(ctx.options?.metadata?.durationMs || 0) || undefined,
-                    position: Number(ctx.options?.metadata?.position || 0) || undefined
+                    position: Number(ctx.options?.metadata?.position || 0) || undefined,
+                    trackNumber: Number(ctx.options?.metadata?.trackNumber || 0) || undefined
                 }],
                 destinationFolderId: ctx.destinationId
             })
@@ -1218,6 +1223,7 @@ DeezSpoTag.DownloadClient = {
                 cover: metadata?.cover || undefined,
                 durationMs: Number(metadata?.durationMs || 0) || undefined,
                 position: Number(metadata?.position || 0) || undefined,
+                trackNumber: Number(metadata?.trackNumber || 0) || undefined,
                 allowQualityUpgrade: intentContext.allowQualityUpgrade
             }],
             destinationFolderId: destinationId,

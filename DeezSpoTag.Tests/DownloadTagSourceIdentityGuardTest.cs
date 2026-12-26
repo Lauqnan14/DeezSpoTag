@@ -7,6 +7,7 @@ using DeezSpoTag.Core.Models;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Metadata;
+using DeezSpoTag.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -175,11 +176,92 @@ public sealed class DownloadTagSourceIdentityGuardTest
         Assert.Equal("123327344", payload.QobuzId);
     }
 
+    [Fact]
+    public async Task DownloadMetadataOverride_PreservesSelectedReleaseNumbering()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IMetadataResolver, AlternateReleaseResolver>();
+        services.AddSingleton<IMetadataResolverRegistry, MetadataResolverRegistry>();
+        using var provider = services.BuildServiceProvider();
+        var payload = new TestQueueItem
+        {
+            Title = "Song", Artist = "Artist", Album = "Selected Release",
+            Isrc = "USABC1234567", TrackNumber = 6, TrackTotal = 12, DiscNumber = 2, DiscTotal = 2
+        };
+        var track = EngineAudioPostDownloadHelper.BuildTrackContext(payload, new DeezSpoTagSettings(),
+            new DeezSpoTag.Services.Download.Utils.EnhancedPathTemplateProcessor(
+                NullLogger<DeezSpoTag.Services.Download.Utils.EnhancedPathTemplateProcessor>.Instance),
+            "qobuz", "42").Track;
+
+        await EngineAudioPostDownloadHelper.ApplyProfileMetadataOverrideAsync(
+            new EngineAudioPostDownloadHelper.ProfileMetadataOverrideRequest(
+                track, payload, new DeezSpoTagSettings(), provider, "qobuz",
+                DownloadTagSourceHelper.DeezerSource, NullLogger.Instance, CancellationToken.None));
+
+        Assert.Equal("Selected Release", track.Album?.Title);
+        Assert.Equal(6, track.TrackNumber);
+        Assert.Equal(12, track.Album?.TrackTotal);
+        Assert.Equal(2, track.DiscNumber);
+        Assert.Equal(2, track.Album?.DiscTotal);
+    }
+
+    [Fact]
+    public void SpotifyResolverSummary_CopiesReleaseNumberingOntoTrack()
+    {
+        var track = new Track
+        {
+            Title = "Song", MainArtist = new Artist("Artist"), Album = new Album("Album")
+        };
+        var summary = new SpotifyTrackSummary(
+            "id", "Song", "Artist", "Album", 180000, "https://open.spotify.com/track/id", null, "ISRC1",
+            TrackNumber: 6, DiscNumber: 2, TrackTotal: 12);
+        var applySummary = typeof(SpotifyMetadataResolver).GetMethod(
+            "ApplySummary", BindingFlags.NonPublic | BindingFlags.Static)!;
+        applySummary.Invoke(null, [track, summary]);
+        Assert.Equal(6, track.TrackNumber);
+        Assert.Equal(2, track.DiscNumber);
+        Assert.Equal(12, track.Album?.TrackTotal);
+    }
+
+    [Fact]
+    public void QobuzResolverEnrichment_CopiesReleaseNumberingOntoTrack()
+    {
+        var resolver = new QobuzMetadataResolver(null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<QobuzMetadataResolver>.Instance);
+        var track = new Track
+        {
+            Title = "Song", MainArtist = new Artist("Artist"), Album = new Album("Album")
+        };
+        var qobuzTrack = new DeezSpoTag.Core.Models.Qobuz.QobuzTrack
+        {
+            Id = 42, Title = "Song", TrackNumber = 6, MediaNumber = 2, ISRC = "ISRC1",
+            Album = new DeezSpoTag.Core.Models.Qobuz.QobuzAlbum { Id = "alb1", Title = "Album", TracksCount = 12 }
+        };
+        var enrich = typeof(QobuzMetadataResolver).GetMethod(
+            "EnrichTrackFromQobuz", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        enrich.Invoke(resolver, [track, qobuzTrack]);
+        Assert.Equal(6, track.TrackNumber);
+        Assert.Equal(2, track.DiscNumber);
+        Assert.Equal(12, track.Album?.TrackTotal);
+    }
+
     private static string? ResolveKnownDeezerId(Track track, EngineQueueItemBase payload)
         => ResolveKnownDeezerIdMethod.Invoke(null, new object[] { track, payload }) as string;
 
     private sealed class TestQueueItem : EngineQueueItemBase
     {
+    }
+
+    private sealed class AlternateReleaseResolver : IMetadataResolver
+    {
+        public string SourceKey => DownloadTagSourceHelper.DeezerSource;
+
+        public Task ResolveTrackAsync(Track track, DeezSpoTagSettings settings, CancellationToken cancellationToken)
+        {
+            track.Album = new Album("Another Release") { TrackTotal = 8, DiscTotal = 1 };
+            track.TrackNumber = 2;
+            track.DiscNumber = 1;
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class WrongTrackResolver : IMetadataResolver

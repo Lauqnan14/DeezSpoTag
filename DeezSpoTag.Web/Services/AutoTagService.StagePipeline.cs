@@ -35,6 +35,7 @@ public partial class AutoTagService
         keys.Add(AutoTagLiterals.ManualReleasePreferenceKey);
         keys.Add(AutoTagLiterals.ManualDestinationFolderIdKey);
         keys.Add(AutoTagLiterals.ManualForceFingerprintKey);
+        keys.Add("queuedReleaseNumbering");
         return keys;
     }
 

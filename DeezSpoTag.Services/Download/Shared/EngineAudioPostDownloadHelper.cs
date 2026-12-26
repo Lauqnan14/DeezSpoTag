@@ -305,6 +305,7 @@ public static partial class EngineAudioPostDownloadHelper
             track.Playlist = new Playlist("0", payload.CollectionName);
         }
 
+        payload.AppliedPlaylistCompilation = track.Playlist != null && settings.Tags.SavePlaylistAsCompilation;
         track.ApplySettings(settings);
 
         var downloadType = ResolveDownloadType(payload, downloadTypeResolver);
@@ -481,6 +482,20 @@ public static partial class EngineAudioPostDownloadHelper
             }
 
             PreserveRequestedAlbumTextStyle(originalTrack, request.Payload, request.Track, request.EngineName, source, request.Logger);
+            if (ResolveTrackNumber(request.Payload) > 0)
+            {
+                ApplyQueuedReleaseNumbering(request.Track, request.Payload);
+            }
+            else
+            {
+                // Once resolved, keep the same facts for the filename, tag writer and
+                // post-download enrichment. Playlist compilation is applied separately.
+                request.Payload.TrackNumber = Math.Max(request.Track.TrackNumber, 0);
+                request.Payload.DiscNumber = Math.Max(request.Track.DiscNumber, 0);
+                request.Payload.TrackTotal = Math.Max(request.Track.Album?.TrackTotal ?? 0, 0);
+                request.Payload.DiscTotal = Math.Max(request.Track.Album?.DiscTotal ?? 0, 0);
+                request.Payload.Album = request.Track.Album?.Title ?? request.Payload.Album;
+            }
             ApplyResolvedTagSourceIdentity(request.Track, request.Payload, source);
             request.Track.ApplySettings(request.Settings);
             return true;
@@ -1079,6 +1094,10 @@ public static partial class EngineAudioPostDownloadHelper
         int DurationSeconds,
         string? Source,
         string? SourceId,
+        int TrackNumber,
+        int DiscNumber,
+        int TrackTotal,
+        int? DiscTotal,
         IReadOnlyDictionary<string, string> Urls)
     {
         public static TrackMetadataSnapshot Capture(Track track)
@@ -1093,6 +1112,10 @@ public static partial class EngineAudioPostDownloadHelper
                 track.Duration,
                 track.Source,
                 track.SourceId,
+                track.TrackNumber,
+                track.DiscNumber,
+                track.Album?.TrackTotal ?? 0,
+                track.Album?.DiscTotal,
                 new Dictionary<string, string>(track.Urls, StringComparer.OrdinalIgnoreCase));
         }
 
@@ -1101,6 +1124,8 @@ public static partial class EngineAudioPostDownloadHelper
             track.Title = Title ?? string.Empty;
             track.ISRC = Isrc ?? string.Empty;
             track.Duration = DurationSeconds;
+            track.TrackNumber = TrackNumber;
+            track.DiscNumber = DiscNumber;
             track.ArtistString = ArtistString ?? string.Empty;
             track.ArtistsString = ArtistsString ?? string.Empty;
             track.Source = Source ?? string.Empty;
@@ -1121,6 +1146,11 @@ public static partial class EngineAudioPostDownloadHelper
             else if (!string.IsNullOrWhiteSpace(AlbumTitle))
             {
                 track.Album = new Album("0", AlbumTitle);
+            }
+            if (track.Album != null)
+            {
+                track.Album.TrackTotal = TrackTotal;
+                track.Album.DiscTotal = DiscTotal;
             }
         }
     }
@@ -1401,20 +1431,8 @@ public static partial class EngineAudioPostDownloadHelper
         return payload.SpotifyTotalTracks > 0 ? payload.SpotifyTotalTracks : 0;
     }
 
-    private static int ResolveDiscTotal(EngineQueueItemBase payload)
-    {
-        if (payload.DiscTotal > 0)
-        {
-            return payload.DiscTotal;
-        }
-
-        if (payload.DiscNumber > 0)
-        {
-            return payload.DiscNumber;
-        }
-
-        return payload.SpotifyDiscNumber > 0 ? payload.SpotifyDiscNumber : 1;
-    }
+    private static int? ResolveDiscTotal(EngineQueueItemBase payload)
+        => payload.DiscTotal > 0 ? payload.DiscTotal : null;
 
     private static int ResolveTrackNumber(EngineQueueItemBase payload)
     {
@@ -1433,7 +1451,20 @@ public static partial class EngineAudioPostDownloadHelper
             return payload.DiscNumber;
         }
 
-        return payload.SpotifyDiscNumber > 0 ? payload.SpotifyDiscNumber : 1;
+        return Math.Max(0, payload.SpotifyDiscNumber);
+    }
+
+    internal static void ApplyQueuedReleaseNumbering(Track track, EngineQueueItemBase payload)
+    {
+        var number = ResolveTrackNumber(payload);
+        if (number <= 0) return;
+
+        track.TrackNumber = number;
+        track.DiscNumber = ResolveDiscNumber(payload);
+        track.Album ??= new Album(payload.Album);
+        if (!string.IsNullOrWhiteSpace(payload.Album)) track.Album.Title = payload.Album;
+        track.Album.TrackTotal = ResolveTrackTotal(payload);
+        track.Album.DiscTotal = ResolveDiscTotal(payload);
     }
 
     public static async Task<string> ApplyPostDownloadSettingsAsync(

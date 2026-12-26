@@ -614,12 +614,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var capturedReleaseId = capturedIdentity.ValueFor(ProviderIdentityField.ReleaseId);
         var providerReleaseIdIsValid = capturedReleaseId is null
             || IsPlatformReleaseIdShapeValid(context.Platform, capturedReleaseId);
-        ApplyAlbumIdentityConsensus(
-            context,
-            validationBasis,
-            match.Track,
-            capturedIdentity,
-            hasAuthoritativeProviderResult: providerReleaseIdIsValid);
+        if (context.Plan.QueuedReleaseNumbers.TryGetValue(context.FileIndex, out var numbering)
+            && !ApplyQueuedReleaseNumbering(match.Track, numbering))
+        {
+            capturedIdentity = WithoutAlbumIdentity(capturedIdentity);
+        }
+        else
+        {
+            ApplyAlbumIdentityConsensus(
+                context, validationBasis, match.Track, capturedIdentity,
+                hasAuthoritativeProviderResult: providerReleaseIdIsValid);
+        }
         match.ProviderIdentity = MergeEstablishedIdentity(match.Track, capturedIdentity, context.Platform);
         if (isManualEnrichment && !context.Plan.FrozenManualReleases.ContainsKey(context.FileIndex))
         {

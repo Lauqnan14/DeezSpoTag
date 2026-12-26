@@ -229,6 +229,96 @@ public sealed class AutoTagConsistencyLifecycleTest
     }
 
     [Theory]
+    [InlineData("tidal", "stereo", true, 6)]
+    [InlineData("tidal", "atmos", false, 3)]
+    public async Task DownloadEnrichment_KeepsQueuedReleaseNumbering(
+        string engine, string contentType, bool overwrite, int trackNumber)
+    {
+        using var scope = new TempDataScope();
+        var catalogHandler = new AcceptingItunesHandler("Consistency Test Title", "Consistency Artist");
+        using var catalog = new HttpClient(catalogHandler);
+        var libraryRoot = Path.Combine(scope.Root, "Library");
+        using var harness = await Harness.CreateAsync(scope.Root, libraryRoot,
+            itunesMatcher: new ItunesMatcher(new ItunesClient(catalog, NullLogger<ItunesClient>.Instance)));
+        var staging = Path.Combine(scope.Root, "_incoming");
+        var payload = new DeezSpoTag.Services.Download.Tidal.TidalQueueItem
+        {
+            Title = "Consistency Test Title", Artist = "Consistency Artist", Album = "Consistency Album",
+            TrackNumber = trackNumber, TrackTotal = 12, DiscNumber = 2, DiscTotal = 2, Position = 37,
+            ContentType = contentType
+        };
+        var settings = new DeezSpoTagSettings { TracknameTemplate = "%tracknumber% - %title%", DownloadLocation = staging };
+        var templates = new DeezSpoTag.Services.Download.Utils.EnhancedPathTemplateProcessor(
+            NullLogger<DeezSpoTag.Services.Download.Utils.EnhancedPathTemplateProcessor>.Instance);
+        var track = DeezSpoTag.Services.Download.Shared.EngineAudioPostDownloadHelper
+            .BuildTrackContext(payload, settings, templates, engine, "123");
+        var stem = $"{trackNumber:D2} - Consistency Test Title";
+        Assert.Equal(stem, track.PathResult.Filename);
+        var extension = contentType == "atmos" ? ".m4a" : ".flac";
+        var path = CreateAudio(staging, track.PathResult.Filename + extension, atmos: contentType == "atmos");
+        var tagger = new DeezSpoTag.Services.Download.Utils.AudioTagger(
+            NullLogger<DeezSpoTag.Services.Download.Utils.AudioTagger>.Instance,
+            harness.Provider.GetRequiredService<DeezSpoTagSettingsService>());
+        await tagger.TagTrackAsync(extension, path, track.Track, new TagSettings
+        {
+            Title = true, Artist = true, Album = true, TrackNumber = true, TrackTotal = true,
+            DiscNumber = true, DiscTotal = true, Genre = false
+        });
+        var lyricsPath = Path.ChangeExtension(path, ".lrc");
+        await File.WriteAllTextAsync(lyricsPath, "[00:00.00] Test lyrics");
+        var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+        await queue.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: "numbering", Engine: engine, ArtistName: payload.Artist, TrackTitle: payload.Title,
+            Isrc: null, DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null,
+            SpotifyAlbumId: null, SpotifyArtistId: null, AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null,
+            DurationMs: null, DestinationFolderId: 1, QualityRank: null, QueueOrder: null, ContentType: contentType,
+            Status: "completed", PayloadJson: JsonSerializer.Serialize(new
+            {
+                filePath = path, payload.Album, payload.TrackNumber, payload.TrackTotal, payload.DiscNumber, payload.DiscTotal,
+                files = new[] { new { path }, new { path = lyricsPath } }
+            }), Progress: 100, Downloaded: 1, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
+        var queued = Assert.IsType<DownloadQueueItem>(await queue.GetByUuidAsync("numbering"));
+
+        var config = JsonSerializer.Serialize(new
+        {
+            platforms = new[] { "itunes" },
+            tags = new[] { "genre", "trackNumber", "trackTotal", "discNumber", "discTotal", "album" },
+            targetFiles = new[] { path },
+            enableShazam = false,
+            overwrite
+        });
+        config = DownloadOrchestrationService.AddQueuedReleaseNumbering(config, [queued], [path], staging);
+        var configPath = Path.Combine(scope.Root, "numbering-enrichment.json");
+        await File.WriteAllTextAsync(configPath, config);
+        var result = await harness.Provider.GetRequiredService<IAutoTagRunner>().RunAsync(
+            new AutoTagRunRequest("numbering", staging, configPath, _ => { }, _ => { }), CancellationToken.None);
+        Assert.True(result.Success, result.Error);
+        Assert.True(catalogHandler.Requests > 0);
+
+        var moveService = new AutoTagDownloadMoveService(queue,
+            harness.Provider.GetRequiredService<DeezSpoTagSettingsService>(),
+            harness.Provider.GetRequiredService<LibraryRepository>(),
+            harness.Provider.GetRequiredService<IServiceScopeFactory>(),
+            harness.Provider.GetRequiredService<QuickTagService>(), NullLogger<AutoTagDownloadMoveService>.Instance);
+        var moved = await moveService.MoveForRootWithSummaryAsync(staging,
+            new AutoTagOrganizerOptions { BatchScopedFilesOnly = true }, [path], [], CancellationToken.None);
+        Assert.Equal(0, moved.FailedCount);
+        var finalPath = Path.Combine(libraryRoot, stem + extension);
+        var finalLyrics = Path.Combine(libraryRoot, stem + ".lrc");
+        Assert.True(File.Exists(finalLyrics));
+        var reloaded = Assert.IsType<DownloadQueueItem>(await queue.GetByUuidAsync("numbering"));
+        Assert.Contains(finalPath, reloaded.FinalDestinationsJson);
+        Assert.Contains(finalLyrics, reloaded.FinalDestinationsJson);
+        using var tagged = TagLib.File.Create(finalPath);
+        Assert.Equal("Consistency Album", tagged.Tag.Album);
+        Assert.Equal((uint)trackNumber, tagged.Tag.Track);
+        Assert.Equal(12u, tagged.Tag.TrackCount);
+        Assert.Equal(2u, tagged.Tag.Disc);
+        Assert.Equal(2u, tagged.Tag.DiscCount);
+    }
+
+    [Theory]
     [InlineData("aye")]
     [InlineData("llcoolj")]
     [InlineData("isrc-only")]
@@ -1460,15 +1550,23 @@ public sealed class AutoTagConsistencyLifecycleTest
         }
     }
 
-    private static string CreateAudio(string directory, string fileName)
+    private static string CreateAudio(string directory, string fileName, bool atmos = false)
     {
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, fileName);
         var start = new ProcessStartInfo("ffmpeg") { RedirectStandardError = true };
-        foreach (var argument in new[] { "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1", path })
+        foreach (var argument in new[] { "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1" })
         {
             start.ArgumentList.Add(argument);
         }
+        if (atmos)
+        {
+            // An .m4a ipod container rejects E-AC-3; the app's Atmos output is the
+            // same AAC-in-MP4 wrapper, so the fixture matches it.
+            start.ArgumentList.Add("-c:a");
+            start.ArgumentList.Add("aac");
+        }
+        start.ArgumentList.Add(path);
         using var process = Process.Start(start)!;
         var error = process.StandardError.ReadToEnd();
         process.WaitForExit();

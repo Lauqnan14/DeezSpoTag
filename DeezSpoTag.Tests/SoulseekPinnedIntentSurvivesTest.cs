@@ -39,7 +39,8 @@ public sealed class SoulseekPinnedIntentSurvivesTest
             trackNumber: 1,
             quality: Quality,
             destinationFolderId: 3,
-            displayCoverUrl: string.Empty);
+            displayCoverUrl: string.Empty,
+            trackTotal: 11);
 
     [Fact]
     public void TheIntentTheDrawerBuildsIsAManualSelection()

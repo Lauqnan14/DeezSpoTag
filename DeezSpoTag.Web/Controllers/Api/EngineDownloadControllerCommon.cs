@@ -52,7 +52,11 @@ internal static class EngineDownloadControllerCommon
         int SpotifyTrackNumber,
         int SpotifyDiscNumber,
         int SpotifyTotalTracks,
-        bool UseAlbumTrackNumber);
+        bool UseAlbumTrackNumber,
+        int TrackNumber = 0,
+        int DiscNumber = 0,
+        int TrackTotal = 0,
+        int DiscTotal = 0);
 
     internal class EnginePayloadPreparationContext
     {
@@ -195,6 +199,10 @@ internal static class EngineDownloadControllerCommon
         payload.SpotifyTrackNumber = track.SpotifyTrackNumber;
         payload.SpotifyDiscNumber = track.SpotifyDiscNumber;
         payload.SpotifyTotalTracks = track.SpotifyTotalTracks;
+        payload.TrackNumber = track.TrackNumber > 0 ? track.TrackNumber : Math.Max(0, track.SpotifyTrackNumber);
+        payload.DiscNumber = track.DiscNumber > 0 ? track.DiscNumber : Math.Max(0, track.SpotifyDiscNumber);
+        payload.TrackTotal = track.TrackTotal > 0 ? track.TrackTotal : Math.Max(0, track.SpotifyTotalTracks);
+        payload.DiscTotal = Math.Max(0, track.DiscTotal);
         payload.UseAlbumTrackNumber = track.UseAlbumTrackNumber;
         payload.DestinationFolderId = destinationFolderId;
         payload.ContentType = contentType ?? string.Empty;
@@ -222,7 +230,11 @@ internal static class EngineDownloadControllerCommon
             track.SpotifyTrackNumber,
             track.SpotifyDiscNumber,
             track.SpotifyTotalTracks,
-            track.UseAlbumTrackNumber);
+            track.UseAlbumTrackNumber,
+            track.TrackNumber,
+            track.DiscNumber,
+            track.TrackTotal,
+            track.DiscTotal);
     }
 
     public static async Task<BatchEnqueueResult> EnqueueBatchAsync<TTrack, TPayload>(

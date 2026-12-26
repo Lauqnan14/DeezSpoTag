@@ -225,6 +225,11 @@ public partial class AutoTagService
         }
 
         var stageRoot = CloneRoot(baseRoot);
+        if (ResolveEnrichmentRunMode(context.RunIntent) != EnrichmentRunMode.AutomaticDownload
+            && !IsSoulseekEnrichmentIntent(context.RunIntent))
+        {
+            stageRoot.Remove("queuedReleaseNumbering");
+        }
         WriteStringList(stageRoot, "tags", filtered);
         WriteStringList(stageRoot, AutoTagLiterals.PlatformsKey, plan.Platforms);
         var platformCount = ReadStringList(stageRoot, AutoTagLiterals.PlatformsKey).Count;

@@ -176,6 +176,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             plan.Files.AddRange(orderedFiles);
         }
 
+        if (config.QueuedReleaseNumbering is { } queuedNumbers)
+        {
+            for (var index = 0; index < plan.Files.Count; index++)
+            {
+                if (queuedNumbers.TryGetValue(NormalizeOrderPath(plan.Files[index]), out var numbering))
+                    plan.QueuedReleaseNumbers[index] = numbering;
+            }
+        }
         return (plan, null);
     }
 
@@ -910,13 +918,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             Token = token
         };
         var (identity, authoritative) = ResolveCapturedIdentity(selectionContext, selected);
+        if (plan.QueuedReleaseNumbers.TryGetValue(index, out var numbering)
+            && !ApplyQueuedReleaseNumbering(selected.Track, numbering))
+        {
+            identity = WithoutAlbumIdentity(identity);
+        }
+        else
+        {
+            ApplyAlbumIdentityConsensus(
+                selectionContext, plan.OriginalManualInfo[index], selected.Track, identity,
+                hasAuthoritativeProviderResult: authoritative);
+        }
         selected.ProviderIdentity = identity;
-        ApplyAlbumIdentityConsensus(
-            selectionContext,
-            plan.OriginalManualInfo[index],
-            selected.Track,
-            identity,
-            hasAuthoritativeProviderResult: authoritative);
         plan.ExternalReleaseMatches[index] = source;
         plan.FrozenManualReleases[index] = ManualReleaseIdentity.FromTrack(selected.Track);
         ConfirmPreparedReleaseIdentities(selectionContext, verified);
@@ -1012,6 +1025,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             && context.Plan.Config.EditionConflictReview == true)
         {
             return false;
+        }
+
+        if (context.Plan.QueuedReleaseNumbers.TryGetValue(context.FileIndex, out var numbering))
+        {
+            ApplyQueuedReleaseNumbering(match.Track, numbering);
         }
 
         return true;
@@ -1139,6 +1157,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             ? CloneAudioInfo(validationInfo)
             : CloneAudioInfo(cachedManualInfo
                 ?? throw new InvalidOperationException("Prepared external-file metadata is missing."));
+        if (context.Plan.QueuedReleaseNumbers.TryGetValue(context.FileIndex, out var numbering))
+        {
+            validationInfo.TrackNumber = info.TrackNumber = numbering.TrackNumber;
+            if (!string.IsNullOrWhiteSpace(numbering.Album)) validationInfo.Album = info.Album = numbering.Album;
+        }
         var shazamResult = firstManualPass
             ? TryApplyShazam(
                 new ShazamEnrichmentContext(
@@ -1372,7 +1395,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var album = new Album(track.Album ?? "")
         {
             TrackTotal = track.TrackTotal ?? 0,
-            DiscTotal = null,
+            DiscTotal = track.DiscTotal,
             Genre = track.Genres.ToList(),
             Label = track.Label,
             ReleaseDate = track.ReleaseDate
@@ -1407,6 +1430,19 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             ISRC = track.Isrc ?? "",
             Duration = (int?)track.Duration?.TotalSeconds ?? 0
         };
+
+        // A queued playlist row already carries the user's compilation choice;
+        // the engine applies it again through ApplySettings.
+        if (track.Other.TryGetValue(PlaylistCompilationMarker, out var playlistName)
+            && playlistName.FirstOrDefault() is { } compilationName)
+        {
+            coreTrack.Playlist = new Playlist("0", compilationName)
+            {
+                TrackTotal = track.TrackTotal ?? 0
+            };
+            coreTrack.Position = track.Other.GetValueOrDefault(PlaylistPositionMarker)?.FirstOrDefault() is { } position
+                && int.TryParse(position, out var parsedPosition) ? parsedPosition : 0;
+        }
 
         if (singleAlbumArtist && artists.Count > 1)
         {
@@ -1469,6 +1505,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
             if (changed)
             {
+                if (root["queuedReleaseNumbering"] is JsonObject queuedNumbers
+                    && queuedNumbers.TryGetPropertyValue(NormalizeOrderPath(previousPath), out var numbering))
+                {
+                    queuedNumbers[NormalizeOrderPath(materializedPath)] = numbering?.DeepClone();
+                }
                 var transitions = root["materializedPathTransitions"] is JsonObject recorded
                     ? recorded.ToDictionary(pair => pair.Key, pair => pair.Value!.GetValue<string>(), StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

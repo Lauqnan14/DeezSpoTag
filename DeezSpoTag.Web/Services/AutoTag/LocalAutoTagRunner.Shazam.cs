@@ -409,6 +409,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var trustedSource = HasTrustworthyEmbeddedIdentity(info, filePath) ? CloneAudioInfo(info) : null;
         ApplyShazamRecognition(info, recognized, preferShazamCore, shazamConfig);
         if (trustedSource is not null) RestoreTrustedCoreIdentity(trustedSource, info, filePath);
+        if (config.QueuedReleaseNumbering?.TryGetValue(NormalizeOrderPath(filePath), out var numbering) == true)
+        {
+            info.TrackNumber = numbering.TrackNumber;
+            if (!string.IsNullOrWhiteSpace(numbering.Album)) info.Album = numbering.Album;
+        }
         return new ShazamEnrichmentResult(true, null, false);
     }
 

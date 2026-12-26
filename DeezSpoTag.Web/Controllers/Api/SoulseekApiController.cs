@@ -1545,6 +1545,7 @@ public sealed class SoulseekApiController : ControllerBase
             request.Artist,
             request.Album,
             request.DurationMs,
+            request.TrackNumber,
             null,
             request.Quality,
             request.DestinationFolderId,
@@ -1575,7 +1576,8 @@ public sealed record QueueSoulseekDownloadRequest(
     string? DisplayCoverUrl = null,
     string? Username = null,
     string? RemotePath = null,
-    long? RemoteSizeBytes = null);
+    long? RemoteSizeBytes = null,
+    int? TrackNumber = null);
 
 /// <summary>A request to preview the destination path for a track.</summary>
 public sealed record SoulseekTemplatePreviewRequest(

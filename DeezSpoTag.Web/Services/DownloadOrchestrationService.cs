@@ -6,6 +6,7 @@ using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Runtime;
 using DeezSpoTag.Web.Services.Notifications;
+using DeezSpoTag.Web.Services.AutoTag;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Integrations.Plex;
@@ -3479,7 +3480,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 profile,
                 configJson,
                 recoveryItems,
-                ResolveRecordedSourceAudioFilesUnderRoot(recoveryItems, downloadRootPath));
+                ResolveRecordedSourceAudioFilesUnderRoot(recoveryItems, downloadRootPath),
+                downloadRootPath);
 
             var recoveryQueueUuids = recoveryItems
                 .Select(item => item.QueueUuid)
@@ -3494,7 +3496,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 profile,
                 configJson,
                 itemsWithSourceFiles,
-                ResolveExistingSourceAudioFilesUnderRoot(itemsWithSourceFiles, downloadRootPath));
+                ResolveExistingSourceAudioFilesUnderRoot(itemsWithSourceFiles, downloadRootPath),
+                downloadRootPath);
 
             if (recoveryItems.Count == 0 && itemsWithSourceFiles.Count == 0 && soulseekItems.Count == 0)
             {
@@ -3881,6 +3884,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             configJson,
             partition.Items,
             sourceFiles,
+            downloadRootPath,
             AutoTagLiterals.RunIntentSoulseekEnrichment);
     }
 
@@ -3939,6 +3943,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         string configJson,
         IReadOnlyList<DownloadQueueItem> items,
         List<string> sourceFiles,
+        string downloadRootPath,
         string runIntent = AutoTagLiterals.RunIntentDownloadEnrichment)
     {
         if (items.Count == 0 || sourceFiles.Count == 0)
@@ -3947,6 +3952,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
 
         var scopedConfigJson = ApplyTargetFiles(configJson, sourceFiles);
+        scopedConfigJson = AddQueuedReleaseNumbering(scopedConfigJson, items, sourceFiles, downloadRootPath);
         groups.Add(new PipelineWorkGroup(
             destinationFolderId,
             profile,
@@ -3961,6 +3967,46 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             sourceFiles,
             BuildCompletionMarkers(items),
             runIntent));
+    }
+
+    internal static string AddQueuedReleaseNumbering(
+        string configJson, IReadOnlyList<DownloadQueueItem> items, IReadOnlyCollection<string> sourceFiles, string stagingRoot)
+    {
+        if (JsonNode.Parse(configJson) is not JsonObject config) return configJson;
+        var targets = sourceFiles.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var numbers = new Dictionary<string, LocalAutoTagRunner.QueuedReleaseNumbering?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson);
+            int ReadNumber(string field, string? alias = null)
+            {
+                var value = payload[field] ?? payload[char.ToLowerInvariant(field[0]) + field[1..]];
+                var number = int.TryParse(value?.ToString(), out var parsed) ? parsed : 0;
+                return number > 0 ? number : alias is null ? 0 : ReadNumber(alias);
+            }
+            string? ReadText(string field) =>
+                (payload[field] ?? payload[char.ToLowerInvariant(field[0]) + field[1..]])?.ToString();
+
+            var compilation = bool.TryParse(ReadText("AppliedPlaylistCompilation"), out var applied) && applied;
+            var track = compilation ? ReadNumber("Position") : ReadNumber("TrackNumber", "SpotifyTrackNumber");
+            var numbering = track > 0
+                ? new LocalAutoTagRunner.QueuedReleaseNumbering(
+                    compilation ? ReadText("CollectionName") : ReadText("Album"),
+                    compilation ? "Various Artists" : ReadText("AlbumArtist"),
+                    compilation ? null : ReadText("Barcode"),
+                    track, compilation ? 0 : ReadNumber("TrackTotal", "SpotifyTotalTracks"),
+                    compilation ? 1 : ReadNumber("DiscNumber", "SpotifyDiscNumber"), ReadNumber("DiscTotal"))
+                : null;
+            foreach (var path in DownloadStagingFileOwnership.ResolveOwnedStagingAudioFiles(item, stagingRoot, requireExisting: false))
+            {
+                if (targets.Contains(path) && !numbers.TryAdd(path, numbering)) numbers[path] = null;
+            }
+        }
+
+        config["queuedReleaseNumbering"] = JsonSerializer.SerializeToNode(
+            numbers.Where(entry => entry.Value is not null).ToDictionary(entry => entry.Key, entry => entry.Value),
+            ScheduleJsonOptions);
+        return config.ToJsonString(ScheduleJsonOptions);
     }
 
     private static AutoTagStages GetAutoTagStages(string configJson)

@@ -1053,6 +1053,57 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return true;
     }
 
+    private const string PlaylistCompilationMarker = "PLAYLIST_COMPILATION";
+    private const string PlaylistPositionMarker = "PLAYLIST_POSITION";
+
+    internal static bool ApplyQueuedReleaseNumbering(AutoTagTrack track, QueuedReleaseNumbering selected)
+    {
+        // A recording or album title can repeat across editions. A release barcode,
+        // with no conflicting position or edition, can establish where a gap came from.
+        var sameRelease = !string.IsNullOrWhiteSpace(selected.Barcode)
+            && string.Equals(selected.Barcode.Trim(), track.Barcode?.Trim(), StringComparison.Ordinal)
+            && !AlbumTitleNormalizer.IsEditionConflict(selected.Album, track.Album)
+            && (track.TrackNumber is not > 0 || track.TrackNumber == selected.TrackNumber)
+            && (selected.DiscNumber <= 0 || track.DiscNumber is not > 0 || track.DiscNumber == selected.DiscNumber);
+
+        int? FromSelectedRelease(int known, int? candidate)
+            => known > 0 ? known : sameRelease && candidate is > 0 ? candidate : null;
+
+        track.TrackNumber = selected.TrackNumber;
+        track.TrackTotal = FromSelectedRelease(selected.TrackTotal, track.TrackTotal);
+        track.DiscNumber = FromSelectedRelease(selected.DiscNumber, track.DiscNumber);
+        track.DiscTotal = FromSelectedRelease(selected.DiscTotal, track.DiscTotal);
+        if (!string.IsNullOrWhiteSpace(selected.Album)) track.Album = selected.Album;
+        if (!string.IsNullOrWhiteSpace(selected.AlbumArtist)) track.AlbumArtists = [selected.AlbumArtist];
+        if (!sameRelease)
+        {
+            track.AlbumId = null;
+            track.ReleaseId = null;
+            track.AlbumArtistId = null;
+            track.AlbumArtistIds = [];
+            track.Barcode = null;
+            track.Other.Remove("BARCODE");
+        }
+
+        // Some providers also send these values as custom fields.
+        foreach (var key in new[] { TrackNumberTag, TrackTotalTag, DiscNumberTag, DiscTotalTag,
+            "TOTALTRACKS", "TOTALDISCS", "TRCK", "TPOS" })
+        {
+            track.Other.Remove(key);
+        }
+
+        return sameRelease;
+    }
+
+    internal static void RecordPlaylistCompilation(AutoTagTrack track, string playlistName, int position)
+    {
+        track.Other[PlaylistCompilationMarker] = [playlistName];
+        track.Other[PlaylistPositionMarker] = [position.ToString(CultureInfo.InvariantCulture)];
+    }
+
+    private static ProviderIdentityPayload WithoutAlbumIdentity(ProviderIdentityPayload identity)
+        => identity with { AlbumId = null, ReleaseId = null, AlbumArtistId = null, AlbumArtistIds = [] };
+
     private static void ApplyFolderContextGuards(string filePath, string rootPath, AutoTagTrack track)
     {
         var folderArtist = InferArtistFromPath(filePath, rootPath);

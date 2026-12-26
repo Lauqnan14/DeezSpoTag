@@ -584,6 +584,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public Dictionary<int, AutoTagAudioInfo> OriginalManualInfo { get; } = new();
         public Dictionary<int, AutoTagAudioInfo> ResolvedManualInfo { get; } = new();
         public Dictionary<int, ManualReleaseIdentity> FrozenManualReleases { get; } = new();
+        public Dictionary<int, QueuedReleaseNumbering> QueuedReleaseNumbers { get; } = new();
         public Dictionary<(int FileIndex, string Platform), AutoTagMatchResult?> ExternalMatchResults { get; } = new();
         public Dictionary<(int FileIndex, string Platform), (string? Outcome, string? Message)> ExternalMatchFailures { get; } = new();
         public Dictionary<int, (string Platform, AutoTagMatchResult Match)> ExternalReleaseMatches { get; } = new();
@@ -786,11 +787,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         bool WantsUnsynced,
         bool WantsTtml);
 
+    internal sealed record QueuedReleaseNumbering(
+        string? Album, string? AlbumArtist, string? Barcode,
+        int TrackNumber, int TrackTotal, int DiscNumber, int DiscTotal);
+
     internal sealed class AutoTagRunnerConfig
     {
         public AutoTagGenreIntelligenceSettings GenreIntelligence { get; set; } = new();
         public List<string> Platforms { get; set; } = new();
         public string? DownloadTagSource { get; set; }
+        public Dictionary<string, QueuedReleaseNumbering>? QueuedReleaseNumbering { get; set; }
         public string? Path { get; set; }
         public List<string>? TargetFiles { get; set; }
 

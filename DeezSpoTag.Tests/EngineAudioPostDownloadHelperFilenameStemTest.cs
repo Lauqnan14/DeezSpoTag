@@ -10,6 +10,41 @@ namespace DeezSpoTag.Tests;
 public sealed class EngineAudioPostDownloadHelperFilenameStemTest
 {
     [Theory]
+    [InlineData("stereo", "Album", 6, 12, "06")]
+    [InlineData("atmos", "Album", 6, 12, "06")]
+    [InlineData("stereo", "EP", 3, 5, "03")]
+    [InlineData("atmos", "EP", 3, 5, "03")]
+    [InlineData("stereo", "Single", 2, 2, "02")]
+    [InlineData("atmos", "Single", 2, 2, "02")]
+    public void EngineQueueSeed_ReloadsReleaseNumberInsteadOfQueuePosition(
+        string contentType, string album, int number, int total, string prefix)
+    {
+        var request = new NumberedTrackRequest
+        {
+            Title = "Song", Artist = "Artist", Album = album, CollectionType = "album",
+            Position = 37, TrackNumber = number, TrackTotal = total, DiscNumber = 2, DiscTotal = 2
+        };
+        var payload = new TidalQueueItem { TidalId = "123" };
+        DeezSpoTag.Web.Controllers.Api.EngineDownloadControllerCommon.PopulateSharedQueueFields(
+            payload, DeezSpoTag.Web.Controllers.Api.EngineDownloadControllerCommon.CreateQueueTrackSeed(request),
+            "LOSSLESS", null, [], 0, contentType);
+        var restored = System.Text.Json.JsonSerializer.Deserialize<TidalQueueItem>(
+            System.Text.Json.JsonSerializer.Serialize(payload))!;
+        var settings = CreateSettings();
+        settings.TracknameTemplate = "%tracknumber% - %title%";
+        var result = EngineAudioPostDownloadHelper.BuildTrackContext(restored, settings,
+            new EnhancedPathTemplateProcessor(NullLogger<EnhancedPathTemplateProcessor>.Instance), "tidal", restored.TidalId);
+        Assert.Equal($"{prefix} - Song", result.PathResult.Filename);
+        Assert.Equal(number, result.Track.TrackNumber);
+        Assert.Equal(total, result.Track.Album?.TrackTotal);
+        Assert.Equal(2, result.Track.DiscNumber);
+        Assert.Equal(2, result.Track.Album?.DiscTotal);
+        Assert.Equal(37, result.Track.Position);
+    }
+
+    private sealed class NumberedTrackRequest : DeezSpoTag.Web.Controllers.Api.EngineDownloadTrackDtoBase;
+
+    [Theory]
     [InlineData("stereo", 0)]
     [InlineData("atmos", 0)]
     [InlineData("stereo", 4)]
@@ -212,6 +247,41 @@ public sealed class EngineAudioPostDownloadHelperFilenameStemTest
 
         Assert.Equal("/downloads/i am _ i was (Dolby Atmos Version)", context.PathResult.FilePath);
         Assert.Equal("i am > i was (Dolby Atmos Version)", context.Track.Album?.Title);
+    }
+
+    [Fact]
+    public void BuildTrackContext_MultiDiscRelease_KeepsDiscNumberAndLeavesUnknownDiscTotalUnset()
+    {
+        var settings = CreateSettings();
+        settings.TracknameTemplate = "%tracknumber% - %title%";
+        var processor = new EnhancedPathTemplateProcessor(NullLogger<EnhancedPathTemplateProcessor>.Instance);
+        var payload = new TidalQueueItem { Title = "Song", Artist = "Artist", Album = "Album",
+            CollectionType = "album", ContentType = "stereo", Position = 6, TrackNumber = 6,
+            DiscNumber = 2, TrackTotal = 12, DiscTotal = 0 };
+        var context = EngineAudioPostDownloadHelper.BuildTrackContext(payload, settings, processor, "tidal", "123");
+        Assert.Equal(6, context.Track.TrackNumber);
+        Assert.Equal(2, context.Track.DiscNumber);
+        Assert.Equal(12, context.Track.Album?.TrackTotal);
+        // A disc number must never masquerade as the disc total of its release.
+        Assert.Null(context.Track.Album?.DiscTotal);
+    }
+
+    [Fact]
+    public void BuildTrackContext_SelectedReleaseNumberWinsOverSpotifyNumber()
+    {
+        var settings = CreateSettings();
+        settings.TracknameTemplate = "%tracknumber% - %title%";
+        var processor = new EnhancedPathTemplateProcessor(NullLogger<EnhancedPathTemplateProcessor>.Instance);
+        var payload = new TidalQueueItem { Title = "Song", Artist = "Artist", Album = "Album",
+            CollectionType = "album", ContentType = "atmos", Position = 2, TrackNumber = 6,
+            SpotifyTrackNumber = 2, DiscNumber = 2, SpotifyDiscNumber = 1, TrackTotal = 12,
+            SpotifyTotalTracks = 9, DiscTotal = 2 };
+        var context = EngineAudioPostDownloadHelper.BuildTrackContext(payload, settings, processor, "tidal", "123");
+        Assert.Equal(6, context.Track.TrackNumber);
+        Assert.Equal(2, context.Track.DiscNumber);
+        Assert.Equal(12, context.Track.Album?.TrackTotal);
+        Assert.Equal(2, context.Track.Album?.DiscTotal);
+        Assert.StartsWith("06 - Song", context.PathResult.Filename);
     }
 
     private static DeezSpoTagSettings CreateSettings()

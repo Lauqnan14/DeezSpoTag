@@ -67,6 +67,56 @@ public sealed class AudioTaggerMp4CodecMarkerTest : IDisposable
         Assert.True(validators[0](file));
     }
 
+    [Theory]
+    [InlineData(true, 6u)]
+    [InlineData(false, 0u)]
+    public async System.Threading.Tasks.Task TagTrackAsync_ReleaseNumberFollowsTagSetting(bool writeNumber, uint expectedNumber)
+    {
+        var path = Path.Combine(_tempDir, "numbered.flac");
+        CreateFlac(path);
+        var tagger = new AudioTagger(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AudioTagger>.Instance,
+            new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance));
+        var track = new Track
+        {
+            Title = "Song",
+            MainArtist = new Artist("Artist"),
+            Artists = ["Artist"],
+            Album = new Album("Album") { TrackTotal = 12, DiscTotal = 2 },
+            TrackNumber = 6,
+            DiscNumber = 2
+        };
+        var tags = YearOnlyTags();
+        tags.Title = true;
+        tags.Artist = true;
+        tags.Album = true;
+        tags.TrackNumber = writeNumber;
+        tags.TrackTotal = writeNumber;
+        tags.DiscNumber = writeNumber;
+        tags.DiscTotal = writeNumber;
+        await tagger.TagTrackAsync(".flac", path, track, tags);
+
+        using var after = TagLib.File.Create(path);
+        Assert.Equal(expectedNumber, after.Tag.Track);
+        Assert.Equal(writeNumber ? 12u : 0u, after.Tag.TrackCount);
+        Assert.Equal(writeNumber ? 2u : 0u, after.Tag.Disc);
+        Assert.Equal(writeNumber ? 2u : 0u, after.Tag.DiscCount);
+    }
+
+    private static void CreateFlac(string path)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo("ffmpeg") { RedirectStandardError = true };
+        foreach (var argument in new[] { "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1", path })
+        {
+            start.ArgumentList.Add(argument);
+        }
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
     private static TagSettings YearOnlyTags()
     {
         var tags = new TagSettings();

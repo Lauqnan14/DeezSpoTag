@@ -2736,7 +2736,8 @@
                         // The catalogue artwork the card is already showing, carried for the queue entry and
                         // for nothing else: the tagging pipeline sources its own.
                         displayCoverUrl: state.coverUrl || '',
-                        durationMs: Number(candidate.durationSeconds || 0) * 1000 || 0
+                        durationMs: Number(candidate.durationSeconds || 0) * 1000 || 0,
+                        trackNumber: Number(candidate.trackNumber) || undefined
                     }
                 },
                 intentContext: {

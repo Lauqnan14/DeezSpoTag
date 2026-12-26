@@ -229,6 +229,14 @@ public sealed class QobuzMetadataResolver : IMetadataResolver
     {
         try
         {
+            if (string.Equals(track.Source, SourceKey, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(track.SourceId, out var knownId) && knownId > 0)
+            {
+                var knownTrack = await _qobuzService.GetTrack(knownId, cancellationToken);
+                if (knownTrack?.Id == knownId) EnrichTrackFromQobuz(track, knownTrack);
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(track.ISRC))
             {
                 var qobuzTrack = await _qobuzService.FindTrackByISRC(track.ISRC, cancellationToken);
@@ -317,6 +325,8 @@ public sealed class QobuzMetadataResolver : IMetadataResolver
 
     private void EnrichTrackFromQobuz(Track track, QobuzTrack qobuzTrack)
     {
+        if (qobuzTrack.TrackNumber > 0) track.TrackNumber = qobuzTrack.TrackNumber;
+        if (qobuzTrack.MediaNumber > 0) track.DiscNumber = qobuzTrack.MediaNumber;
         track.QobuzId = qobuzTrack.Id.ToString();
         track.QobuzAlbumId = qobuzTrack.Album?.Id;
         track.QobuzArtistId = qobuzTrack.Performer?.Id.ToString();
@@ -334,6 +344,7 @@ public sealed class QobuzMetadataResolver : IMetadataResolver
         if (qobuzTrack.Album != null)
         {
             track.Album ??= new Album(qobuzTrack.Album.Title ?? string.Empty);
+            if (qobuzTrack.Album.TracksCount > 0) track.Album.TrackTotal = qobuzTrack.Album.TracksCount;
             track.Album.QobuzId = qobuzTrack.Album.Id;
             track.Album.Label = qobuzTrack.Album.Label?.Name ?? track.Album.Label;
             track.Album.Copyright = qobuzTrack.Album.Label?.Name ?? track.Album.Copyright;

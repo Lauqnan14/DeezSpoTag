@@ -152,7 +152,8 @@ public class TrackDownloader
         IDownloadListener? Listener,
         bool AllowInEngineBitrateFallback = true,
         CancellationToken CancellationToken = default,
-        bool AllowPublicApiFallback = true);
+        bool AllowPublicApiFallback = true,
+        EngineQueueItemBase? QueuePayload = null);
 
     public TrackDownloader(
         ILogger<TrackDownloader> logger,
@@ -220,7 +221,7 @@ public class TrackDownloader
                 downloadObject.DestinationFolderId,
                 settings,
                 cancellationToken);
-            await ApplyProfileMetadataOverrideAsync(track, settings, resolvedDownloadTagSource, cancellationToken);
+            await ApplyProfileMetadataOverrideAsync(track, settings, resolvedDownloadTagSource, cancellationToken, request.QueuePayload);
             track.ApplySettings(settings);
             var tagSettings = settings.Tags ?? new TagSettings();
 
@@ -677,7 +678,8 @@ public class TrackDownloader
         Track track,
         DeezSpoTagSettings settings,
         string? resolvedDownloadTagSource,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        EngineQueueItemBase? queuePayload)
     {
         if (string.IsNullOrWhiteSpace(resolvedDownloadTagSource))
         {
@@ -687,7 +689,7 @@ public class TrackDownloader
         await EngineAudioPostDownloadHelper.ApplyProfileMetadataOverrideAsync(
             new EngineAudioPostDownloadHelper.ProfileMetadataOverrideRequest(
                 track,
-                new TrackDownloaderMetadataPayload
+                queuePayload ?? new TrackDownloaderMetadataPayload
                 {
                     DeezerId = track.Id ?? string.Empty,
                     Title = track.Title ?? string.Empty,

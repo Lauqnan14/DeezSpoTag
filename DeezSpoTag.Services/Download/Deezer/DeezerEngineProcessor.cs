@@ -944,12 +944,14 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         TrackPayloadProcessingRequest request,
         CoreTrack track)
     {
+        EngineAudioPostDownloadHelper.ApplyQueuedReleaseNumbering(track, request.Payload);
         var requestedBitrate = ResolveRequestedBitrate(request.Payload);
         var resolvedBitrate = DownloadSourceOrder.ResolveDeezerBitrate(request.Settings, requestedBitrate);
         track.Bitrate = resolvedBitrate;
         var resolvedTagSource = ResolveTagSource(request.Payload.SourceService, request.ResolvedDownloadTagSource);
         track.Source = resolvedTagSource;
         track.SourceId = ResolveTagSourceId(request.Payload, resolvedTagSource);
+        request.Payload.AppliedPlaylistCompilation = track.Playlist != null && request.Settings.Tags.SavePlaylistAsCompilation;
         track.ApplySettings(request.Settings);
 
         var downloadObject = new SingleDownloadObject
@@ -988,7 +990,8 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             CancellationToken: cancellationToken,
             // The processor orchestrates route order (ARL first, public API second);
             // the downloader's internal URL seam must not pre-empt or duplicate it.
-            AllowPublicApiFallback: false));
+            AllowPublicApiFallback: false,
+            QueuePayload: request.Payload));
     }
 
     private async Task<EngineAudioPostDownloadHelper.EngineTrackContext> BuildAndPersistTrackContextAsync(
