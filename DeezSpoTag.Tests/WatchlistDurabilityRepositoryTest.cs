@@ -3971,6 +3971,107 @@ VALUES
             DownloadDiscographyEnabled: false,
             IgnoreRules: null);
 
+    [Fact]
+    public async Task IgnoredMembership_ExcludesFullyIgnoredRowsFromDueAndIdentityReads_AcrossReopen()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "ignore-all", new PlaylistWatchlistMetadataInput("Ignored", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "ignore-all", [MissingTrack("ignored-track", 1)]);
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify", "ignore-all", [new PlaylistWatchIgnoreInsert("ignored-track", null)]);
+
+        Assert.Equal(0, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksNeedingIdentityResolutionAsync());
+
+        // Persistence reopen: the exclusion is read-time, so a fresh repository sees
+        // the same eligibility without any migration.
+        Assert.Empty(await NewRepository().GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+    }
+
+    [Fact]
+    public async Task IgnoredMembership_KeepsSharedRowsEligibleForTheNonIgnoredMember()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "keep-member", new PlaylistWatchlistMetadataInput("Keep", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "ignore-member", new PlaylistWatchlistMetadataInput("Ignore", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "ignore-member", [MissingTrack("shared-track", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "keep-member", [MissingTrack("shared-track", 2)]);
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify", "ignore-member", [new PlaylistWatchIgnoreInsert("shared-track", null)]);
+
+        var due = await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync();
+        var row = Assert.Single(due);
+        Assert.Equal("shared-track", row.TrackSourceId);
+        Assert.Equal("keep-member", row.SourceId);
+
+        var needingIdentity = await _repository.GetPlaylistWatchMissingTracksNeedingIdentityResolutionAsync();
+        var identityRow = Assert.Single(needingIdentity, item => item.Id == row.Id);
+        Assert.Equal("keep-member", identityRow.SourceId);
+    }
+
+    [Fact]
+    public async Task IgnoredMembership_UsesEachMembersOwnTrackIdForSharedIdentity()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "ignore-member", new PlaylistWatchlistMetadataInput("Ignore", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer", "keep-member", new PlaylistWatchlistMetadataInput("Keep", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "ignore-member", [MissingTrack("spotify-track", 1, isrc: "USAAA2600999")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "deezer", "keep-member", [MissingTrack("deezer-track", 2, isrc: "USAAA2600999")]);
+        var initial = await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync();
+        Assert.Single(initial);
+
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify", "ignore-member", [new PlaylistWatchIgnoreInsert("spotify-track", null)]);
+
+        var row = Assert.Single(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        Assert.Equal("deezer", row.Source);
+        Assert.Equal("keep-member", row.SourceId);
+        Assert.Equal("deezer-track", row.TrackSourceId);
+
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "deezer", "keep-member", [new PlaylistWatchIgnoreInsert("deezer-track", null)]);
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksNeedingIdentityResolutionAsync());
+    }
+
+    [Fact]
+    public async Task ReleasePlaylistWatchDownloadClaim_ReleasesOnlyTheIgnoredMembership()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "release-a", new PlaylistWatchlistMetadataInput("A", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "release-b", new PlaylistWatchlistMetadataInput("B", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "release-a", [MissingTrack("claim-track", 1)]);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "release-a", "claim-track", ["queue-release"], 1);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "release-b", "claim-track", ["queue-release"], 1);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "release-a", "claim-track", "queue-release");
+
+        Assert.True(await _repository.ReleasePlaylistWatchDownloadClaimAsync(
+            "queue-release", "spotify", "release-a", "claim-track"));
+
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-release");
+        Assert.Equal("cancelled", claims.Single(item => item.SourceId == "release-a").Status);
+        Assert.Equal("pending", claims.Single(item => item.SourceId == "release-b").Status);
+        // The shared missing record keeps its queued state: releasing one membership
+        // must not mark the other owner's work failed.
+        var rows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "release-a");
+        Assert.Equal("queued", Assert.Single(rows).Status);
+    }
+
     private LibraryRepository NewRepository()
         => new(_configuration, NullLogger<LibraryRepository>.Instance);
 

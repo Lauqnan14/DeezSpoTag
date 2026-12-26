@@ -2180,7 +2180,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 AudiomackClient = sp.GetRequiredService<DeezSpoTag.Web.Services.Audiomack.AudiomackApiClient>(),
                 WatchlistFinalizationService = sp.GetService<DeezSpoTag.Web.Services.WatchlistFinalizationService>(),
                 WatchlistRunCoordinator = sp.GetService<DeezSpoTag.Web.Services.WatchlistRunCoordinator>(),
-                SettingsService = sp.GetService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>()
+                SettingsService = sp.GetService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>(),
+                QueueApp = sp.GetService<DeezSpoTag.Services.Download.Shared.DeezSpoTagApp>()
             });
         AddDeferredHostedService<DeezSpoTag.Web.Services.WatchlistRunCoordinator>(
             services,

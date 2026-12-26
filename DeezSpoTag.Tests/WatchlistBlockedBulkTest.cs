@@ -94,4 +94,56 @@ public sealed class WatchlistBlockedBulkTest : IAsyncLifetime
     {
         Assert.Empty(await _repository.GetPlaylistWatchIgnoredTracksAsync(CancellationToken.None));
     }
+
+    [Fact]
+    public async Task IgnoredRecords_LoadBesideAnEmptyGlobalBlocklistWithTheirIdentityAndScope()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer",
+            "playlist-one",
+            new PlaylistWatchlistMetadataInput("Chill Mix", null, null, 1));
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "deezer",
+            "playlist-one",
+            [new PlaylistWatchIgnoreInsert("track-nine", "ISRC00000009")]);
+
+        var blocklist = await _repository.GetDownloadBlocklistEntriesAsync(CancellationToken.None);
+        var rows = await _repository.GetPlaylistWatchIgnoredTracksAsync(CancellationToken.None);
+
+        // An empty global blocklist must not hide the saved ignore records: the
+        // Blocked tab renders from this data, keyed by source/sourceId/trackSourceId.
+        Assert.Empty(blocklist);
+        var row = Assert.Single(rows);
+        Assert.Equal("deezer", row.Source);
+        Assert.Equal("playlist-one", row.SourceId);
+        Assert.Equal("Chill Mix", row.PlaylistName);
+        Assert.Equal("track-nine", row.TrackSourceId);
+        Assert.Equal("ISRC00000009", row.Isrc);
+    }
+
+    [Fact]
+    public async Task RemovingOneMembership_PreservesAnotherPlaylistsIgnoreRecord()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer",
+            "playlist-one",
+            new PlaylistWatchlistMetadataInput("Chill Mix", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer",
+            "playlist-two",
+            new PlaylistWatchlistMetadataInput("Road Mix", null, null, 1));
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "deezer", "playlist-one", [new PlaylistWatchIgnoreInsert("track-nine", null)]);
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "deezer", "playlist-two", [new PlaylistWatchIgnoreInsert("track-nine", null)]);
+
+        var removed = await _repository.RemovePlaylistWatchIgnoredTrackAsync(
+            "deezer", "playlist-one", "track-nine", CancellationToken.None);
+
+        Assert.True(removed);
+        var rows = await _repository.GetPlaylistWatchIgnoredTracksAsync(CancellationToken.None);
+        var remaining = Assert.Single(rows);
+        Assert.Equal("playlist-two", remaining.SourceId);
+        Assert.Equal("Road Mix", remaining.PlaylistName);
+    }
 }

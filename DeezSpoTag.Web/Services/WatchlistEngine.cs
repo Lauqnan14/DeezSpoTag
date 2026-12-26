@@ -7751,6 +7751,27 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     continue;
                 }
 
+                // The saved-ignore ledger is checked immediately before admission, on
+                // every funnel path: a selection made before the click must not authorize
+                // a later enqueue. A check failure defers the track instead of queuing it.
+                var ignoreBlockReason = await ResolveSavedIgnoreBlockReasonAsync(options, track.TrackId, cancellationToken);
+                if (ignoreBlockReason is not null)
+                {
+                    var ignoredIntent = PrepareWatchIntent(
+                        track.Intent,
+                        track.TrackId,
+                        options,
+                        destinationFolderId,
+                        normalizedDownloadVariantMode,
+                        normalizedPreferredEngine);
+                    await RecordWatchQueueTrackOutcomeAsync(
+                        options, track, ignoredIntent, "deferred", ignoreBlockReason, cancellationToken);
+                    LogWatchTrackDeferred(options.SourceLabel, track.TrackId, ignoreBlockReason);
+                    deferred = true;
+                    stopReason = WatchQueueStopReason.TrackDeferred;
+                    continue;
+                }
+
                 var admissionRecordingKey = !string.IsNullOrWhiteSpace(options.AdmissionRecordingKey)
                     ? options.AdmissionRecordingKey
                     : BuildAdmissionRecordingKey(options.WatchlistSource, options.WatchlistPlaylistId, track.TrackId);
@@ -8321,6 +8342,17 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             return 0;
         }
 
+        // The Atmos sidecar follows the primary, but the persisted ignore may have
+        // landed between the two enqueues: recheck before admitting the sidecar.
+        var atmosIgnoreReason = await ResolveSavedIgnoreBlockReasonAsync(options, request.TrackId, cancellationToken);
+        if (atmosIgnoreReason is not null)
+        {
+            _logger.LogInformation(
+                "{Source} watch Atmos sidecar deferred for track {TrackId}: {Reason}",
+                request.SourceLabel, request.TrackId, atmosIgnoreReason);
+            return 0;
+        }
+
         var admissionRecordingKey = !string.IsNullOrWhiteSpace(options.AdmissionRecordingKey)
             ? options.AdmissionRecordingKey
             : BuildAdmissionRecordingKey(options.WatchlistSource, options.WatchlistPlaylistId, request.TrackId);
@@ -8604,6 +8636,44 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             || message.Contains("could not be resolved for this download", StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Fresh saved-ignore read for one watch membership. Returns the truthful block
+    /// reason when the membership is ignored, or when the check itself fails (a
+    /// failed check never reads as permission to queue); null clears the track.
+    /// </summary>
+    private async Task<string?> ResolveSavedIgnoreBlockReasonAsync(
+        QueueWatchOptions options,
+        string trackId,
+        CancellationToken cancellationToken)
+    {
+        var source = options.WatchlistSource;
+        var sourceId = options.WatchlistPlaylistId;
+        if (string.IsNullOrWhiteSpace(source)
+            || string.IsNullOrWhiteSpace(sourceId)
+            || string.IsNullOrWhiteSpace(trackId))
+        {
+            return null;
+        }
+
+        try
+        {
+            var ignored = await WatchlistPerformanceMeasurement.TimeAsync(
+                "ledger_read",
+                () => _libraryRepository.GetPlaylistWatchIgnoredTrackIdsAsync(source!, sourceId!, cancellationToken));
+            return ignored.Contains(trackId, StringComparer.OrdinalIgnoreCase)
+                ? "Saved ignore: this membership is ignored for the monitored playlist."
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(
+                ex,
+                "Saved-ignore check failed for {Source}:{SourceId}; deferring admission of {TrackId}.",
+                source, sourceId, trackId);
+            return "Saved-ignore check is unavailable; admission deferred.";
+        }
+    }
+
     private async Task<IReadOnlyList<PlaylistWatchMissingMembershipDto>> ResolveMissingMembershipsForQueueClaimsAsync(
         string source,
         string sourceId,
@@ -8621,7 +8691,37 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             }
 
             var memberships = await _libraryRepository.GetPlaylistWatchMissingMembershipsAsync(row.Id, cancellationToken);
-            return memberships.Count > 1 ? memberships : [];
+            // An ignored member must never receive a claim for work queued under the
+            // shared record; a failed ignore check excludes the member rather than
+            // reading as permission to serve it.
+            var kept = new List<PlaylistWatchMissingMembershipDto>();
+            foreach (var membership in memberships)
+            {
+                try
+                {
+                    var memberIgnored = await _libraryRepository.GetPlaylistWatchIgnoredTrackIdsAsync(
+                        membership.Source, membership.SourceId, cancellationToken);
+                    if (memberIgnored.Contains(membership.TrackSourceId, StringComparer.OrdinalIgnoreCase))
+                    {
+                        _logger.LogInformation(
+                            "Skipping watch claim for ignored membership {Source}:{SourceId}:{TrackId}.",
+                            membership.Source, membership.SourceId, membership.TrackSourceId);
+                        continue;
+                    }
+                }
+                catch (Exception memberEx) when (memberEx is not OperationCanceledException)
+                {
+                    _logger.LogWarning(
+                        memberEx,
+                        "Ignore check failed for membership {Source}:{SourceId}; excluding its claim for {TrackId}.",
+                        membership.Source, membership.SourceId, membership.TrackSourceId);
+                    continue;
+                }
+
+                kept.Add(membership);
+            }
+
+            return kept.Count > 1 ? kept : [];
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

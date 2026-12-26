@@ -15808,21 +15808,34 @@ WHERE id IN (
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
-SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, missing.isrc,
-       missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
+SELECT missing.id, COALESCE(eligible.source, missing.source),
+       COALESCE(eligible.source_id, missing.source_id),
+       COALESCE(eligible.track_source_id, missing.track_source_id), missing.isrc,
+       COALESCE(eligible.source_position, missing.source_position), missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
        missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
+LEFT JOIN playlist_watch_missing_membership eligible
+  ON eligible.rowid = (
+      SELECT member.rowid FROM playlist_watch_missing_membership member
+      WHERE member.missing_id = missing.id
+        AND NOT EXISTS (
+            SELECT 1 FROM playlist_watch_ignore ignored
+            WHERE ignored.source = member.source AND ignored.source_id = member.source_id
+              AND lower(ignored.track_source_id) = lower(member.track_source_id))
+      ORDER BY CASE WHEN member.source = missing.source AND member.source_id = missing.source_id THEN 0 ELSE 1 END,
+               member.created_at, member.rowid LIMIT 1)
 LEFT JOIN playlist_watchlist playlist
-  ON playlist.source=missing.source AND playlist.source_id=missing.source_id
+  ON playlist.source=COALESCE(eligible.source, missing.source)
+ AND playlist.source_id=COALESCE(eligible.source_id, missing.source_id)
 WHERE lower(missing.status) IN ('missing', 'failed')
-  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + @"
+  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + IgnoredMembershipExclusionSql + @"
 ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0 THEN 1 ELSE 0 END,
          playlist.sync_priority,
          playlist.created_at DESC,
-         CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
-         missing.source_position,
+         CASE WHEN COALESCE(eligible.source_position, missing.source_position) IS NULL THEN 1 ELSE 0 END,
+         COALESCE(eligible.source_position, missing.source_position),
          missing.id;";
         await using var command = new SqliteCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -15847,25 +15860,38 @@ ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
-SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, missing.isrc,
-       missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
+SELECT missing.id, COALESCE(eligible.source, missing.source),
+       COALESCE(eligible.source_id, missing.source_id),
+       COALESCE(eligible.track_source_id, missing.track_source_id), missing.isrc,
+       COALESCE(eligible.source_position, missing.source_position), missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
        missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
+LEFT JOIN playlist_watch_missing_membership eligible
+  ON eligible.rowid = (
+      SELECT member.rowid FROM playlist_watch_missing_membership member
+      WHERE member.missing_id = missing.id
+        AND NOT EXISTS (
+            SELECT 1 FROM playlist_watch_ignore ignored
+            WHERE ignored.source = member.source AND ignored.source_id = member.source_id
+              AND lower(ignored.track_source_id) = lower(member.track_source_id))
+      ORDER BY CASE WHEN member.source = missing.source AND member.source_id = missing.source_id THEN 0 ELSE 1 END,
+               member.created_at, member.rowid LIMIT 1)
 LEFT JOIN playlist_watchlist playlist
-  ON playlist.source=missing.source AND playlist.source_id=missing.source_id
+  ON playlist.source=COALESCE(eligible.source, missing.source)
+ AND playlist.source_id=COALESCE(eligible.source_id, missing.source_id)
 WHERE ((lower(missing.status) IN ('missing', 'failed')
        AND (missing.identity_resolved_at_utc IS NULL
             OR missing.identity_resolution_json IS NULL
             OR TRIM(missing.identity_resolution_json) = ''))
    OR (lower(missing.status) = 'unmapped'
-       AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))))" + DisabledMissingTrackExclusionSql + @"
+       AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))))" + DisabledMissingTrackExclusionSql + IgnoredMembershipExclusionSql + @"
 ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0 THEN 1 ELSE 0 END,
          playlist.sync_priority,
          playlist.created_at DESC,
-         CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
-         missing.source_position,
+         CASE WHEN COALESCE(eligible.source_position, missing.source_position) IS NULL THEN 1 ELSE 0 END,
+         COALESCE(eligible.source_position, missing.source_position),
          missing.id;";
         await using var command = new SqliteCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -16125,6 +16151,30 @@ WHERE id=@missingId
     // with no preference/artist row at all are legacy ledger entries and stay
     // eligible. Library reconciliation deliberately does not use this predicate:
     // a verified library file may still resolve a disabled playlist's row.
+    /// <summary>
+    /// Excludes missing-table rows whose every membership playlist has ignored the
+    /// recording (or, for legacy memberless rows, whose owner playlist ignored it).
+    /// A row some member still wants stays eligible for that member; the ignored
+    /// membership is held back by the pre-enqueue recheck and claim filtering.
+    /// </summary>
+    private const string IgnoredMembershipExclusionSql = @"
+  AND (
+      EXISTS (
+          SELECT 1 FROM playlist_watch_missing_membership m
+          WHERE m.missing_id = missing.id
+            AND NOT EXISTS (
+                SELECT 1 FROM playlist_watch_ignore ign
+                WHERE ign.source = m.source AND ign.source_id = m.source_id
+                  AND lower(ign.track_source_id) = lower(m.track_source_id)))
+      OR (
+          NOT EXISTS (
+              SELECT 1 FROM playlist_watch_missing_membership m
+              WHERE m.missing_id = missing.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM playlist_watch_ignore ign
+              WHERE ign.source = missing.source AND ign.source_id = missing.source_id
+                AND lower(ign.track_source_id) = lower(missing.track_source_id))))";
+
     private const string DisabledMissingTrackExclusionSql = @"
   AND NOT (
       lower(missing.source_id) NOT LIKE 'artist:%'
@@ -16146,7 +16196,7 @@ WHERE id=@missingId
 SELECT COUNT(*)
 FROM playlist_watch_missing_track missing
 WHERE lower(missing.status) IN ('missing', 'failed')
-  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + ";";
+  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + IgnoredMembershipExclusionSql + ";";
         await using var command = new SqliteCommand(sql, connection);
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken) ?? 0);
     }
@@ -17499,6 +17549,45 @@ ORDER BY source, source_id, track_source_id;";
         }
 
         return claims;
+    }
+
+    /// <summary>
+    /// Releases one membership's pending claim without the queue-failure side
+    /// effects of <see cref="UpdatePlaylistWatchDownloadClaimStatusAsync"/>: other
+    /// memberships sharing the queue item keep their claims and their missing-row
+    /// status, so releasing one ignored membership never rewrites their work.
+    /// </summary>
+    public async Task<bool> ReleasePlaylistWatchDownloadClaimAsync(
+        string queueUuid,
+        string source,
+        string sourceId,
+        string trackSourceId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid)
+            || !TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId)
+            || string.IsNullOrWhiteSpace(trackSourceId))
+        {
+            return false;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE playlist_watch_download_claim
+SET status = 'cancelled',
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid
+  AND source = @source
+  AND source_id = @sourceId
+  AND track_source_id = @trackSourceId
+  AND lower(status) = 'pending';";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("queueUuid", queueUuid.Trim());
+        command.Parameters.AddWithValue(SourceField, normalizedSource);
+        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
+        var released = await command.ExecuteNonQueryAsync(cancellationToken);
+        return released > 0;
     }
 
     public async Task<IReadOnlyList<PlaylistWatchDownloadClaimDto>> GetPlaylistWatchDownloadClaimsForPlaylistAsync(

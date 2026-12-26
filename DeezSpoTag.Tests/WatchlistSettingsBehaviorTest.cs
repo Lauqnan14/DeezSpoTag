@@ -1186,7 +1186,9 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
 
         var blockedLoad = ExtractMethodBody(watchlistScript, "async function loadPlaylistBlockedRulesCore");
         Assert.Contains("/api/library/blocklist", blockedLoad, StringComparison.Ordinal);
-        Assert.DoesNotContain("/api/library/playlists/blocked-track-details", blockedLoad, StringComparison.Ordinal);
+        // The Blocked tab loads both the global blocklist and the saved ignore
+        // records; the per-playlist ignore-details endpoint stays out of the bulk path.
+        Assert.Contains("/api/library/playlists/blocked-track-details", blockedLoad, StringComparison.Ordinal);
         Assert.DoesNotContain("/ignore-details", blockedLoad, StringComparison.Ordinal);
     }
 

@@ -79,6 +79,8 @@ public sealed class LibraryPlaylistWatchlistDependencies
     public WatchlistFinalizationService? WatchlistFinalizationService { get; init; }
     public WatchlistRunCoordinator? WatchlistRunCoordinator { get; init; }
     public DeezSpoTagSettingsService? SettingsService { get; init; }
+    /// <summary>Optional so test constructions without the queue app still compile; production DI supplies it.</summary>
+    public DeezSpoTag.Services.Download.Shared.DeezSpoTagApp? QueueApp { get; init; }
 }
 
 [Route("api/library/playlists")]
@@ -111,6 +113,7 @@ public partial class WatchlistApiController : ControllerBase
     private readonly WatchlistFinalizationService? _watchlistFinalizationService;
     private readonly WatchlistRunCoordinator? _watchlistCoordinator;
     private readonly DeezSpoTagSettingsService? _settingsService;
+    private readonly DeezSpoTag.Services.Download.Shared.DeezSpoTagApp? _queueApp;
 
     public WatchlistApiController(LibraryPlaylistWatchlistDependencies dependencies)
     {
@@ -127,6 +130,7 @@ public partial class WatchlistApiController : ControllerBase
         _queueRepository = dependencies.QueueRepository;
         _watchlistFinalizationService = dependencies.WatchlistFinalizationService;
         _watchlistCoordinator = dependencies.WatchlistRunCoordinator;
+        _queueApp = dependencies.QueueApp;
         _settingsService = dependencies.SettingsService;
     }
 
@@ -2590,13 +2594,71 @@ public partial class WatchlistApiController : ControllerBase
             return DatabaseNotConfigured();
         }
 
+        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
         await _repository.AddPlaylistWatchIgnoredTracksAsync(
-            WatchlistPreferenceNormalizer.PlaylistSource(source),
+            normalizedSource,
             sourceId,
             new List<PlaylistWatchIgnoreInsert> { new(request.TrackSourceId, request.Isrc) },
             cancellationToken);
 
+        // Scheduling state: this membership becomes ineligible for future admission,
+        // including an entry that already sits in the missing ledger. The write is
+        // per membership, so a shared missing record is never rewritten for others.
+        await _repository.UpdatePlaylistWatchTrackStatusAsync(
+            normalizedSource,
+            sourceId,
+            request.TrackSourceId.Trim(),
+            "blocked",
+            cancellationToken);
+
+        // Queued work owned solely by this membership is cancelled through the
+        // existing cancellation path; shared work keeps running for its other owners.
+        await CancelQueuedWorkIgnoredByMembershipAsync(
+            normalizedSource,
+            sourceId,
+            request.TrackSourceId.Trim(),
+            cancellationToken);
+
         return Ok(new { added = 1 });
+    }
+
+    private async Task CancelQueuedWorkIgnoredByMembershipAsync(
+        string source,
+        string sourceId,
+        string trackSourceId,
+        CancellationToken cancellationToken)
+    {
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsForPlaylistAsync(
+            source, sourceId, "pending", cancellationToken);
+        foreach (var claim in claims.Where(item =>
+                     string.Equals(item.TrackSourceId, trackSourceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            var sameQueueClaims = await _repository.GetPlaylistWatchDownloadClaimsAsync(
+                claim.QueueUuid, "pending", cancellationToken);
+            var soleOwner = sameQueueClaims.All(other =>
+                string.Equals(other.TrackSourceId, trackSourceId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(other.Source, claim.Source, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(other.SourceId, claim.SourceId, StringComparison.OrdinalIgnoreCase));
+            if (soleOwner)
+            {
+                if (_queueApp is not null)
+                {
+                    await _queueApp.CancelDownloadAsync(claim.QueueUuid);
+                }
+
+                await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
+                    claim.QueueUuid, claim.Source, claim.SourceId, claim.TrackSourceId,
+                    "cancelled", cancellationToken);
+            }
+            else
+            {
+                // Another legitimate owner needs the file: release only this
+                // membership's claim, leaving the shared missing record intact.
+                await _repository.ReleasePlaylistWatchDownloadClaimAsync(
+                    claim.QueueUuid, claim.Source, claim.SourceId, claim.TrackSourceId,
+                    cancellationToken);
+            }
+        }
     }
 
     [HttpDelete("{source}/{sourceId}/ignore/{trackSourceId}")]
@@ -2612,7 +2674,19 @@ public partial class WatchlistApiController : ControllerBase
             return DatabaseNotConfigured();
         }
 
-        var removed = await _repository.RemovePlaylistWatchIgnoredTrackAsync(WatchlistPreferenceNormalizer.PlaylistSource(source), sourceId, trackSourceId, cancellationToken);
+        var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
+        var removed = await _repository.RemovePlaylistWatchIgnoredTrackAsync(normalizedSource, sourceId, trackSourceId, cancellationToken);
+        if (removed)
+        {
+            // Eligibility is restored by the existing reconciliation process, subject
+            // to any remaining blocks (global blocklist, unavailable windows).
+            if (_watchlistCoordinator is not null)
+            {
+                await _watchlistCoordinator.TriggerPlaylistOnceAsync(
+                    normalizedSource, sourceId, cancellationToken);
+            }
+        }
+
         return Ok(new { removed });
     }
 

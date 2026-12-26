@@ -273,6 +273,15 @@ public sealed class WatchlistFrontendAuditRegressionTest
             assert.equal(blockedContainer.dataset.loadState, 'error');
             assert.ok(blockedContainer.innerHTML.includes('Failed to load blocked items'), blockedContainer.innerHTML);
             assert.ok(!blockedContainer.innerHTML.includes('No blocked items configured'), blockedContainer.innerHTML);
+
+            // A failing ignore-details read is also an explicit failure, never an empty list.
+            globalThis.fetchJson = async url => {
+                if (url === '/api/library/playlists/blocked-track-details') throw new Error('details down');
+                return [];
+            };
+            await loadPlaylistBlockedRules();
+            assert.equal(blockedContainer.dataset.loadState, 'error');
+            assert.ok(blockedContainer.innerHTML.includes('details down'), blockedContainer.innerHTML);
             """);
     }
 
@@ -1023,17 +1032,90 @@ public sealed class WatchlistFrontendAuditRegressionTest
             const calls = [];
             globalThis.fetchJson = async url => {
                 calls.push(url);
+                if (url === '/api/library/playlists/blocked-track-details') return [];
                 return [
                     { id: 11, field: 'artist', value: 'Blocked Artist', enabled: true },
                     { id: 12, field: 'track', value: 'Blocked Song', enabled: true }
                 ];
             };
             await loadPlaylistBlockedRules();
-            assert.deepEqual(calls, ['/api/library/blocklist'], 'the tab reads the global blocklist only');
+            assert.deepEqual(calls.sort(), ['/api/library/blocklist', '/api/library/playlists/blocked-track-details'],
+                'the tab reads the global blocklist and the saved ignore records');
             assert.equal(container.dataset.loadState, 'ready');
             assert.ok(container.innerHTML.includes('Blocked Artist'), container.innerHTML);
             assert.ok(container.innerHTML.includes('Blocked Song'), container.innerHTML);
             assert.ok(container.innerHTML.includes('data-blocked-unblock="12"'), container.innerHTML);
+
+            // Saved ignores render even when the global blocklist is empty, and each
+            // card keeps its playlist scope so Unblock targets the exact record.
+            globalThis.fetchJson = async url => {
+                if (url === '/api/library/playlists/blocked-track-details') {
+                    return [{
+                        source: 'deezer', sourceId: 'pl1', playlistName: 'Chill Mix',
+                        trackSourceId: 'tr9', title: 'Ignored Song', artist: 'Ignored Artist', album: '', isrc: ''
+                    }];
+                }
+                return [];
+            };
+            await loadPlaylistBlockedRules();
+            assert.equal(container.dataset.loadState, 'ready');
+            assert.ok(container.innerHTML.includes('Ignored Song'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('Chill Mix'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('Playlist ignore'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('data-blocked-source="deezer"'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('data-blocked-source-id="pl1"'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('data-blocked-track-source-id="tr9"'), container.innerHTML);
+            const combined = buildBlockedDisplayEntries();
+            assert.equal(combined.length, 1);
+            assert.equal(combined[0].field, 'track');
+            assert.equal(combined[0].value, 'Ignored Song');
+            """);
+    }
+
+    // M18b: a saved ignore record unblocks through its playlist-scoped ignore endpoint,
+    // so only the exact membership is removed and unrelated playlists keep theirs.
+    [Fact]
+    public async Task M18b_UnblockingAnIgnoreRecordDeletesThePlaylistScopedIgnore()
+    {
+        await RunWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.escapeHtml = text => String(text ?? '');
+            const toasts = [];
+            globalThis.showToast = (message, isError) => toasts.push({ message, isError: Boolean(isError) });
+            blockedWatchlistEntries = [];
+            blockedIgnoredEntries = [{
+                kind: 'ignore', source: 'deezer', sourceId: 'pl1', playlistName: 'Chill Mix',
+                trackSourceId: 'tr9', title: 'Ignored Song', artist: '', album: '', isrc: ''
+            }];
+            const container = { dataset: {}, innerHTML: '', querySelectorAll: () => [] };
+            globalThis.document = { getElementById: id => id === 'blockedWatchlistContainer' ? container : null };
+
+            let request = null;
+            globalThis.fetchJson = async (url, options) => {
+                request = { url, method: options?.method };
+                return { removed: true };
+            };
+            const button = { disabled: false, dataset: {
+                blockedSource: 'deezer', blockedSourceId: 'pl1', blockedTrackSourceId: 'tr9'
+            } };
+            await unblockIgnoredWatchlistEntry(button);
+            assert.deepEqual(request, { url: '/api/library/playlists/deezer/pl1/ignore/tr9', method: 'DELETE' });
+            assert.deepEqual(blockedIgnoredEntries, []);
+            assert.equal(toasts.length, 1);
+            assert.equal(toasts[0].isError, false);
+
+            globalThis.fetchJson = async () => ({ removed: false });
+            blockedIgnoredEntries = [{
+                kind: 'ignore', source: 'deezer', sourceId: 'pl1', playlistName: 'Chill Mix',
+                trackSourceId: 'tr9', title: 'Ignored Song', artist: '', album: '', isrc: ''
+            }];
+            const failingButton = { disabled: false, dataset: {
+                blockedSource: 'deezer', blockedSourceId: 'pl1', blockedTrackSourceId: 'tr9'
+            } };
+            await unblockIgnoredWatchlistEntry(failingButton);
+            assert.equal(blockedIgnoredEntries.length, 1);
+            assert.equal(failingButton.disabled, false, 'a failed delete re-enables the button');
+            assert.equal(toasts[1].isError, true);
             """);
     }
 

@@ -629,9 +629,42 @@ function loadPlaylistBlockedRules() {
 
 // The Blocked tab is the global blocklist surface: every entry rendered here is a
 // global block that applies to recommendations, watchlists, auto playlists and downloads.
+// Saved per-playlist ignore records load beside it so the tab also shows what a
+// monitored playlist already refuses, without converting them into global rules.
 let blockedWatchlistEntries = [];
+let blockedIgnoredEntries = [];
 let blockedWatchlistFilter = 'all';
 let blockedWatchlistQuery = '';
+
+function normalizeBlockedTrackEntries(rows) {
+    const seen = new Set();
+    return (Array.isArray(rows) ? rows : [])
+        .map(row => {
+            const source = String(row?.source || '').trim().toLowerCase();
+            const sourceId = String(row?.sourceId || '').trim();
+            const trackSourceId = String(row?.trackSourceId || '').trim();
+            if (!source || !sourceId || !trackSourceId) {
+                return null;
+            }
+            const key = `${source}\u001f${sourceId.toLowerCase()}\u001f${trackSourceId.toLowerCase()}`;
+            if (seen.has(key)) {
+                return null;
+            }
+            seen.add(key);
+            return {
+                kind: 'ignore',
+                source,
+                sourceId,
+                playlistName: String(row?.playlistName || '').trim(),
+                trackSourceId,
+                title: String(row?.title || '').trim(),
+                artist: String(row?.artist || '').trim(),
+                album: String(row?.album || '').trim(),
+                isrc: String(row?.isrc || '').trim()
+            };
+        })
+        .filter(Boolean);
+}
 
 function normalizeBlocklistEntries(entries) {
     const seen = new Set();
@@ -670,8 +703,10 @@ function filterBlocklistEntries(entries, filter = 'all', query = '') {
         if (filter !== 'all' && entry.field !== filter) {
             return false;
         }
-        return !normalizedQuery
-            || `${entry.value} ${entry.field}`.toLowerCase().includes(normalizedQuery);
+        const haystack = entry.kind === 'ignore'
+            ? `${entry.value} ${entry.field} ${entry.playlistName || ''}`
+            : `${entry.value} ${entry.field}`;
+        return !normalizedQuery || haystack.toLowerCase().includes(normalizedQuery);
     });
 }
 
@@ -705,6 +740,28 @@ function getBlocklistEntryHint(field) {
 function renderBlocklistEntryCard(entry) {
     const field = normalizeBlocklistField(entry.field);
     const value = String(entry.value || '').trim();
+    if (entry.kind === 'ignore') {
+        const scope = entry.playlistName ? `Ignored · ${entry.playlistName}` : 'Ignored · monitored playlist';
+        return `<article class="blocked-card" data-blocked-card>
+        <div class="blocked-card-art ${getBlocklistEntryArtClass(entry)}" aria-hidden="true"><span>${escapeHtml(getBlocklistEntryInitials(entry))}</span></div>
+        <div class="blocked-card-main">
+            <div class="blocked-card-head">
+                <div class="blocked-card-title">${escapeHtml(value)}</div>
+                <button class="blocked-card-unblock" type="button" data-blocked-ignore-unblock
+                    data-blocked-source="${escapeHtml(entry.source)}"
+                    data-blocked-source-id="${escapeHtml(entry.sourceId)}"
+                    data-blocked-track-source-id="${escapeHtml(entry.trackSourceId)}">
+                    <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
+                </button>
+            </div>
+            <div class="blocked-card-sub">${escapeHtml(scope)}</div>
+            <div class="blocked-card-meta">
+                <span class="blocked-card-tag"><i class="fa-solid fa-eye-slash" aria-hidden="true"></i> Playlist ignore</span>
+                <span class="blocked-card-id">${escapeHtml(entry.source)} · ${escapeHtml(entry.trackSourceId)}</span>
+            </div>
+        </div>
+    </article>`;
+    }
     const subtitle = field === 'artist'
         ? 'Blocked artist · every release'
         : field === 'album'
@@ -772,28 +829,44 @@ function updateBlockedWatchlistBadge() {
     if (!badge) {
         return;
     }
-    const total = blockedWatchlistEntries.length;
+    const total = blockedWatchlistEntries.length + blockedIgnoredEntries.length;
     badge.textContent = String(total);
     badge.hidden = total === 0;
+}
+
+function buildBlockedDisplayEntries() {
+    const global = blockedWatchlistEntries.map(entry => ({ ...entry, kind: entry.kind || 'global' }));
+    const ignored = blockedIgnoredEntries.map(entry => ({
+        ...entry,
+        field: 'track',
+        value: entry.title || entry.trackSourceId
+    }));
+    return global.concat(ignored);
 }
 
 function renderBlockedWatchlistInto(container) {
     if (!container) {
         return;
     }
-    container.innerHTML = blockedWatchlistEntries.length
-        ? renderBlockedWatchlist(blockedWatchlistEntries, { filter: blockedWatchlistFilter, query: blockedWatchlistQuery })
+    const entries = buildBlockedDisplayEntries();
+    container.innerHTML = entries.length
+        ? renderBlockedWatchlist(entries, { filter: blockedWatchlistFilter, query: blockedWatchlistQuery })
         : '<div class="watchlist-empty-state blocked-items-empty">No blocked items configured yet.</div>';
     const count = document.getElementById('blockedWatchlistFilterCount');
     if (count) {
-        const shown = filterBlocklistEntries(blockedWatchlistEntries, blockedWatchlistFilter, blockedWatchlistQuery).length;
-        count.textContent = shown === blockedWatchlistEntries.length
+        const shown = filterBlocklistEntries(entries, blockedWatchlistFilter, blockedWatchlistQuery).length;
+        count.textContent = shown === entries.length
             ? `${shown} blocked`
-            : `${shown} of ${blockedWatchlistEntries.length} shown`;
+            : `${shown} of ${entries.length} shown`;
     }
     container.querySelectorAll('[data-blocked-unblock]').forEach(button => {
         button.addEventListener('click', () => {
             void unblockBlockedWatchlistEntry(button);
+        });
+    });
+    container.querySelectorAll('[data-blocked-ignore-unblock]').forEach(button => {
+        button.addEventListener('click', () => {
+            void unblockIgnoredWatchlistEntry(button);
         });
     });
 }
@@ -824,6 +897,39 @@ async function unblockBlockedWatchlistEntry(button) {
     } catch (error) {
         button.disabled = false;
         showToast(`Failed to unblock ${entry.value}: ${error?.message || 'Unknown error'}`, true);
+    }
+}
+
+async function unblockIgnoredWatchlistEntry(button) {
+    const source = String(button?.dataset?.blockedSource || '').trim();
+    const sourceId = String(button?.dataset?.blockedSourceId || '').trim();
+    const trackSourceId = String(button?.dataset?.blockedTrackSourceId || '').trim();
+    if (!source || !sourceId || !trackSourceId) {
+        return;
+    }
+    const entry = blockedIgnoredEntries.find(item =>
+        item.source === source
+        && item.sourceId === sourceId
+        && item.trackSourceId === trackSourceId);
+    if (!entry) {
+        return;
+    }
+    button.disabled = true;
+    try {
+        const result = await fetchJson(
+            `/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}/ignore/${encodeURIComponent(trackSourceId)}`,
+            { method: 'DELETE' });
+        if (!result || result.removed !== true) {
+            throw new Error('The ignore record was not removed.');
+        }
+        blockedIgnoredEntries = blockedIgnoredEntries.filter(item =>
+            !(item.source === source && item.sourceId === sourceId && item.trackSourceId === trackSourceId));
+        renderBlockedWatchlistInto(document.getElementById('blockedWatchlistContainer'));
+        updateBlockedWatchlistBadge();
+        showToast(`Ignored ${entry.value || entry.trackSourceId} removed from ${entry.playlistName || source}.`);
+    } catch (error) {
+        button.disabled = false;
+        showToast(`Failed to unblock ${entry.value || entry.trackSourceId}: ${error?.message || 'Unknown error'}`, true);
     }
 }
 
@@ -863,10 +969,14 @@ async function loadPlaylistBlockedRulesCore(signal) {
     }
     container.dataset.loadState = 'loading';
     try {
-        const blocklistRaw = await fetchJson('/api/library/blocklist', { signal });
+        const [blocklistRaw, ignoredRaw] = await Promise.all([
+            fetchJson('/api/library/blocklist', { signal }),
+            fetchJson('/api/library/playlists/blocked-track-details', { signal })
+        ]);
         if (signal.aborted) return;
 
         blockedWatchlistEntries = normalizeBlocklistEntries(blocklistRaw);
+        blockedIgnoredEntries = normalizeBlockedTrackEntries(ignoredRaw);
         renderBlockedWatchlistInto(container);
         updateBlockedWatchlistBadge();
         container.dataset.stale = 'false';

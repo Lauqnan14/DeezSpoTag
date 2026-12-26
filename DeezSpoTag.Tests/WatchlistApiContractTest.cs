@@ -2550,6 +2550,170 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AddIgnore_MakesMembershipIneligible_IncludingAnExistingMissingEntry()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-ineligible");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-ignore", new PlaylistWatchlistMetadataInput("Ignored Mix", null, null, 1), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "pl-ignore",
+            [new PlaylistWatchMissingTrackUpsert("ignored-1", null, 6, "Ignored Song", "Artist", "Album", 180000, null, null, "matched", "snapshot", "candidate", "provider")]);
+        Assert.Single(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync(CancellationToken.None));
+
+        var response = Assert.IsType<OkObjectResult>(await controller.AddIgnore(
+            "SPOTIFY", "pl-ignore",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("ignored-1", "ISRC-IGNORE-1"),
+            CancellationToken.None));
+
+        var ignored = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync("spotify", "pl-ignore", CancellationToken.None);
+        Assert.Contains("ignored-1", ignored);
+        // The missing ledger entry exists, yet the ignored membership is no longer due.
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync(CancellationToken.None));
+        var statuses = await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "pl-ignore", CancellationToken.None);
+        Assert.Equal("blocked", Assert.Single(statuses.Where(item => item.TrackSourceId == "ignored-1")).Status);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(response.Value));
+        Assert.Equal(1, document.RootElement.GetProperty("added").GetInt32());
+    }
+
+    [Fact]
+    public async Task AddIgnore_RepeatedRequestsRemainIdempotent()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-idempotent");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-ignore", new PlaylistWatchlistMetadataInput("Ignored Mix", null, null, 1), CancellationToken.None);
+
+        await controller.AddIgnore("SPOTIFY", "pl-ignore",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("ignored-1", null), CancellationToken.None);
+        await controller.AddIgnore("spotify", "PL-IGNORE",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("ignored-1", null), CancellationToken.None);
+
+        var ignored = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync("spotify", "pl-ignore", CancellationToken.None);
+        Assert.Single(ignored);
+        Assert.Equal("ignored-1", ignored.Single());
+    }
+
+    [Fact]
+    public async Task AddIgnore_OnASharedMissingRecord_LeavesUnrelatedMembershipEligible()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-shared");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-a", new PlaylistWatchlistMetadataInput("Playlist A", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-b", new PlaylistWatchlistMetadataInput("Playlist B", null, null, 2), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "pl-b",
+            [new PlaylistWatchMissingTrackUpsert("shared-1", null, 3, "Shared Song", "Artist", "Album", 180000, null, null, "matched", "snapshot", "candidate", "provider")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "pl-a",
+            [new PlaylistWatchMissingTrackUpsert("shared-1", null, 4, "Shared Song", "Artist", "Album", 180000, null, null, "matched", "snapshot", "candidate", "provider")]);
+
+        await controller.AddIgnore("spotify", "pl-a",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("shared-1", null), CancellationToken.None);
+
+        // Playlist A's membership is ignored; the shared record still serves B.
+        var due = await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync(CancellationToken.None);
+        var row = Assert.Single(due);
+        Assert.Equal("shared-1", row.TrackSourceId);
+        var ignoredA = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync("spotify", "pl-a", CancellationToken.None);
+        Assert.Contains("shared-1", ignoredA);
+        var ignoredB = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync("spotify", "pl-b", CancellationToken.None);
+        Assert.DoesNotContain("shared-1", ignoredB);
+    }
+
+    [Fact]
+    public async Task RemoveIgnore_RestoresAdmissionEligibility_AndTriggersReconciliation()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-restore");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-restore", new PlaylistWatchlistMetadataInput("Restore Mix", null, null, 1), CancellationToken.None);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "pl-restore",
+            [new PlaylistWatchMissingTrackUpsert("restore-1", null, 2, "Restore Song", "Artist", "Album", 180000, null, null, "matched", "snapshot", "candidate", "provider")]);
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify", "pl-restore", [new PlaylistWatchIgnoreInsert("restore-1", null)], CancellationToken.None);
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync(CancellationToken.None));
+
+        var first = Assert.IsType<OkObjectResult>(await controller.RemoveIgnore(
+            "SPOTIFY", "pl-restore", "restore-1", CancellationToken.None));
+        var second = Assert.IsType<OkObjectResult>(await controller.RemoveIgnore(
+            "spotify", "pl-restore", "restore-1", CancellationToken.None));
+
+        using var firstDocument = JsonDocument.Parse(JsonSerializer.Serialize(first.Value));
+        using var secondDocument = JsonDocument.Parse(JsonSerializer.Serialize(second.Value));
+        Assert.True(firstDocument.RootElement.GetProperty("removed").GetBoolean());
+        Assert.False(secondDocument.RootElement.GetProperty("removed").GetBoolean());
+        var ignored = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync("spotify", "pl-restore", CancellationToken.None);
+        Assert.DoesNotContain("restore-1", ignored);
+        Assert.Single(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync(CancellationToken.None));
+
+        var source = File.ReadAllText(ResolvePlaylistControllerSourcePath());
+        var remove = ExtractMethodBody(source, "public async Task<IActionResult> RemoveIgnore(");
+        Assert.Contains("TriggerPlaylistOnceAsync", remove, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AddIgnore_SoleOwnerClaim_CancelsQueuedWorkThroughTheExistingPath()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-cancel");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue, queueApp: CreateTestQueueApp(queue));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-cancel", new PlaylistWatchlistMetadataInput("Cancel Mix", null, null, 1), CancellationToken.None);
+        await queue.EnqueueAsync(CreateQueueItem("queue-cancel", "queued", DateTimeOffset.UtcNow), skipDuplicateCheck: true);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "pl-cancel", "cancel-1", ["queue-cancel"], 7, CancellationToken.None);
+
+        await controller.AddIgnore("spotify", "pl-cancel",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("cancel-1", null), CancellationToken.None);
+
+        var cancelled = Assert.IsType<DownloadQueueItem>(await queue.GetByUuidAsync("queue-cancel"));
+        Assert.Equal("canceled", cancelled.Status);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-cancel", cancellationToken: CancellationToken.None);
+        Assert.Equal("cancelled", Assert.Single(claims).Status);
+    }
+
+    [Fact]
+    public async Task AddIgnore_SharedOwnerClaim_PreservesWorkForTheOtherOwner()
+    {
+        var queue = await CreateTestQueueRepositoryAsync("ignore-shared-work");
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-keep", new PlaylistWatchlistMetadataInput("Keep Mix", null, null, 1), CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-drop", new PlaylistWatchlistMetadataInput("Drop Mix", null, null, 2), CancellationToken.None);
+        await queue.EnqueueAsync(CreateQueueItem("queue-shared", "queued", DateTimeOffset.UtcNow), skipDuplicateCheck: true);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "pl-keep", "shared-9", ["queue-shared"], 7, CancellationToken.None);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "pl-drop", "shared-9", ["queue-shared"], 7, CancellationToken.None);
+
+        await controller.AddIgnore("spotify", "pl-drop",
+            new WatchlistApiController.PlaylistWatchIgnoreRequest("shared-9", null), CancellationToken.None);
+
+        // The kept owner's claim and its queued file survive the ignored membership.
+        var queued = Assert.IsType<DownloadQueueItem>(await queue.GetByUuidAsync("queue-shared"));
+        Assert.Equal("queued", queued.Status);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-shared", cancellationToken: CancellationToken.None);
+        Assert.Equal(2, claims.Count);
+        Assert.Equal("cancelled", claims.Single(item => item.SourceId == "pl-drop").Status);
+        Assert.Equal("pending", claims.Single(item => item.SourceId == "pl-keep").Status);
+    }
+
+    private async Task<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository> CreateTestQueueRepositoryAsync(string name)
+    {
+        var queue = new DeezSpoTag.Services.Download.Queue.DownloadQueueRepository(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(_tempRoot, $"queue-{name}.db")}"
+            }).Build(),
+            NullLogger<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>.Instance);
+        return queue;
+    }
+
+    [Fact]
     public async Task PlaylistPriorityOrder_TrimsAndMatchesStoredIdentifiers()
     {
         await _repository.AddPlaylistWatchlistAsync(
@@ -2906,7 +3070,8 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         DeezSpoTag.Services.Download.Queue.DownloadQueueRepository? queueRepository = null,
         LibraryRepository? repository = null,
         PlaylistSyncScheduleStore? scheduleStore = null,
-        PlaylistWatchReconciler? reconciler = null)
+        PlaylistWatchReconciler? reconciler = null,
+        DeezSpoTag.Services.Download.Shared.DeezSpoTagApp? queueApp = null)
         => new(new LibraryPlaylistWatchlistDependencies
         {
             Repository = repository ?? _repository,
@@ -2917,8 +3082,38 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             QueueRepository = queueRepository!,
             ProfileResolutionService = CreateProfileResolutionService(),
             BoomplayMetadataService = boomplayMetadataService!,
-            PlaylistSyncScheduleStore = scheduleStore
+            PlaylistSyncScheduleStore = scheduleStore,
+            QueueApp = queueApp
         });
+
+    private static DeezSpoTag.Services.Download.Shared.DeezSpoTagApp CreateTestQueueApp(
+        DeezSpoTag.Services.Download.Queue.DownloadQueueRepository queue)
+    {
+        var settings = new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(
+            NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance);
+        var cancellation = new DeezSpoTag.Services.Download.Queue.DownloadCancellationRegistry();
+        var listener = new SilentWatchQueueListener();
+        var scheduler = new DeezSpoTag.Services.Download.Queue.DownloadRetryScheduler(
+            queue, settings, null!, listener, NullLogger<DeezSpoTag.Services.Download.Queue.DownloadRetryScheduler>.Instance,
+            cancellation);
+        return new DeezSpoTag.Services.Download.Shared.DeezSpoTagApp(
+            NullLogger<DeezSpoTag.Services.Download.Shared.DeezSpoTagApp>.Instance,
+            new DeezSpoTag.Services.Download.Shared.DeezSpoTagApp.Dependencies(
+                settings, listener, scheduler, queue, cancellation, new SilentExecutionGate()),
+            new ServiceCollection().BuildServiceProvider());
+    }
+
+    private sealed class SilentWatchQueueListener : DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener
+    {
+        public void Send(string eventName, object? data = null) { }
+    }
+
+    private sealed class SilentExecutionGate : DeezSpoTag.Services.Download.Shared.IDownloadQueueExecutionGate
+    {
+        public Task<DeezSpoTag.Services.Download.Shared.DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new DeezSpoTag.Services.Download.Shared.DownloadQueueExecutionDecision(false, "test", "Keep the admitted item queued."));
+    }
 
     private sealed class StubHostEnvironment : IHostEnvironment
     {

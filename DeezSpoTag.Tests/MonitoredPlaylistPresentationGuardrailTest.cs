@@ -553,6 +553,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 if (url==='/api/library/blocklist') return [{
                     id:1,field:'track',value:'Blocked Fixture',enabled:true,createdAt:'2026-01-01T00:00:00Z'
                 }];
+                if (url==='/api/library/playlists/blocked-track-details') return [];
                 throw new Error('Unexpected request '+url);
             };
             (async()=>{
@@ -573,6 +574,8 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 await new Promise(resolve=>setImmediate(resolve));
                 assert.equal(calls.filter(url=>url==='/api/library/blocklist').length,2,
                     'A refresh requested while loading may queue at most one follow-up');
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/blocked-track-details').length,2,
+                    'Saved ignores must share the blocked pane refresh cadence');
                 assert.equal(calls.some(url=>url.includes('/ignore-details')),false);
                 assert.ok(blockedContainer.innerHTML.includes('Blocked Fixture'),blockedContainer.innerHTML);
 
