@@ -4160,7 +4160,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             _logger.LogDebug(ex, "Spotify track resolution by ID failed for blocked-track display.");
             return null;
