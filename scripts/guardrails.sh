@@ -251,6 +251,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(AudiomackBrowse|SoundCloudDeezerMapping)Test$' ;;
       DeezSpoTag.Web/Services/MediaServerSoundtrackModels.cs)
         add_tests_matching '^(MediaServerSoundtrackCacheRepository|MediaServerSoundtrackTvUnit|MediaServerSoundtrackProviderOrder|MediaServerSoundtrackEpisodeIdentity)Test$' ;;
+      DeezSpoTag.Web/Services/MediaServerSoundtrackMonitorService.cs|DeezSpoTag.Web/Services/MediaServerSoundtrackService.cs)
+        add_tests_matching '^(MediaServerSoundtrackCacheRepository|MediaServerSoundtrackProviderOrder|LibraryScanTriggerGuardrail)Test$' ;;
       DeezSpoTag.Web/Services/DiscoverySpotlight/*)
         add_tests_matching '^(DiscoverySpotlightService|DiscoverySpotlightGuardrail)Test$' ;;
       DeezSpoTag.Web/Views/About/Index.cshtml)
