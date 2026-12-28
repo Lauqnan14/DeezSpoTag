@@ -727,7 +727,8 @@ public sealed class EnhancementMultiSectionRunTest
         Assert.Contains("running Sidecars", workflows, StringComparison.Ordinal);
         Assert.Contains("running Folder Uniformity", workflows, StringComparison.Ordinal);
         Assert.Contains("sidecars lyrics lookup starting", workflows, StringComparison.Ordinal);
-        Assert.Contains("IngestAndVerifyAsync(context.FilesByFolder, cancellationToken)", workflows, StringComparison.Ordinal);
+        Assert.Contains("IngestAndVerifyAsync(", workflows, StringComparison.Ordinal);
+        Assert.Contains("context.FilesByFolder, cancellationToken, origin: KnownLibraryFileIngestionOrigin.AutoTagMove", workflows, StringComparison.Ordinal);
         Assert.Contains("GetTrackIdsByFilePathsAsync", workflows, StringComparison.Ordinal);
         Assert.Contains("RunLyricsRefreshForBatchAsync(", workflows, StringComparison.Ordinal);
         Assert.DoesNotContain("ResolveTrackIdsFromPathsAsync", workflows, StringComparison.Ordinal);
