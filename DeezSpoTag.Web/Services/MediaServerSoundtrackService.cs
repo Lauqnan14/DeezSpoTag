@@ -36,6 +36,8 @@ public sealed partial class MediaServerSoundtrackService
         public required MediaServerSoundtrackCacheRepository CacheRepository { get; init; }
 
         public required IHttpClientFactory HttpClientFactory { get; init; }
+
+        public IHostApplicationLifetime? HostLifetime { get; init; }
     }
 
     private const int DefaultItemLimit = 120;
@@ -99,6 +101,8 @@ public sealed partial class MediaServerSoundtrackService
     private readonly ConcurrentDictionary<string, (DateTimeOffset CachedAtUtc, MediaServerSoundtrackMatchDto Match)> _soundtrackCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Task<MediaServerSoundtrackMatchDto>> _soundtrackResolutionInFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _backgroundSoundtrackPersistInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Task, byte> _backgroundResolutionTasks = new();
+    private readonly CancellationToken _hostShutdownToken;
     private readonly SemaphoreSlim _soundtrackWarmupGate = new(6, 6);
     private readonly SemaphoreSlim _mediaCacheSyncGate = new(1, 1);
     private int _pendingSyncJobs;
@@ -133,7 +137,11 @@ public sealed partial class MediaServerSoundtrackService
         _store = dependencies.Store;
         _cacheRepository = dependencies.CacheRepository;
         _logger = logger;
+        _hostShutdownToken = dependencies.HostLifetime?.ApplicationStopping ?? CancellationToken.None;
     }
+
+    /// <summary>Tracked background soundtrack resolution tasks (diagnostics/tests).</summary>
+    internal IReadOnlyList<Task> BackgroundResolutionTasks => _backgroundResolutionTasks.Keys.ToList();
 
     public async Task<MediaServerSoundtrackConfigurationDto> GetConfigurationAsync(
         bool refreshDiscovery,
@@ -1068,18 +1076,39 @@ public sealed partial class MediaServerSoundtrackService
             return;
         }
 
-        _ = QueueBackgroundSoundtrackResolutionCoreAsync(unresolved);
+        // Tracked, cancellation-aware work: the task is registered until it settles
+        // and observes the host shutdown token, so no resolution outlives shutdown
+        // as untracked fire-and-forget work. In-flight dedupe is unchanged.
+        var task = QueueBackgroundSoundtrackResolutionCoreAsync(unresolved, _hostShutdownToken);
+        _backgroundResolutionTasks.TryAdd(task, 0);
+        _ = task.ContinueWith(
+            completed =>
+            {
+                _backgroundResolutionTasks.TryRemove(completed, out _);
+                if (completed.IsFaulted)
+                {
+                    _logger.LogWarning(
+                        completed.Exception,
+                        "Background soundtrack resolution failed; {Count} item(s) remain unresolved.",
+                        unresolved.Count);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task QueueBackgroundSoundtrackResolutionCoreAsync(
-        List<MediaServerSoundtrackItemDto> unresolved)
+        List<MediaServerSoundtrackItemDto> unresolved,
+        CancellationToken cancellationToken)
     {
         foreach (var row in unresolved)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var cacheKey = BuildSoundtrackItemCacheKey(row.ServerType, row.LibraryId, row.ItemId);
             if (TryEnterBackgroundPersist(cacheKey))
             {
-                await ResolveAndPersistBackgroundSoundtrackAsync(row, cacheKey);
+                await ResolveAndPersistBackgroundSoundtrackAsync(row, cacheKey, cancellationToken);
             }
         }
     }
@@ -1090,12 +1119,13 @@ public sealed partial class MediaServerSoundtrackService
 
     private async Task ResolveAndPersistBackgroundSoundtrackAsync(
         MediaServerSoundtrackItemDto row,
-        string cacheKey)
+        string cacheKey,
+        CancellationToken cancellationToken)
     {
         try
         {
             var sourceItem = CreateContentItemFromRow(row);
-            var resolvedMatch = await ResolveSoundtrackAsync(sourceItem, CancellationToken.None);
+            var resolvedMatch = await ResolveSoundtrackAsync(sourceItem, cancellationToken);
             if (AreMatchesEquivalent(row.Soundtrack, resolvedMatch))
             {
                 return;
@@ -1103,7 +1133,11 @@ public sealed partial class MediaServerSoundtrackService
 
             NormalizeResolvedMatchRetryCount(row.Soundtrack, resolvedMatch);
             NormalizeMatchMetadata(resolvedMatch);
-            await PersistUpdatedSoundtrackAsync(row, resolvedMatch);
+            await PersistUpdatedSoundtrackAsync(row, resolvedMatch, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1145,7 +1179,8 @@ public sealed partial class MediaServerSoundtrackService
 
     private async Task PersistUpdatedSoundtrackAsync(
         MediaServerSoundtrackItemDto row,
-        MediaServerSoundtrackMatchDto resolvedMatch)
+        MediaServerSoundtrackMatchDto resolvedMatch,
+        CancellationToken cancellationToken = default)
     {
         var updated = new MediaServerSoundtrackItemDto
         {
@@ -1165,7 +1200,7 @@ public sealed partial class MediaServerSoundtrackService
             Soundtrack = resolvedMatch
         };
 
-        await _cacheRepository.UpsertItemsAsync(new[] { updated }, CancellationToken.None);
+        await _cacheRepository.UpsertItemsAsync(new[] { updated }, cancellationToken);
     }
 
     private static bool ShouldResolveSoundtrackInBackground(MediaServerSoundtrackItemDto item)

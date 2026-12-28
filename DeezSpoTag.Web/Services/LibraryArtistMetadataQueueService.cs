@@ -531,6 +531,9 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
             lock (_queueLock) if (!_queueItems.ContainsKey(item.Key)) return;
             await CloseJournalAsync(run.RunId);
             var retained = RetainUnresolvedCacheWork(run, outcomes.Values.ToArray(), DateTimeOffset.UtcNow);
+            _logger.LogInformation(
+                "Artist metadata attempt run {RunId} artists {ArtistCount} retained {Retained} paused {Paused} nextAttemptUtc {NextAttemptUtc} reason {Reason}",
+                run.RunId, ids.Count, retained, run.Paused, run.NextAttemptUtc, run.PendingNotice);
             var summary = new ArtistMetadataCacheRefreshResult(ids.Count,
                 outcomes.Values.Count(row => row.CacheWork is not null && ArtistRunOutcomes.IsTerminal(row)),
                 ids.Count(id => !outcomes.TryGetValue(id, out var row) || row.CacheWork is null || !ArtistRunOutcomes.IsTerminal(row)),
@@ -684,6 +687,18 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
             Run = run, UserPaused = false, RecoveryAfterUtc = null };
     }
 
+    /// <summary>
+    /// Stable identity no-match: the provider recorded an unresolved identity for
+    /// this stage. Retrying on the transient interval cannot change that outcome;
+    /// only changed artist identity/source evidence or the next scheduled updater
+    /// scan may reopen it.
+    /// </summary>
+    internal static bool IsStableNoMatchCacheWork(ArtistCacheWorkOutcome work)
+        => !string.IsNullOrWhiteSpace(work.ReasonCode)
+           && (work.ReasonCode.Contains("unresolved", StringComparison.OrdinalIgnoreCase)
+               || work.ReasonCode.Contains("no-match", StringComparison.OrdinalIgnoreCase)
+               || work.ReasonCode.Contains("nomatch", StringComparison.OrdinalIgnoreCase));
+
     internal static bool RetainUnresolvedCacheWork(ArtistMetadataActiveRun run,
         IReadOnlyList<ArtistRunOutcomeRecord> outcomes, DateTimeOffset nowUtc)
     {
@@ -702,9 +717,14 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
             attempts[key] = Math.Min(3, run.CacheAttempts.GetValueOrDefault(key) + (entry.Work.Attempted ? 1 : 0));
         }
         run.CacheAttempts = attempts;
+        // Stable identity no-match outcomes are not transient: they wait for changed
+        // evidence or the next scheduled updater scan instead of burning retries.
+        var stableNoMatchCount = pending.Count(item => IsStableNoMatchCacheWork(item.Work));
         var retryable = pending.Where(item => item.Work.Status != ArtistCacheWorkStatus.AuthenticationRequired
+            && !IsStableNoMatchCacheWork(item.Work)
             && attempts[$"{item.ArtistId}:{item.Work.Provider}:{item.Work.Stage}"] < 3).ToList();
         var needsAttention = retryable.Count == 0;
+        var onlyStableNoMatch = needsAttention && stableNoMatchCount == pending.Count;
         // Schedule the earliest eligible service. Individual stage deadlines are checked by
         // the shared executor, so a long provider cooldown cannot delay another provider.
         var retryDue = retryable.Select(item => item.Work.RetryAtUtc is { } due && due > nowUtc ? due : nowUtc + RetryInterval)
@@ -712,9 +732,11 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
         run.NextAttemptUtc = needsAttention ? null : retryDue;
         run.Paused = needsAttention;
         run.Disposition = needsAttention ? ArtistMetadataRunDispositions.NeedsAttention : ArtistMetadataRunDispositions.PendingRetry;
-        run.PendingNotice = needsAttention
-            ? $"Refresh Cache retained {pending.Count} unfinished source update(s). Check provider access, then Resume."
-            : $"Refresh Cache retained {pending.Count} unfinished source update(s) for retry.";
+        run.PendingNotice = onlyStableNoMatch
+            ? $"Refresh Cache retained {pending.Count} unresolved artist identit(ies); waiting for changed artist evidence or the next scheduled updater scan."
+            : needsAttention
+                ? $"Refresh Cache retained {pending.Count} unfinished source update(s). Check provider access, then Resume."
+                : $"Refresh Cache retained {pending.Count} unfinished source update(s) for retry.";
         return true;
     }
 

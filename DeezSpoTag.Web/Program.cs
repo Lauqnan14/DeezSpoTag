@@ -2201,7 +2201,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 MusicBrainzClient = sp.GetRequiredService<DeezSpoTag.Web.Services.AutoTag.MusicBrainzClient>(),
                 Store = sp.GetRequiredService<DeezSpoTag.Web.Services.MediaServerSoundtrackStore>(),
                 CacheRepository = sp.GetRequiredService<DeezSpoTag.Web.Services.MediaServerSoundtrackCacheRepository>(),
-                HttpClientFactory = sp.GetRequiredService<IHttpClientFactory>()
+                HttpClientFactory = sp.GetRequiredService<IHttpClientFactory>(),
+                HostLifetime = sp.GetService<IHostApplicationLifetime>()
             });
         services.AddSingleton<DeezSpoTag.Web.Services.MediaServerSoundtrackService>();
         services.AddScoped<DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoverySpotlightService>();

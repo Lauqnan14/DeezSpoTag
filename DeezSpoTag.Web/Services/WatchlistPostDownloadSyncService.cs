@@ -334,6 +334,33 @@ public sealed class WatchlistPostDownloadSyncService
         switch (outcome.Disposition)
         {
             case WatchlistFinalizationDisposition.Completed:
+                if (work.PlexHandoffRequired)
+                {
+                    // Finalization verified the destination files: atomically merge the
+                    // deferred Plex scan into the refresh outbox now (coalesced there by
+                    // folder/service). A failure here throws into the caller's retry
+                    // classification; the row stays promotable and nothing is lost.
+                    var promoted = await repository.PromoteVerifiedWatchlistPlexBatchAsync(
+                        [work.QueueUuid], cancellationToken);
+                    _logger.LogInformation(
+                        "Watchlist Plex handoff promotion for queue {QueueUuid} promoted {PromotedCount} row(s).",
+                        work.QueueUuid, promoted);
+                    try
+                    {
+                        var outbox = _serviceProvider.GetService<MediaServerRefreshOutboxService>();
+                        if (outbox is not null)
+                        {
+                            await outbox.ReconcileMissingPlexIdentitiesAsync(
+                                includeUntrackedTracks: true, cancellationToken);
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException
+                        && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+                    {
+                        _logger.LogWarning(ex, "Post-finalization Plex identity probe failed for queue {QueueUuid}; due probes resume from persisted state.", work.QueueUuid);
+                    }
+                }
+
                 if (await repository.CompleteWatchlistFinalizationOutboxAsync(work.Id, _leaseOwner, cancellationToken))
                 {
                     _logger.LogInformation(

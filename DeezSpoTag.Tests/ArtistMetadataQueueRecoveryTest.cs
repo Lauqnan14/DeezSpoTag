@@ -14,6 +14,47 @@ public sealed class ArtistMetadataQueueRecoveryTest
     public sealed record Item(long ArtistId, string Name, int Attempts = 0, DateTimeOffset? NextAttemptUtc = null, bool NeedsAttention = false);
 
     [Fact]
+    public void StableIdentityNoMatchWaitsWithoutTransientRetryWhileTransientFailureRetries()
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        var stableRun = new ArtistMetadataActiveRun { Automatic = true, TargetArtistIds = new() { 1085 } };
+        var stableRows = new[] { new ArtistRunOutcomeRecord(1085, ArtistRunOutcomes.Failed, CacheWork: new ArtistCacheWorkOutcome[] {
+            new("spotify", "metadata", ArtistCacheWorkStatus.Failed, ReasonCode: "catalogue-unresolved") }) };
+        Assert.True(LibraryArtistMetadataQueueService.RetainUnresolvedCacheWork(stableRun, stableRows, now));
+        Assert.True(stableRun.Paused);
+        Assert.Null(stableRun.NextAttemptUtc);
+        Assert.Contains("scheduled updater", stableRun.PendingNotice, StringComparison.OrdinalIgnoreCase);
+        Assert.True(LibraryArtistMetadataQueueService.IsStableNoMatchCacheWork(
+            new ArtistCacheWorkOutcome("spotify", "metadata", ArtistCacheWorkStatus.Failed, ReasonCode: "catalogue-unresolved")));
+        Assert.False(LibraryArtistMetadataQueueService.IsStableNoMatchCacheWork(
+            new ArtistCacheWorkOutcome("spotify", "metadata", ArtistCacheWorkStatus.Failed, ReasonCode: "page-unavailable")));
+
+        var transientRun = new ArtistMetadataActiveRun { Automatic = true, TargetArtistIds = new() { 1085 } };
+        var transientRows = new[] { new ArtistRunOutcomeRecord(1085, ArtistRunOutcomes.Failed, CacheWork: new ArtistCacheWorkOutcome[] {
+            new("spotify", "metadata", ArtistCacheWorkStatus.Failed, ReasonCode: "page-unavailable") }) };
+        Assert.True(LibraryArtistMetadataQueueService.RetainUnresolvedCacheWork(transientRun, transientRows, now));
+        Assert.False(transientRun.Paused);
+        Assert.NotNull(transientRun.NextAttemptUtc);
+    }
+
+    [Fact]
+    public void StableNoMatchPausedAutomaticRun_RecoversViaAutomaticRecoveryPath()
+    {
+        // A stable identity no-match pauses the automatic run with no next attempt;
+        // the automatic recovery path (used by later enqueues/scheduled scans)
+        // revives it with a fresh attempt budget instead of discarding the work.
+        var recovered = Recover("""
+            {"ArtistId":1085,"ArtistName":"Artist","Attempts":3,"UserPaused":false,
+             "Run":{"Automatic":true,"Paused":true,"RunId":"stable-run","TargetArtistIds":[1085]}}
+            """, DateTimeOffset.UtcNow);
+        Assert.NotNull(recovered);
+        Assert.False((bool)Property(recovered!, "NeedsAttention")!);
+        Assert.Equal(0, Property(recovered!, "Attempts"));
+        Assert.NotNull(Property(recovered!, "NextAttemptUtc"));
+    }
+
+    [Fact]
     public void ExhaustedServiceAndLongCooldownDoNotDelayAnEligibleService()
     {
         var now = DateTimeOffset.UtcNow;

@@ -1913,15 +1913,30 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             return false;
         }
 
+        var filesByFolder = new Dictionary<long, List<string>>
+        {
+            [item.DestinationFolderId.Value] = destinationAudioPaths
+        };
+        Dictionary<string, (long FolderId, List<string> Paths)> watchlistRegistrations;
+        try
+        {
+            watchlistRegistrations = await RegisterWatchlistPathsBeforeIngestionAsync(
+                [item], filesByFolder, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Watchlist Plex handoff registration failed before ingestion for already-moved download {QueueUuid}; it remains pending.", item.QueueUuid);
+            return false;
+        }
+
         KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
         try
         {
             ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
-                new Dictionary<long, List<string>>
-                {
-                    [item.DestinationFolderId.Value] = destinationAudioPaths
-                },
-                cancellationToken);
+                filesByFolder,
+                cancellationToken,
+                suppressPlexRefreshPaths: FlattenRegisteredWatchlistPaths(watchlistRegistrations),
+                origin: KnownLibraryFileIngestionOrigin.CompletedDownload);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1930,6 +1945,11 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
 
         if (!ingestion.IsComplete)
+        {
+            return false;
+        }
+
+        if (!await MarkRegisteredWatchlistPathsPromotableAsync(watchlistRegistrations, cancellationToken))
         {
             return false;
         }
@@ -2004,12 +2024,26 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             "info",
             $"Automation: verifying direct library DB ingestion for {changedFileCount} finalized file(s) before watchlist sync."));
 
+        Dictionary<string, (long FolderId, List<string> Paths)> watchlistRegistrations;
+        try
+        {
+            watchlistRegistrations = await RegisterWatchlistPathsBeforeIngestionAsync(
+                group.PendingItems, movedFilesByDestination, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Watchlist Plex handoff registration failed before ingestion for destination folder {DestinationFolderId}; finalization stays pending.", group.DestinationFolderId);
+            return false;
+        }
+
         KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
         try
         {
             ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
                 movedFilesByDestination,
-                cancellationToken);
+                cancellationToken,
+                suppressPlexRefreshPaths: FlattenRegisteredWatchlistPaths(watchlistRegistrations),
+                origin: KnownLibraryFileIngestionOrigin.CompletedDownload);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2027,7 +2061,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
 
         if (ingestion.IsComplete)
         {
-            return true;
+            return await MarkRegisteredWatchlistPathsPromotableAsync(
+                watchlistRegistrations, cancellationToken);
         }
 
         if (ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete)
@@ -2054,6 +2089,90 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
 
         return false;
     }
+
+    /// <summary>
+    /// Registers watchlist-owned final paths durably before ingestion so the Plex
+    /// refresh for exactly those paths is deferred to the finalization handoff.
+    /// Returns queue UUID → (destination folder, owned paths) for registered items.
+    /// A failed marker write throws: callers must not silently fall back to an
+    /// ordinary Plex scan for a watchlist path.
+    /// </summary>
+    private async Task<Dictionary<string, (long FolderId, List<string> Paths)>> RegisterWatchlistPathsBeforeIngestionAsync(
+        IReadOnlyList<DownloadQueueItem> items,
+        IReadOnlyDictionary<long, List<string>> filesByFolder,
+        CancellationToken cancellationToken)
+    {
+        var registered = new Dictionary<string, (long FolderId, List<string> Paths)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            if (string.IsNullOrWhiteSpace(item.QueueUuid) || !item.DestinationFolderId.HasValue)
+            {
+                continue;
+            }
+
+            var folderId = item.DestinationFolderId.Value;
+            if (!filesByFolder.TryGetValue(folderId, out var bucket) || bucket.Count == 0)
+            {
+                continue;
+            }
+
+            var claims = await _libraryRepository.GetPlaylistWatchDownloadClaimsAsync(
+                item.QueueUuid, status: null, cancellationToken);
+            var owned = claims.Count > 0
+                || WatchlistFinalizationService.PayloadHasWatchlistContext(item.PayloadJson);
+            if (!owned)
+            {
+                continue;
+            }
+
+            var bucketSet = new HashSet<string>(bucket, StringComparer.OrdinalIgnoreCase);
+            var itemPaths = DownloadQueueRepository.GetExistingMaterializedFilePaths(item)
+                .Where(path => bucketSet.Contains(path))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var paths = itemPaths.Count > 0 ? itemPaths : bucket;
+            var ownedPaths = await _libraryRepository.RegisterWatchlistFinalizedPathsBeforeIngestionAsync(
+                item.QueueUuid,
+                item.PayloadJson,
+                paths,
+                folderId,
+                ownershipConfirmedByCaller: true,
+                cancellationToken);
+            if (ownedPaths.Count > 0)
+            {
+                registered[item.QueueUuid] = (folderId, ownedPaths.ToList());
+            }
+        }
+
+        return registered;
+    }
+
+    private async Task<bool> MarkRegisteredWatchlistPathsPromotableAsync(
+        Dictionary<string, (long FolderId, List<string> Paths)> registered,
+        CancellationToken cancellationToken)
+    {
+        foreach (var (queueUuid, registration) in registered)
+        {
+            var promotable = await _libraryRepository.MarkWatchlistPlexHandoffPromotableAsync(
+                queueUuid, registration.FolderId, registration.Paths, cancellationToken);
+            if (!promotable)
+            {
+                _logger.LogWarning(
+                    "Watchlist Plex handoff for queue {QueueUuid} is not promotable yet; finalization stays pending for ingestion recovery.",
+                    queueUuid);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static List<string> FlattenRegisteredWatchlistPaths(
+        Dictionary<string, (long FolderId, List<string> Paths)> registered)
+        => registered.Values
+            .SelectMany(static registration => registration.Paths)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private async Task PersistWatchlistFinalizationOutboxAsync(
         PipelineWorkGroup group,
@@ -2468,12 +2587,29 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         // pass is post-tagging hardening plus the vibe-analysis signal. Its failure
         // (for example database contention) must not abort the pipeline or strand
         // completion-marker persistence for a successfully finalized group.
+        Dictionary<string, (long FolderId, List<string> Paths)> watchlistRegistrations;
+        try
+        {
+            watchlistRegistrations = await RegisterWatchlistPathsBeforeIngestionAsync(
+                group.PendingItems, movedFilesByDestination, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Post-finalization hardening must not abort the pipeline; the required
+            // finalization ingestion already owns the durable handoff for watchlist
+            // groups. Skip the repeat pass rather than risk an unguarded Plex enqueue.
+            _logger.LogWarning(ex, "Watchlist Plex handoff registration failed in post-download ingestion for folder(s): {FolderIds}.", string.Join(", ", changedFolderIds));
+            return;
+        }
+
         KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
         try
         {
             ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
                 movedFilesByDestination,
-                cancellationToken);
+                cancellationToken,
+                suppressPlexRefreshPaths: FlattenRegisteredWatchlistPaths(watchlistRegistrations),
+                origin: KnownLibraryFileIngestionOrigin.CompletedDownload);
         }
         catch (Exception ex) when (ex is not OperationCanceledException
             && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
@@ -2493,6 +2629,11 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 ErrorLogLevel,
                 $"Automation: post-download direct library ingestion incomplete; {ingestion.MissingFilePaths.Count} finalized audio file(s) are missing from the library DB."));
             return;
+        }
+
+        if (!await MarkRegisteredWatchlistPathsPromotableAsync(watchlistRegistrations, cancellationToken))
+        {
+            _logger.LogWarning("Watchlist Plex handoff registrations were not promotable after post-download ingestion for folder(s): {FolderIds}.", string.Join(", ", changedFolderIds));
         }
 
         var vibeSettings = await _vibeSettingsStore.LoadAsync();

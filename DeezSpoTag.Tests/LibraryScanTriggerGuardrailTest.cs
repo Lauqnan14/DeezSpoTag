@@ -55,7 +55,7 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.True(ingestionIndex >= 0);
         Assert.DoesNotContain("await _mediaServerRefreshOutboxService.EnqueueAsync(", source, StringComparison.Ordinal);
         Assert.Contains("EnqueueTargetIdentityRefreshAsync(", ingest, StringComparison.Ordinal);
-        Assert.Contains("outbox.EnqueueAsync(folderId, queuedPaths, cancellationToken)", ingest, StringComparison.Ordinal);
+        Assert.Contains("outbox.EnqueueAsync(folderId, ordinaryPaths, cancellationToken)", ingest, StringComparison.Ordinal);
         Assert.DoesNotContain("RefreshConfiguredMediaServersForNonWatchlistMoveAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("await _mediaServerLibraryRefreshService.RefreshConfiguredServersAsync", source, StringComparison.Ordinal);
     }
@@ -72,7 +72,7 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.True(ingestionIndex >= 0);
         Assert.DoesNotContain("EnqueueTargetIdentityRefreshForAutoMoveAsync", source, StringComparison.Ordinal);
         Assert.Contains("EnqueueTargetIdentityRefreshAsync(", ingest, StringComparison.Ordinal);
-        Assert.Contains("outbox.EnqueueAsync(folderId, queuedPaths, cancellationToken)", ingest, StringComparison.Ordinal);
+        Assert.Contains("outbox.EnqueueAsync(folderId, ordinaryPaths, cancellationToken)", ingest, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -707,6 +707,55 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.DoesNotContain("AddDeferredHostedService<DeezSpoTag.Web.Services.LibraryRealtimeScanService>", source, StringComparison.Ordinal);
         Assert.DoesNotContain("AddHostedService<DeezSpoTag.Web.Services.LibraryRealtimeScanService>", source, StringComparison.Ordinal);
         Assert.DoesNotContain("sp.GetRequiredService<DeezSpoTag.Web.Services.LibraryRealtimeScanService>", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LibraryScanRunner_DoesNotEnqueueAutomaticArtistMetadataWork()
+    {
+        var source = ReadSource("DeezSpoTag.Web", "Services", "LibraryScanRunner.cs");
+
+        // Ordinary scans start no automatic artist metadata: completed downloads
+        // (affected artists only) and the scheduled updater scan own those triggers.
+        Assert.DoesNotContain("EnqueueSpotifyArtistMetadataAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueArtistMetadataCacheAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueArtistImagesAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueNewlyIndexedArtistMetadata", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueArtists(", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SoundtrackMonitor_SettlesJobFromOutcomeAndBackgroundResolutionIsTracked()
+    {
+        var monitor = ReadSource("DeezSpoTag.Web", "Services", "MediaServerSoundtrackMonitorService.cs");
+        var service = ReadSource("DeezSpoTag.Web", "Services", "MediaServerSoundtrackService.cs");
+
+        Assert.Contains("FailBackgroundJobAsync(", monitor, StringComparison.Ordinal);
+        Assert.Contains("CompleteBackgroundJobAsync(jobKey, interval", monitor, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "await _repository.CompleteBackgroundJobAsync(WeeklyJobKey", monitor, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "await _repository.CompleteBackgroundJobAsync(NewItemJobKey", monitor, StringComparison.Ordinal);
+
+        Assert.DoesNotContain(
+            "ResolveSoundtrackAsync(sourceItem, CancellationToken.None)", service, StringComparison.Ordinal);
+        Assert.Contains("_backgroundResolutionTasks.TryAdd(task, 0)", service, StringComparison.Ordinal);
+        Assert.Contains("ApplicationStopping", service, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void KnownFileIngestion_ArtistMetadataOriginIsExplicitAndDownloadGated()
+    {
+        var ingestion = ReadSource("DeezSpoTag.Web", "Services", "KnownLibraryFileIngestionService.cs");
+        var orchestration = ReadSource("DeezSpoTag.Web", "Services", "DownloadOrchestrationService.cs");
+        var autoTagOrganizer = ReadSource("DeezSpoTag.Web", "Services", "AutoTagService.FolderOrganizer.cs");
+        var autoTagEnhancement = ReadSource("DeezSpoTag.Web", "Services", "AutoTagService.EnhancementWorkflows.cs");
+
+        Assert.Contains("origin == KnownLibraryFileIngestionOrigin.CompletedDownload", ingestion, StringComparison.Ordinal);
+        Assert.Contains("EnqueueArtists(newlyIndexed)", ingestion, StringComparison.Ordinal);
+        Assert.Contains("KnownLibraryFileIngestionOrigin.CompletedDownload", orchestration, StringComparison.Ordinal);
+        Assert.DoesNotContain("KnownLibraryFileIngestionOrigin.AutoTagMove", orchestration, StringComparison.Ordinal);
+        Assert.Contains("KnownLibraryFileIngestionOrigin.AutoTagMove", autoTagOrganizer, StringComparison.Ordinal);
+        Assert.Contains("KnownLibraryFileIngestionOrigin.AutoTagMove", autoTagEnhancement, StringComparison.Ordinal);
     }
 
     [Fact]

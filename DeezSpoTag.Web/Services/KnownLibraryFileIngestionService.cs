@@ -4,6 +4,13 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace DeezSpoTag.Web.Services;
 
+public enum KnownLibraryFileIngestionOrigin
+{
+    Other,
+    CompletedDownload,
+    AutoTagMove
+}
+
 public sealed class KnownLibraryFileIngestionService
 {
     private readonly LibraryRepository _repository;
@@ -47,8 +54,13 @@ public sealed class KnownLibraryFileIngestionService
 
     public async Task<KnownFileIngestionSummary> IngestAndVerifyAsync(
         IReadOnlyDictionary<long, List<string>> filesByFolder,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? suppressPlexRefreshPaths = null,
+        KnownLibraryFileIngestionOrigin origin = KnownLibraryFileIngestionOrigin.Other)
     {
+        var suppressPlexSet = suppressPlexRefreshPaths is null
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(suppressPlexRefreshPaths, StringComparer.OrdinalIgnoreCase);
         var pending = KnownLibraryFilePathSet.NormalizeByFolder(filesByFolder);
         if (pending.Count == 0)
         {
@@ -121,7 +133,14 @@ public sealed class KnownLibraryFileIngestionService
                 payload.Tracks,
                 pruneMissingArtists: false,
                 cancellationToken);
-            _serviceProvider.GetService<LibraryArtistMetadataQueueService>()?.EnqueueArtists(newlyIndexed);
+            // Automatic artist metadata starts only from completed downloads, for the
+            // artists that ingestion actually affected (newly indexed here). AutoTag
+            // moves and repeated ingestion of unchanged files enqueue nothing; the
+            // scheduled updater scan owns periodic refresh.
+            if (origin == KnownLibraryFileIngestionOrigin.CompletedDownload)
+            {
+                _serviceProvider.GetService<LibraryArtistMetadataQueueService>()?.EnqueueArtists(newlyIndexed);
+            }
             ingestedFolderIds.Add(folder.Id);
             AddInfoLog($"Known-file library ingestion completed for folder {folder.DisplayName} ({payload.Tracks.Count} track(s)).");
         }
@@ -149,7 +168,7 @@ public sealed class KnownLibraryFileIngestionService
 
             try
             {
-                await EnqueueTargetIdentityRefreshAsync(pending, ingestedFolderIds, verified.IngestedFilePaths, cancellationToken);
+                await EnqueueTargetIdentityRefreshAsync(pending, ingestedFolderIds, verified.IngestedFilePaths, suppressPlexSet, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -157,7 +176,7 @@ public sealed class KnownLibraryFileIngestionService
                 try
                 {
                     await EnqueueTargetIdentityRefreshDirectAsync(
-                        pending, ingestedFolderIds, verified.IngestedFilePaths, CancellationToken.None);
+                        pending, ingestedFolderIds, verified.IngestedFilePaths, suppressPlexSet, CancellationToken.None);
                 }
                 catch (Exception fallbackEx) when (fallbackEx is not OperationCanceledException)
                 {
@@ -244,6 +263,7 @@ public sealed class KnownLibraryFileIngestionService
         IReadOnlyDictionary<long, List<string>> pendingByFolder,
         IReadOnlySet<long> ingestedFolderIds,
         IReadOnlyList<string> ingestedFilePaths,
+        IReadOnlySet<string> suppressPlexPaths,
         CancellationToken cancellationToken)
     {
         var outbox = _serviceProvider.GetService<MediaServerRefreshOutboxService>();
@@ -263,15 +283,40 @@ public sealed class KnownLibraryFileIngestionService
                 continue;
             }
 
+            // Watchlist-owned paths (registered before ingestion) defer only their Plex
+            // scan to the durable finalization handoff; every other service and every
+            // ordinary path in the same batch keeps its existing refresh enqueue.
+            var ordinaryPaths = queuedPaths.Where(path => !suppressPlexPaths.Contains(path)).ToList();
+            var suppressedPaths = queuedPaths.Where(path => suppressPlexPaths.Contains(path)).ToList();
+
             if (outbox is null)
             {
                 // No outbox service in this host: retain the refresh work directly
                 // in the durable outbox table instead of dropping it.
-                await EnqueueIdentityRefreshDirectAsync(folderId, queuedPaths, cancellationToken);
+                if (ordinaryPaths.Count > 0)
+                {
+                    await EnqueueIdentityRefreshDirectAsync(folderId, ordinaryPaths, cancellationToken);
+                }
+
+                if (suppressedPaths.Count > 0)
+                {
+                    await EnqueueIdentityRefreshDirectAsync(
+                        folderId, suppressedPaths, cancellationToken, excludePlex: true);
+                }
+
                 continue;
             }
 
-            await outbox.EnqueueAsync(folderId, queuedPaths, cancellationToken);
+            if (ordinaryPaths.Count > 0)
+            {
+                await outbox.EnqueueAsync(folderId, ordinaryPaths, cancellationToken);
+            }
+
+            if (suppressedPaths.Count > 0)
+            {
+                await outbox.EnqueueExcludingServiceAsync(
+                    folderId, suppressedPaths, MediaServerTargetServices.Plex, cancellationToken);
+            }
         }
     }
 
@@ -279,6 +324,7 @@ public sealed class KnownLibraryFileIngestionService
         IReadOnlyDictionary<long, List<string>> pendingByFolder,
         IReadOnlySet<long> ingestedFolderIds,
         IReadOnlyList<string> ingestedFilePaths,
+        IReadOnlySet<string> suppressPlexPaths,
         CancellationToken cancellationToken)
     {
         foreach (var (folderId, folderPaths) in pendingByFolder)
@@ -297,7 +343,18 @@ public sealed class KnownLibraryFileIngestionService
                 continue;
             }
 
-            await EnqueueIdentityRefreshDirectAsync(folderId, queuedPaths, cancellationToken);
+            var ordinaryPaths = queuedPaths.Where(path => !suppressPlexPaths.Contains(path)).ToList();
+            var suppressedPaths = queuedPaths.Where(path => suppressPlexPaths.Contains(path)).ToList();
+            if (ordinaryPaths.Count > 0)
+            {
+                await EnqueueIdentityRefreshDirectAsync(folderId, ordinaryPaths, cancellationToken);
+            }
+
+            if (suppressedPaths.Count > 0)
+            {
+                await EnqueueIdentityRefreshDirectAsync(
+                    folderId, suppressedPaths, cancellationToken, excludePlex: true);
+            }
         }
     }
 
@@ -309,7 +366,8 @@ public sealed class KnownLibraryFileIngestionService
     private async Task EnqueueIdentityRefreshDirectAsync(
         long folderId,
         IReadOnlyList<string> queuedPaths,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool excludePlex = false)
     {
         var trackIds = new HashSet<long>();
         foreach (var path in queuedPaths)
@@ -328,6 +386,11 @@ public sealed class KnownLibraryFileIngestionService
                      MediaServerTargetServices.Navidrome
                  })
         {
+            if (excludePlex && string.Equals(service, MediaServerTargetServices.Plex, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             await _repository.EnqueueMediaServerRefreshAsync(
                 folderId, service, queuedPaths, trackIds, cancellationToken: cancellationToken);
         }

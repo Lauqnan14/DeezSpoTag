@@ -153,7 +153,8 @@ public partial class AutoTagService
             AppendLog(job, $"post auto-move direct library ingestion starting for {autoMoveSummary.ChangedFilePaths.Count} file(s) in folder(s): {string.Join(", ", changedFolderIds)}");
             var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
                 changedFilesByFolder,
-                cancellationToken);
+                cancellationToken,
+                origin: KnownLibraryFileIngestionOrigin.AutoTagMove);
             if (!ingestion.IsComplete)
             {
                 var incompleteReason = ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete
@@ -217,7 +218,8 @@ public partial class AutoTagService
             return;
         }
 
-        var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(byFolder, cancellationToken);
+        var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
+            byFolder, cancellationToken, origin: KnownLibraryFileIngestionOrigin.AutoTagMove);
         if (!ingestion.IsComplete)
         {
             var incompleteReason = ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete

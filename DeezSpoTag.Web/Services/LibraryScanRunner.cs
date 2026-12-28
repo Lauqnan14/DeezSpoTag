@@ -659,11 +659,9 @@ public sealed class LibraryScanRunner
                     pair => pair.Value.OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToList(),
                     StringComparer.OrdinalIgnoreCase);
                 await StoreLocalGenresAsync(artistGenres, activeCts.Token);
-                if (!skipSpotifyFetch)
-                {
-                    await EnqueueSpotifyArtistMetadataAsync(activeCts.Token);
-                    await EnqueueArtistMetadataCacheAsync(activeCts.Token);
-                }
+                // Ordinary library scans do not enqueue automatic artist metadata work:
+                // only completed downloads (affected artists) and the Artist Metadata
+                // Updater's scheduled scan start metadata refresh.
 
                 await PersistScanInfoAsync(finalCounts.Artists, finalCounts.Albums, finalCounts.Tracks);
                 AddInfoLog($"Targeted library scan completed ({finalCounts.Artists} artists, {finalCounts.Albums} albums, {finalCounts.Tracks} tracks).");
@@ -1374,16 +1372,9 @@ public sealed class LibraryScanRunner
         }
 
         await StoreLocalGenresAsync(artistGenres, cancellationToken);
-        if (!skipSpotifyFetch)
-        {
-            await EnqueueSpotifyArtistMetadataAsync(cancellationToken);
-            await EnqueueArtistMetadataCacheAsync(cancellationToken);
-        }
-
-        if (refreshImages)
-        {
-            await EnqueueArtistImagesAsync(cancellationToken);
-        }
+        // No automatic Spotify metadata, metadata-cache, or artist-image enqueue from
+        // ordinary scans (see targeted-scan block). skipSpotifyFetch/refreshImages are
+        // retained in the call contract but no longer start metadata work here.
 
         await EnqueueBackgroundShazamRefreshAsync(enabledFolders, cancellationToken);
     }
@@ -1396,14 +1387,15 @@ public sealed class LibraryScanRunner
         CancellationToken cancellationToken)
     {
         var ingestPayload = LocalLibrarySnapshotMapper.BuildIngestPayload(snapshot);
-        var newlyIndexed = await _repository.IngestLocalScanAsync(
+        await _repository.IngestLocalScanAsync(
             enabledFolders,
             ingestPayload.Artists,
             ingestPayload.Albums,
             ingestPayload.Tracks,
             reset,
             cancellationToken);
-        EnqueueNewlyIndexedArtistMetadata(newlyIndexed);
+        // Newly indexed artists from an ordinary scan do not auto-enqueue metadata;
+        // the scheduled updater scan owns that trigger.
         if (logCompletion)
         {
             AddInfoLog($"SQLite ingest completed ({ingestPayload.Artists.Count} artists, {ingestPayload.Albums.Count} albums, {ingestPayload.Tracks.Count} tracks).");
@@ -1461,60 +1453,6 @@ public sealed class LibraryScanRunner
         }
 
         AddInfoLog($"Local genres stored ({artistGenres.Count} artists).");
-    }
-
-    private async Task EnqueueSpotifyArtistMetadataAsync(CancellationToken cancellationToken)
-    {
-        var spotifyQueueService = _serviceProvider.GetService<LibrarySpotifyArtistQueueService>();
-        if (spotifyQueueService is null)
-        {
-            AddWarnLog("Spotify artist queue service not registered; skipping Spotify metadata fetch enqueue.");
-            return;
-        }
-
-        await spotifyQueueService.EnqueueMissingAsync(cancellationToken);
-    }
-
-    private async Task EnqueueArtistMetadataCacheAsync(CancellationToken cancellationToken)
-    {
-        var metadataQueue = _serviceProvider.GetService<LibraryArtistMetadataQueueService>();
-        if (metadataQueue is null)
-        {
-            AddWarnLog("Artist metadata queue not registered; skipping artist metadata cache enqueue.");
-            return;
-        }
-
-        await metadataQueue.EnqueueMissingAsync(cancellationToken);
-        AddInfoLog("Artist metadata fetch queued after library scan.");
-    }
-
-    private void EnqueueNewlyIndexedArtistMetadata(IReadOnlyList<NewlyIndexedArtist> artists)
-    {
-        if (artists.Count == 0)
-        {
-            return;
-        }
-
-        var metadataQueue = _serviceProvider.GetService<LibraryArtistMetadataQueueService>();
-        if (metadataQueue is null)
-        {
-            AddWarnLog("Artist metadata queue not registered; skipping newly indexed artist metadata enqueue.");
-            return;
-        }
-
-        metadataQueue.EnqueueArtists(artists);
-    }
-
-    private async Task EnqueueArtistImagesAsync(CancellationToken cancellationToken)
-    {
-        var imageQueueService = _serviceProvider.GetService<LibraryArtistImageQueueService>();
-        if (imageQueueService is null)
-        {
-            AddWarnLog("Artist image queue service not registered; skipping image refresh enqueue.");
-            return;
-        }
-
-        await imageQueueService.EnqueueMissingAsync(cancellationToken);
     }
 
     private async Task EnqueueBackgroundShazamRefreshAsync(List<FolderDto> enabledFolders, CancellationToken cancellationToken)

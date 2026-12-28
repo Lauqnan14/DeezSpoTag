@@ -551,8 +551,10 @@ public sealed class ArtistMetadataTargetSelectionGuardrailTest
         Assert.Contains("SearchTidalAsync(\"albums\"", mediaExtras);
         Assert.Contains("SearchTidalAsync(\"videos\"", mediaExtras);
         Assert.Contains("Artist {ArtistId} {Provider}/{Section} extras retained their last-known-good content.", mediaExtras);
-        Assert.Contains("EnqueueArtistMetadataCacheAsync", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Services", "LibraryScanRunner.cs")));
-        Assert.Contains("EnqueueNewlyIndexedArtistMetadata", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Services", "LibraryScanRunner.cs")));
+        // Ordinary library scans no longer auto-enqueue artist metadata; completed
+        // downloads (affected artists) and the scheduled updater scan own triggers.
+        Assert.DoesNotContain("EnqueueArtistMetadataCacheAsync", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Services", "LibraryScanRunner.cs")));
+        Assert.DoesNotContain("EnqueueNewlyIndexedArtistMetadata", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Services", "LibraryScanRunner.cs")));
         Assert.Contains("LibraryArtistMetadataQueueService", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Program.cs")));
         Assert.Contains("cacheOnly || (!refresh && !rematch)", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Controllers", "Api", "LibraryArtistSourceMetadataApiController.cs")));
         Assert.Contains("media-extras", File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Controllers", "Api", "LibraryArtistMediaExtrasApiController.cs")));

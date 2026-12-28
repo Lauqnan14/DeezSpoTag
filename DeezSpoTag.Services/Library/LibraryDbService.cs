@@ -900,8 +900,16 @@ CREATE TABLE IF NOT EXISTS watchlist_finalization_outbox (
     lease_until_utc TEXT,
     last_error TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    destination_folder_id BIGINT,
+    plex_handoff_required INTEGER NOT NULL DEFAULT 0,
+    plex_handoff_state TEXT NOT NULL DEFAULT 'none',
+    plex_handoff_evidence_hash TEXT
 );", cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistFinalizationOutboxTable, "destination_folder_id", BigIntType, cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistFinalizationOutboxTable, "plex_handoff_required", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistFinalizationOutboxTable, "plex_handoff_state", "TEXT NOT NULL DEFAULT 'none'", cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistFinalizationOutboxTable, "plex_handoff_evidence_hash", TextType, cancellationToken);
         await EnsureIndexAsync(connection, "idx_watchlist_finalization_outbox_due", WatchlistFinalizationOutboxTable, "status, next_attempt_utc, lease_until_utc, id", unique: false, cancellationToken);
         await EnsureTableAsync(connection, @"
 CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
@@ -943,6 +951,9 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
         await EnsureColumnAsync(connection, "watchlist_sync_job", "dirty", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await MigrateWatchlistSyncJobsToPerTargetPlaylistScopeAsync(connection, cancellationToken);
         await EnsureColumnAsync(connection, "watchlist_sync_job", "dirty", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(connection, "watchlist_sync_job", "plex_identity_probe_next_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, "watchlist_sync_job", "plex_identity_probe_deadline_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, "watchlist_sync_job", "plex_identity_probe_state", TextType, cancellationToken);
         await DropIndexIfExistsAsync(connection, "idx_watchlist_sync_job_due", cancellationToken);
         await EnsureIndexAsync(connection, "idx_watchlist_sync_job_due", "watchlist_sync_job", "status, next_attempt_utc, lease_until_utc, id", unique: false, cancellationToken);
         await EnsureTableAsync(connection, @"

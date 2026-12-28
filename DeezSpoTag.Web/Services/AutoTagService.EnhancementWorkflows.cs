@@ -2285,7 +2285,8 @@ public partial class AutoTagService
             var context = BuildEnhancementBatchContext(batchFiles, batchFiles, enabledFolders);
             if (context.FilesByFolder.Count > 0)
             {
-                var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(context.FilesByFolder, cancellationToken);
+                var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
+                    context.FilesByFolder, cancellationToken, origin: KnownLibraryFileIngestionOrigin.AutoTagMove);
                 if (!ingestion.IsComplete)
                 {
                     // Auxiliary ingestion for sidecar identity resolution: log the

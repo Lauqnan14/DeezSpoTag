@@ -30,6 +30,87 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
     }
 
     private DateTimeOffset _nextIdentityReconciliationUtc;
+    private readonly object _jellyfinAvailabilityLock = new();
+    private DateTimeOffset _jellyfinUnavailableUntilUtc;
+
+    internal DateTimeOffset JellyfinUnavailableUntilUtc
+    {
+        get { lock (_jellyfinAvailabilityLock) { return _jellyfinUnavailableUntilUtc; } }
+    }
+
+    internal enum JellyfinFailureKind
+    {
+        None,
+        Transport,
+        Authentication
+    }
+
+    internal static JellyfinFailureKind ClassifyJellyfinFailure(Exception? exception, string? error = null)
+    {
+        var message = exception?.Message ?? error ?? string.Empty;
+        if (exception is HttpRequestException or IOException or TimeoutException
+            || message.Contains("HttpClient.Timeout", StringComparison.OrdinalIgnoreCase))
+        {
+            return JellyfinFailureKind.Transport;
+        }
+
+        if (exception is TaskCanceledException
+            && message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            return JellyfinFailureKind.Transport;
+        }
+
+        if (message.Contains("401", StringComparison.Ordinal)
+            || message.Contains("403", StringComparison.Ordinal)
+            || message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("forbidden", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("authentication", StringComparison.OrdinalIgnoreCase))
+        {
+            return JellyfinFailureKind.Authentication;
+        }
+
+        if (message.Contains("refused", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("unreachable", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("could not be resolved", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("name resolution", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("network", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("connection reset", StringComparison.OrdinalIgnoreCase))
+        {
+            return JellyfinFailureKind.Transport;
+        }
+
+        return JellyfinFailureKind.None;
+    }
+
+    internal static TimeSpan ResolveJellyfinUnavailableDelay(long jobId, JellyfinFailureKind kind)
+        => kind == JellyfinFailureKind.Authentication
+            ? IdentityImportDeadline
+            : TimeSpan.FromSeconds(30) + TimeSpan.FromSeconds(Math.Abs(jobId % 6) * 10);
+
+    private DateTimeOffset MarkJellyfinUnavailable(long jobId, JellyfinFailureKind kind)
+    {
+        var until = DateTimeOffset.UtcNow.Add(ResolveJellyfinUnavailableDelay(jobId, kind));
+        lock (_jellyfinAvailabilityLock)
+        {
+            if (until > _jellyfinUnavailableUntilUtc)
+            {
+                _jellyfinUnavailableUntilUtc = until;
+            }
+
+            return _jellyfinUnavailableUntilUtc;
+        }
+    }
+
+    private bool TryGetJellyfinUnavailableUntil(out DateTimeOffset untilUtc)
+    {
+        lock (_jellyfinAvailabilityLock)
+        {
+            untilUtc = _jellyfinUnavailableUntilUtc;
+            return untilUtc > DateTimeOffset.UtcNow;
+        }
+    }
 
     public async Task EnqueueAsync(
         long destinationFolderId,
@@ -96,6 +177,31 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             origin: origin,
             cancellationToken: cancellationToken);
         if (_wakeSignal.CurrentCount == 0)
+        {
+            _wakeSignal.Release();
+        }
+    }
+
+    public async Task EnqueueExcludingServiceAsync(
+        long destinationFolderId,
+        IReadOnlyCollection<string> changedFilePaths,
+        string excludedService,
+        CancellationToken cancellationToken)
+    {
+        if (!_repository.IsConfigured || destinationFolderId <= 0 || changedFilePaths.Count == 0)
+        {
+            return;
+        }
+
+        var services = (await _refreshService.GetConfiguredServicesAsync())
+            .Where(service => !string.Equals(service, excludedService, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        foreach (var service in services)
+        {
+            await EnqueueTargetAsync(destinationFolderId, service, changedFilePaths, cancellationToken);
+        }
+
+        if (services.Count > 0 && _wakeSignal.CurrentCount == 0)
         {
             _wakeSignal.Release();
         }
@@ -265,6 +371,15 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                      .Where(static service => service is "plex" or "jellyfin" or "navidrome"))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(targetService, "plex", StringComparison.OrdinalIgnoreCase))
+            {
+                // Missing Plex IDs are never scan evidence. Plex reconciles through the
+                // bounded scanless probe path only; it never enqueues a refresh job.
+                await ReconcileMissingPlexIdentitiesAsync(
+                    includeUntrackedTracks: false, cancellationToken);
+                continue;
+            }
+
             var trackIds = await _repository.GetPlaylistWatchTrackIdsMissingTargetIdentityAsync(
                 targetService, cancellationToken);
             if (trackIds.Count == 0)
@@ -288,6 +403,93 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     folder.Select(static file => file.FilePath).ToList(),
                     cancellationToken,
                     origin: "reconciliation");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Scanless Plex identity reconciliation. Imports IDs via
+    /// <c>FetchTargetIdentitiesAsync</c> and never submits a library scan. Probe state
+    /// and deadlines persist on the active <c>watchlist_sync_job</c> rows: first miss
+    /// probes immediately and again at the 10-minute deadline, then blocks without
+    /// further network probes until evidence changes. Restart resumes from the
+    /// persisted due values only.
+    /// </summary>
+    internal async Task ReconcileMissingPlexIdentitiesAsync(
+        bool includeUntrackedTracks,
+        CancellationToken cancellationToken)
+    {
+        if (!_repository.IsConfigured)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var jobs = await _repository.GetDuePlexIdentityProbeJobsAsync(now, cancellationToken);
+        var allTrackIds = new HashSet<long>(jobs.SelectMany(job => job.TrackIds));
+        if (includeUntrackedTracks)
+        {
+            var missing = await _repository.GetPlaylistWatchTrackIdsMissingTargetIdentityAsync(
+                "plex", cancellationToken);
+            allTrackIds.UnionWith(missing);
+        }
+
+        if (allTrackIds.Count == 0)
+        {
+            return;
+        }
+
+        var refreshFiles = await _repository.GetMediaServerIdentityRefreshFilesAsync(
+            allTrackIds.ToList(), "plex", cancellationToken);
+        var folderByTrack = refreshFiles
+            .GroupBy(static file => file.TrackId)
+            .ToDictionary(static group => group.Key, static group => group.First().FolderId);
+        var succeededFolders = new HashSet<long>();
+        foreach (var folder in refreshFiles.GroupBy(static file => file.FolderId))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var ids = folder.Select(static file => file.TrackId).Distinct().ToList();
+            var fetch = await _refreshService.FetchTargetIdentitiesAsync(
+                "plex", folder.Key, resetFirst: false, cancellationToken, requestedTrackIds: ids);
+            _logger.LogInformation(
+                "Plex identity probe folder {FolderId} tracks {TrackCount} success {Success} scanSubmitted false",
+                folder.Key, ids.Count, fetch.Success);
+            if (fetch.Success)
+            {
+                succeededFolders.Add(folder.Key);
+            }
+        }
+
+        var mapped = await _repository.GetMediaServerItemIdsByTrackIdsAsync(
+            "plex", allTrackIds.ToList(), cancellationToken);
+        foreach (var job in jobs)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var attempted = job.TrackIds.Any(trackId =>
+                mapped.ContainsKey(trackId)
+                || (folderByTrack.TryGetValue(trackId, out var folderId) && succeededFolders.Contains(folderId)));
+            if (!attempted)
+            {
+                continue;
+            }
+
+            var unresolved = job.TrackIds.Where(trackId => !mapped.ContainsKey(trackId)).ToList();
+            if (unresolved.Count == 0)
+            {
+                await _repository.RecordPlexIdentityProbeAsync(
+                    job.SyncJobId, "resolved", null, null, null, cancellationToken);
+            }
+            else if (string.Equals(job.ProbeState, "awaiting_deadline", StringComparison.OrdinalIgnoreCase))
+            {
+                await _repository.RecordPlexIdentityProbeAsync(
+                    job.SyncJobId, "blocked", null, job.ProbeDeadlineUtc,
+                    "missing_plex_identity", cancellationToken);
+            }
+            else
+            {
+                var deadline = job.ProbeDeadlineUtc ?? now.Add(IdentityImportDeadline);
+                await _repository.RecordPlexIdentityProbeAsync(
+                    job.SyncJobId, "awaiting_deadline", deadline, deadline, null, cancellationToken);
             }
         }
     }
@@ -317,6 +519,21 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
 
             job = await _repository.GetMediaServerRefreshOutboxAsync(job.Id, cancellationToken) ?? job;
             var now = DateTimeOffset.UtcNow;
+            if (string.Equals(job.TargetService, "jellyfin", StringComparison.OrdinalIgnoreCase)
+                && TryGetJellyfinUnavailableUntil(out var unavailableUntilUtc))
+            {
+                // Shared per-service outage window: reschedule locally without any
+                // network attempt, so a backlog of due jobs cannot stampede a
+                // recovering Jellyfin (or a still-down one) at startup.
+                await RetryAsync(
+                    job,
+                    $"Jellyfin unavailable; shared probe due {unavailableUntilUtc:O}.",
+                    job.ChangedFilePaths,
+                    job.RequestedTrackIds,
+                    cancellationToken: cancellationToken,
+                    nextAttemptOverrideUtc: unavailableUntilUtc);
+                return;
+            }
             if (job.ScanSubmittedUtc is null && !_refreshService.IsAutomaticScanEnabled(job.TargetService))
             {
                 await _repository.ClearMediaServerRefreshDeadlineAsync(job.Id, cancellationToken);
@@ -357,9 +574,31 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 }
                 if (submission.SubmittedScopes.Count == 0 && !submission.AllSucceeded)
                 {
-                    await RetryScanSubmissionAsync(
+                    if (string.Equals(job.TargetService, "jellyfin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // The non-Plex submission surface reports only success/failure:
+                        // for Jellyfin a failed submission is treated as service
+                        // unavailability and enters the shared outage window instead of
+                        // each job polling its own submission every 20 seconds.
+                        var submissionUnavailableUntilUtc = MarkJellyfinUnavailable(job.Id, JellyfinFailureKind.Transport);
+                        await RetryAsync(
+                            job,
+                            $"{job.TargetService} scan could not be submitted; shared probe due {submissionUnavailableUntilUtc:O}.",
+                            job.ChangedFilePaths,
+                            job.RequestedTrackIds,
+                            cancellationToken: cancellationToken,
+                            nextAttemptOverrideUtc: submissionUnavailableUntilUtc);
+                        return;
+                    }
+
+                    // Configuration-blocked, not a hot poll: persist the blocking reason
+                    // and recheck on the identity-import cadence (attempt count is
+                    // preserved). A mapping/configuration correction unblocks the job
+                    // at that recheck; unchanged configuration no longer spins every
+                    // IdentityImportPollInterval forever.
+                    await RetryConfigurationBlockedAsync(
                         job,
-                        $"{job.TargetService} scan could not be submitted: no library section or root mapping covers {submission.FailedPaths.Count} changed file(s).",
+                        $"{job.TargetService} configuration-blocked: scan could not be submitted: no library section or root mapping covers {submission.FailedPaths.Count} changed file(s).",
                         cancellationToken);
                     return;
                 }
@@ -428,15 +667,19 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 if (progress.IsComplete)
                 {
                     await _repository.CompleteMediaServerRefreshAsync(job.Id, _leaseOwner, cancellationToken, job.ChangedFilePaths, job.RequestedTrackIds);
+                    _logger.LogInformation(
+                        "Media-server refresh attempt job {JobId} service {Service} outcome completed paths {PathCount} tracks {TrackCount} scanSubmitted {ScanSubmitted}",
+                        job.Id, job.TargetService, job.ChangedFilePaths.Count, job.RequestedTrackIds.Count, job.ScanSubmittedUtc is not null);
                     return;
                 }
 
-                await RetryAsync(
+                await RetryForVerificationAsync(
                     job,
                     $"Waiting for the {job.TargetService} scan to finish indexing.",
                     progress.RemainingPaths,
                     progress.RemainingTrackIds,
-                    cancellationToken: cancellationToken);
+                    progress.FailureKind,
+                    cancellationToken);
                 return;
             }
 
@@ -447,6 +690,9 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             if (verification.IsComplete)
             {
                 await _repository.CompleteMediaServerRefreshAsync(job.Id, _leaseOwner, cancellationToken, job.ChangedFilePaths, job.RequestedTrackIds);
+                    _logger.LogInformation(
+                        "Media-server refresh attempt job {JobId} service {Service} outcome completed paths {PathCount} tracks {TrackCount} scanSubmitted {ScanSubmitted}",
+                        job.Id, job.TargetService, job.ChangedFilePaths.Count, job.RequestedTrackIds.Count, job.ScanSubmittedUtc is not null);
                 return;
             }
 
@@ -463,12 +709,13 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     var extendedDeadline = now.Add(IdentityImportDeadline);
                     await _repository.ExtendMediaServerRefreshDeadlineAsync(
                         job.Id, _leaseOwner, extendedDeadline, cancellationToken);
-                    await RetryAsync(
+                    await RetryForVerificationAsync(
                         job with { DeadlineUtc = extendedDeadline },
                         verification.Error,
                         verification.RemainingPaths,
                         verification.RemainingTrackIds,
-                        cancellationToken: cancellationToken);
+                        verification.FailureKind,
+                        cancellationToken);
                     return;
                 }
 
@@ -480,12 +727,13 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 return;
             }
 
-            await RetryAsync(
+            await RetryForVerificationAsync(
                 job,
                 verification.Error,
                 verification.RemainingPaths,
                 verification.RemainingTrackIds,
-                cancellationToken: cancellationToken);
+                verification.FailureKind,
+                cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -516,7 +764,21 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 "Media-server refresh failed independently for {Service}, destination folder {DestinationFolderId}.",
                 job.TargetService,
                 job.DestinationFolderId);
-            if (job.ScanSubmittedUtc is null)
+            var failureKind = string.Equals(job.TargetService, "jellyfin", StringComparison.OrdinalIgnoreCase)
+                ? ClassifyJellyfinFailure(ex)
+                : JellyfinFailureKind.None;
+            if (failureKind != JellyfinFailureKind.None)
+            {
+                var unavailableUntilUtc = MarkJellyfinUnavailable(job.Id, failureKind);
+                await RetryAsync(
+                    job,
+                    ex.Message,
+                    job.ChangedFilePaths,
+                    job.RequestedTrackIds,
+                    cancellationToken: cancellationToken,
+                    nextAttemptOverrideUtc: unavailableUntilUtc);
+            }
+            else if (job.ScanSubmittedUtc is null)
             {
                 await RetryScanSubmissionAsync(job, ex.Message, cancellationToken);
             }
@@ -650,7 +912,8 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 RemainingPaths: job.ChangedFilePaths,
                 RemainingTrackIds: trackIds.Order().ToList(),
                 Error: fetch.Error ?? $"{job.TargetService} target identity fetch failed.",
-                ChangedTrackIds: []);
+                ChangedTrackIds: [],
+                FailureKind: ClassifyJellyfinFailure(null, fetch.Error));
         }
 
         var mapped = await _repository.GetMediaServerItemIdsByTrackIdsAsync(
@@ -698,6 +961,28 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         => after.Count(entry => !before.TryGetValue(entry.Key, out var previousId)
             || !string.Equals(previousId, entry.Value, StringComparison.Ordinal));
 
+    private async Task RetryForVerificationAsync(
+        MediaServerRefreshOutboxDto job,
+        string error,
+        IReadOnlyCollection<string> remainingPaths,
+        IReadOnlyCollection<long> remainingTrackIds,
+        JellyfinFailureKind failureKind,
+        CancellationToken cancellationToken)
+    {
+        if (string.Equals(job.TargetService, "jellyfin", StringComparison.OrdinalIgnoreCase)
+            && failureKind != JellyfinFailureKind.None)
+        {
+            var unavailableUntilUtc = MarkJellyfinUnavailable(job.Id, failureKind);
+            await RetryAsync(
+                job, error, remainingPaths, remainingTrackIds,
+                cancellationToken: cancellationToken,
+                nextAttemptOverrideUtc: unavailableUntilUtc);
+            return;
+        }
+
+        await RetryAsync(job, error, remainingPaths, remainingTrackIds, cancellationToken: cancellationToken);
+    }
+
     private async Task RetryAsync(
         MediaServerRefreshOutboxDto job,
         string error,
@@ -705,10 +990,16 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         IReadOnlyCollection<long> remainingTrackIds,
         IReadOnlyCollection<string>? submittedScanScopes = null,
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? submittedScopePaths = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        DateTimeOffset? nextAttemptOverrideUtc = null)
     {
         var attempt = job.AttemptCount + 1;
-        var nextAttemptUtc = DateTimeOffset.UtcNow.Add(ResolveIdentityImportRetryDelay(attempt));
+        var nextAttemptUtc = nextAttemptOverrideUtc
+            ?? DateTimeOffset.UtcNow.Add(ResolveIdentityImportRetryDelay(attempt));
+        _logger.LogInformation(
+            "Media-server refresh attempt job {JobId} service {Service} outcome retry attempt {Attempt} paths {PathCount} tracks {TrackCount} scanSubmitted {ScanSubmitted} nextAttemptUtc {NextAttemptUtc} reason {Reason}",
+            job.Id, job.TargetService, attempt, remainingPaths.Count, remainingTrackIds.Count,
+            job.ScanSubmittedUtc is not null, nextAttemptUtc, error);
         // Never schedule in the past for an already-expired window: that would hot-loop
         // the outbox while the scan is disabled or its scope cannot be resolved.
         if (job.DeadlineUtc is { } deadline && deadline > DateTimeOffset.UtcNow && nextAttemptUtc > deadline)
@@ -731,11 +1022,37 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             submittedScopePaths);
     }
 
+    private async Task RetryConfigurationBlockedAsync(
+        MediaServerRefreshOutboxDto job,
+        string error,
+        CancellationToken cancellationToken)
+    {
+        _logger.LogInformation(
+            "Media-server refresh attempt job {JobId} service {Service} outcome retry-configuration-blocked attempt {Attempt} paths {PathCount} tracks {TrackCount} scanSubmitted false reason {Reason}",
+            job.Id, job.TargetService, job.AttemptCount, job.ChangedFilePaths.Count,
+            job.RequestedTrackIds.Count, error);
+        await _repository.RetryMediaServerRefreshAsync(
+            job.Id,
+            _leaseOwner,
+            attemptCount: job.AttemptCount,
+            DateTimeOffset.UtcNow.Add(IdentityImportDeadline),
+            error,
+            job.ChangedFilePaths,
+            job.RequestedTrackIds,
+            cancellationToken,
+            job.ChangedFilePaths,
+            job.RequestedTrackIds);
+    }
+
     private async Task RetryScanSubmissionAsync(
         MediaServerRefreshOutboxDto job,
         string error,
         CancellationToken cancellationToken)
     {
+        _logger.LogInformation(
+            "Media-server refresh attempt job {JobId} service {Service} outcome retry-poll attempt {Attempt} paths {PathCount} tracks {TrackCount} scanSubmitted false reason {Reason}",
+            job.Id, job.TargetService, job.AttemptCount, job.ChangedFilePaths.Count,
+            job.RequestedTrackIds.Count, error);
         await _repository.RetryMediaServerRefreshAsync(
             job.Id,
             _leaseOwner,
@@ -758,5 +1075,6 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         IReadOnlyList<string> RemainingPaths,
         IReadOnlyList<long> RemainingTrackIds,
         string Error,
-        IReadOnlyList<long> ChangedTrackIds);
+        IReadOnlyList<long> ChangedTrackIds,
+        JellyfinFailureKind FailureKind = JellyfinFailureKind.None);
 }

@@ -1242,6 +1242,165 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     private LibraryRepository NewRepository()
         => new(_configuration, NullLogger<LibraryRepository>.Instance);
 
+    [Fact]
+    public async Task PlexHandoff_AwaitingIngestionRowIsClaimGatedUntilPromotableThenPromotesExactlyOnce()
+    {
+        var path = Path.Join(_tempRoot, "music", "Song.flac");
+        await ExecuteSqlAsync(
+            $"INSERT INTO playlist_watch_download_claim(source,source_id,track_source_id,queue_uuid,destination_folder_id,status) VALUES('deezer','pl-handoff','t1','q-handoff',{_destinationFolderId},'pending');");
+        await ExecuteSqlAsync(
+            $"INSERT INTO audio_file(id,path,relative_path,folder_id,size,mtime,duration_ms) VALUES(9101,'{path}','Song.flac',{_destinationFolderId},1000,'2026-01-01T00:00:00+00:00',120000);");
+        await ExecuteSqlAsync("INSERT INTO artist(id,name) VALUES(9101,'Artist');");
+        await ExecuteSqlAsync("INSERT INTO album(id,artist_id,title) VALUES(9101,9101,'Album');");
+        await ExecuteSqlAsync("INSERT INTO track(id,album_id,title,duration_ms) VALUES(9101,9101,'Song',120000);");
+        await ExecuteSqlAsync("INSERT INTO track_local(track_id,audio_file_id) VALUES(9101,9101);");
+
+        // No claim: no marker, no owned paths.
+        var unowned = await _repository.RegisterWatchlistFinalizedPathsBeforeIngestionAsync(
+            "q-unowned", null, [path], _destinationFolderId);
+        Assert.Empty(unowned);
+        Assert.Null(await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-unowned"));
+
+        var owned = await _repository.RegisterWatchlistFinalizedPathsBeforeIngestionAsync(
+            "q-handoff", null, [path], _destinationFolderId);
+        Assert.Equal([path], owned);
+        var row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-handoff");
+        Assert.NotNull(row);
+        Assert.Equal("awaiting_ingestion", row!.PlexHandoffState);
+        Assert.True(row.PlexHandoffRequired);
+        Assert.Equal(_destinationFolderId, row.DestinationFolderId);
+
+        // Claim gate: the finalization worker cannot claim (or burn an attempt on)
+        // the row before verified ingestion makes it promotable.
+        var claimed = await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+            10, TimeSpan.FromMinutes(3), "test-owner");
+        Assert.DoesNotContain(claimed, item => item.QueueUuid == "q-handoff");
+
+        Assert.True(await _repository.MarkWatchlistPlexHandoffPromotableAsync(
+            "q-handoff", _destinationFolderId, [path]));
+        claimed = await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+            10, TimeSpan.FromMinutes(3), "test-owner");
+        var claimedRow = Assert.Single(claimed, item => item.QueueUuid == "q-handoff");
+        Assert.Equal(0, claimedRow.AttemptCount);
+
+        Assert.Equal(1, await _repository.PromoteVerifiedWatchlistPlexBatchAsync(["q-handoff"]));
+        Assert.Equal(0, await _repository.PromoteVerifiedWatchlistPlexBatchAsync(["q-handoff"]));
+        Assert.Equal(1, await CountSqlAsync(
+            "SELECT COUNT(*) FROM media_server_refresh_outbox WHERE target_service='plex';"));
+        row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-handoff");
+        Assert.Equal("promoted", row!.PlexHandoffState);
+        Assert.False(string.IsNullOrWhiteSpace(row.PlexHandoffEvidenceHash));
+        var firstHash = row.PlexHandoffEvidenceHash;
+
+        // Identical evidence stays promoted; changed file version is new evidence.
+        Assert.True(await _repository.MarkWatchlistPlexHandoffPromotableAsync(
+            "q-handoff", _destinationFolderId, [path]));
+        row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-handoff");
+        Assert.Equal("promoted", row!.PlexHandoffState);
+
+        await ExecuteSqlAsync("UPDATE audio_file SET size=2000 WHERE id=9101;");
+        Assert.True(await _repository.MarkWatchlistPlexHandoffPromotableAsync(
+            "q-handoff", _destinationFolderId, [path]));
+        row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-handoff");
+        Assert.Equal("promotable", row!.PlexHandoffState);
+
+        Assert.Equal(1, await _repository.PromoteVerifiedWatchlistPlexBatchAsync(["q-handoff"]));
+        row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-handoff");
+        Assert.Equal("promoted", row!.PlexHandoffState);
+        Assert.NotEqual(firstHash, row.PlexHandoffEvidenceHash);
+        Assert.Equal(1, await CountSqlAsync(
+            "SELECT COUNT(*) FROM media_server_refresh_outbox WHERE target_service='plex';"));
+    }
+
+    [Fact]
+    public async Task PlexIdentityProbe_DueDeadlineAndBlockedStatesPersistAcrossQueries()
+    {
+        await ExecuteSqlAsync(
+            $"INSERT INTO playlist_watch_preferences(source,source_id,destination_folder_id,service,sync_targets_json) VALUES('deezer','pl-probe',{_destinationFolderId},'plex','[\"plex\"]');");
+        await ExecuteSqlAsync(
+            "INSERT INTO playlist_watch_track(source,source_id,track_source_id,local_track_id,status) VALUES('deezer','pl-probe','t1',9201,'downloaded');");
+        await ExecuteSqlAsync(
+            "INSERT INTO watchlist_sync_job(source,playlist_id,track_id,target_service,status,next_attempt_utc) VALUES('deezer','pl-probe','playlist','plex','pending',CURRENT_TIMESTAMP);");
+        var jobId = await CountSqlAsync(
+            "SELECT id FROM watchlist_sync_job WHERE source='deezer' AND playlist_id='pl-probe';");
+        var now = DateTimeOffset.UtcNow;
+
+        var due = await _repository.GetDuePlexIdentityProbeJobsAsync(now);
+        var job = Assert.Single(due);
+        Assert.Equal(jobId, job.SyncJobId);
+        Assert.Equal([9201L], job.TrackIds);
+
+        var deadline = now.AddMinutes(10);
+        await _repository.RecordPlexIdentityProbeAsync(jobId, "awaiting_deadline", deadline, deadline, null);
+        Assert.Empty(await _repository.GetDuePlexIdentityProbeJobsAsync(now));
+        Assert.Single(await _repository.GetDuePlexIdentityProbeJobsAsync(now.AddMinutes(11)));
+
+        await _repository.RecordPlexIdentityProbeAsync(jobId, "blocked", null, deadline, "missing_plex_identity");
+        Assert.Empty(await _repository.GetDuePlexIdentityProbeJobsAsync(now.AddMinutes(30)));
+    }
+
+    [Fact]
+    public async Task PlexHandoff_ConcurrentClaimsNeverTakeAwaitingRowAndExactlyOneTakesPromotableRow()
+    {
+        var path = Path.Join(_tempRoot, "music", "Race.flac");
+        await ExecuteSqlAsync(
+            $"INSERT INTO playlist_watch_download_claim(source,source_id,track_source_id,queue_uuid,destination_folder_id,status) VALUES('deezer','pl-race','t1','q-race',{_destinationFolderId},'pending');");
+        await ExecuteSqlAsync(
+            $"INSERT INTO artist(id,name) VALUES(9102,'Artist');");
+        await ExecuteSqlAsync(
+            $"INSERT INTO album(id,artist_id,title) VALUES(9102,9102,'Album');");
+        await ExecuteSqlAsync(
+            $"INSERT INTO track(id,album_id,title,duration_ms) VALUES(9102,9102,'Race',120000);");
+        await ExecuteSqlAsync(
+            $"INSERT INTO audio_file(id,path,relative_path,folder_id,size,mtime,duration_ms) VALUES(9102,'{path}','Race.flac',{_destinationFolderId},1000,'2026-01-01T00:00:00+00:00',120000);");
+        await ExecuteSqlAsync("INSERT INTO track_local(track_id,audio_file_id) VALUES(9102,9102);");
+        await _repository.RegisterWatchlistFinalizedPathsBeforeIngestionAsync(
+            "q-race", null, [path], _destinationFolderId);
+
+        // Concurrent finalization workers while ingestion is still pending: none may
+        // claim the awaiting row, and no attempt may be burned.
+        var racingClaims = await System.Threading.Tasks.Task.WhenAll(
+            Enumerable.Range(0, 8).Select(index =>
+                _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+                    10, TimeSpan.FromMinutes(3), $"racer-{index}")));
+        Assert.All(racingClaims, claimed =>
+            Assert.DoesNotContain(claimed, item => item.QueueUuid == "q-race"));
+        var row = await _repository.GetWatchlistFinalizationOutboxByUuidAsync("q-race");
+        Assert.Equal(0, row!.AttemptCount);
+        Assert.Equal("awaiting_ingestion", row.PlexHandoffState);
+
+        Assert.True(await _repository.MarkWatchlistPlexHandoffPromotableAsync(
+            "q-race", _destinationFolderId, [path]));
+
+        // After promotion eligibility, concurrent claims yield the row exactly once.
+        var claims = await System.Threading.Tasks.Task.WhenAll(
+            Enumerable.Range(0, 8).Select(index =>
+                _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+                    10, TimeSpan.FromMinutes(3), $"racer-{index}")));
+        Assert.Equal(1, claims.SelectMany(static claimed => claimed)
+            .Count(item => item.QueueUuid == "q-race"));
+    }
+
+    [Fact]
+    public async Task AbandonedRunningSoundtrackJob_ReclaimedOnlyAfterStaleThreshold()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await ExecuteSqlAsync(
+            "INSERT INTO background_job_state(job_key,status,last_started_at_utc,next_due_at_utc,updated_at_utc) " +
+            $"VALUES('media-server-soundtrack-new-items','running','{now.AddHours(-3):O}','{now.AddMinutes(-1):O}','{now.AddHours(-3):O}');");
+        Assert.True(await _repository.TryClaimBackgroundJobAsync(
+            "media-server-soundtrack-new-items", TimeSpan.FromMinutes(15), now));
+
+        // A freshly started running row is not reclaimable.
+        await ExecuteSqlAsync(
+            "UPDATE background_job_state SET last_started_at_utc=@now WHERE job_key='media-server-soundtrack-new-items';"
+                .Replace("@now", $"'{now:O}'"));
+        await ExecuteSqlAsync(
+            $"UPDATE background_job_state SET next_due_at_utc='{now.AddMinutes(-1):O}' WHERE job_key='media-server-soundtrack-new-items';");
+        Assert.False(await _repository.TryClaimBackgroundJobAsync(
+            "media-server-soundtrack-new-items", TimeSpan.FromMinutes(15), now));
+    }
+
     private async Task<int> ExecuteSqlAsync(string sql)
     {
         await using var connection = new SqliteConnection($"Data Source={_dbPath}");

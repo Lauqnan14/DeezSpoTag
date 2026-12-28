@@ -813,6 +813,9 @@ CREATE TABLE IF NOT EXISTS watchlist_sync_job (
     lease_until_utc TEXT,
     next_attempt_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_error TEXT,
+    plex_identity_probe_next_utc TEXT,
+    plex_identity_probe_deadline_utc TEXT,
+    plex_identity_probe_state TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (source, playlist_id, track_id, target_service)
@@ -858,6 +861,10 @@ CREATE TABLE IF NOT EXISTS watchlist_finalization_outbox (
     lease_owner TEXT,
     lease_until_utc TEXT,
     last_error TEXT,
+    destination_folder_id BIGINT,
+    plex_handoff_required INTEGER NOT NULL DEFAULT 0,
+    plex_handoff_state TEXT NOT NULL DEFAULT 'none',
+    plex_handoff_evidence_hash TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

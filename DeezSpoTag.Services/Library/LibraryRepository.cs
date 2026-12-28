@@ -18250,6 +18250,566 @@ VALUES (@queueUuid,@payloadJson,@paths,'pending',CURRENT_TIMESTAMP);", connectio
         await transaction.CommitAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Durable pre-ingestion ownership marker for watchlist-owned Plex scans. Writes the
+    /// finalization row in <c>awaiting_ingestion</c> state (excluded from finalization
+    /// claims) before known-file ingestion can enqueue any ordinary Plex refresh, and
+    /// returns the exact watchlist-owned paths. Ownership is proven by a
+    /// <c>playlist_watch_download_claim</c> row for the queue UUID, or by the caller's
+    /// explicit confirmation when it validated watchlist payload context. Identical
+    /// re-registration never demotes a promotable/promoted row.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> RegisterWatchlistFinalizedPathsBeforeIngestionAsync(
+        string queueUuid,
+        string? payloadJson,
+        IReadOnlyList<string> finalPaths,
+        long destinationFolderId,
+        bool ownershipConfirmedByCaller = false,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedUuid = queueUuid?.Trim() ?? string.Empty;
+        var paths = finalPaths
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Select(static path => path.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (normalizedUuid.Length == 0 || paths.Count == 0 || destinationFolderId <= 0)
+        {
+            return [];
+        }
+
+        var canonicalPaths = CanonicalizeFinalizationPathEvidence(paths);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+
+        if (!ownershipConfirmedByCaller)
+        {
+            await using var claimCheck = new SqliteCommand(
+                "SELECT 1 FROM playlist_watch_download_claim WHERE queue_uuid=@queueUuid LIMIT 1;",
+                connection, transaction);
+            claimCheck.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            if (await claimCheck.ExecuteScalarAsync(cancellationToken) is null)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return [];
+            }
+        }
+
+        string? existingStatus = null;
+        string? existingPathsJson = null;
+        long? existingFolderId = null;
+        string? existingState = null;
+        await using (var read = new SqliteCommand(@"
+SELECT status, final_file_paths_json, destination_folder_id, COALESCE(plex_handoff_state,'none')
+FROM watchlist_finalization_outbox WHERE queue_uuid=@queueUuid LIMIT 1;", connection, transaction))
+        {
+            read.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                existingStatus = reader.GetString(0);
+                existingPathsJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+                existingFolderId = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+                existingState = reader.GetString(3);
+            }
+        }
+
+        var evidenceUnchanged = existingStatus is not null
+            && string.Equals(canonicalPaths, CanonicalizeFinalizationPathEvidence(
+                DeserializeFinalizationPaths(existingPathsJson)), StringComparison.Ordinal)
+            && existingFolderId == destinationFolderId;
+        var alreadyAdvanced = string.Equals(existingState, "promotable", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(existingState, "promoted", StringComparison.OrdinalIgnoreCase);
+        if (evidenceUnchanged && alreadyAdvanced)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return paths;
+        }
+
+        var reopen = existingStatus is not null
+            && !string.Equals(existingStatus.Trim(), "processing", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(existingStatus.Trim(), "completed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(existingStatus.Trim(), "complete", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(existingStatus.Trim(), "blocked", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(existingStatus.Trim(), "obsolete", StringComparison.OrdinalIgnoreCase));
+        if (existingStatus is null)
+        {
+            await using var insert = new SqliteCommand(@"
+INSERT INTO watchlist_finalization_outbox
+    (queue_uuid,payload_json,final_file_paths_json,status,next_attempt_utc,destination_folder_id,
+     plex_handoff_required,plex_handoff_state,plex_handoff_evidence_hash)
+VALUES (@queueUuid,@payloadJson,@paths,'pending',CURRENT_TIMESTAMP,@folderId,1,'awaiting_ingestion',NULL);",
+                connection, transaction);
+            insert.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            insert.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
+            insert.Parameters.AddWithValue("paths", JsonSerializer.Serialize(paths));
+            insert.Parameters.AddWithValue("folderId", destinationFolderId);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        else
+        {
+            var sql = $@"
+UPDATE watchlist_finalization_outbox
+SET payload_json=COALESCE(@payloadJson,payload_json),
+    final_file_paths_json=@paths,
+    destination_folder_id=@folderId,
+    plex_handoff_required=1,
+    plex_handoff_state='awaiting_ingestion',
+    plex_handoff_evidence_hash=NULL,
+    updated_at=CURRENT_TIMESTAMP{(reopen ? ", status='pending', attempt_count=0, next_attempt_utc=CURRENT_TIMESTAMP, lease_owner=NULL, lease_until_utc=NULL, last_error=NULL" : string.Empty)}
+WHERE queue_uuid=@queueUuid;";
+            await using var update = new SqliteCommand(sql, connection, transaction);
+            update.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            update.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
+            update.Parameters.AddWithValue("paths", JsonSerializer.Serialize(paths));
+            update.Parameters.AddWithValue("folderId", destinationFolderId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return paths;
+    }
+
+    private static List<string> DeserializeFinalizationPaths(string? pathsJson)
+    {
+        if (string.IsNullOrWhiteSpace(pathsJson))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(pathsJson) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Transitions a registered watchlist generation from <c>awaiting_ingestion</c> to
+    /// <c>promotable</c> after ingestion verified every path: each path must resolve to a
+    /// local track ID and an <c>audio_file</c> version. Only the matching generation
+    /// (same paths + folder) transitions; any missing evidence leaves the row awaiting
+    /// ingestion for recovery. Does not spend a finalization attempt.
+    /// </summary>
+    public async Task<bool> MarkWatchlistPlexHandoffPromotableAsync(
+        string queueUuid,
+        long destinationFolderId,
+        IReadOnlyList<string> finalPaths,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedUuid = queueUuid?.Trim() ?? string.Empty;
+        var paths = finalPaths
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Select(static path => path.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (normalizedUuid.Length == 0 || paths.Count == 0 || destinationFolderId <= 0)
+        {
+            return false;
+        }
+
+        var trackIds = await GetTrackIdsByFilePathsAsync(paths, cancellationToken);
+        if (trackIds.Count < paths.Count)
+        {
+            return false;
+        }
+
+        var versions = await GetAudioFileVersionsByPathsAsync(paths, cancellationToken);
+        if (versions.Count < paths.Count)
+        {
+            return false;
+        }
+
+        var canonicalPaths = CanonicalizeFinalizationPathEvidence(paths);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        string? state = null;
+        string? existingPathsJson = null;
+        long? existingFolderId = null;
+        string? storedHash = null;
+        var required = false;
+        await using (var read = new SqliteCommand(@"
+SELECT COALESCE(plex_handoff_state,'none'), final_file_paths_json, destination_folder_id, COALESCE(plex_handoff_required,0), plex_handoff_evidence_hash
+FROM watchlist_finalization_outbox WHERE queue_uuid=@queueUuid LIMIT 1;", connection, transaction))
+        {
+            read.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            state = reader.GetString(0);
+            existingPathsJson = reader.IsDBNull(1) ? null : reader.GetString(1);
+            existingFolderId = reader.IsDBNull(2) ? null : reader.GetInt64(2);
+            required = reader.GetInt64(3) != 0;
+            storedHash = reader.IsDBNull(4) ? null : reader.GetString(4);
+        }
+
+        var generationMatches = required
+            && existingFolderId == destinationFolderId
+            && string.Equals(canonicalPaths, CanonicalizeFinalizationPathEvidence(
+                DeserializeFinalizationPaths(existingPathsJson)), StringComparison.Ordinal);
+        if (!generationMatches)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        if (string.Equals(state, "promotable", StringComparison.OrdinalIgnoreCase))
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+
+        if (string.Equals(state, "promoted", StringComparison.OrdinalIgnoreCase))
+        {
+            // Changed file bytes/mtime or track binding since the last promotion is
+            // new evidence: reopen the generation as promotable so promotion merges
+            // it again. Identical evidence stays promoted (no-op).
+            var currentHash = ComputePlexHandoffEvidenceHash(
+                paths.Select(path => (Path: path, FolderId: destinationFolderId,
+                    TrackId: trackIds[path], Version: versions[path])));
+            if (string.Equals(currentHash, storedHash, StringComparison.Ordinal))
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return true;
+            }
+
+            await using var reopen = new SqliteCommand(@"
+UPDATE watchlist_finalization_outbox
+SET plex_handoff_state='promotable', plex_handoff_evidence_hash=NULL,
+    next_attempt_utc=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+WHERE queue_uuid=@queueUuid AND plex_handoff_required=1 AND plex_handoff_state='promoted';",
+                connection, transaction);
+            reopen.Parameters.AddWithValue("queueUuid", normalizedUuid);
+            await reopen.ExecuteNonQueryAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+
+        if (!string.Equals(state, "awaiting_ingestion", StringComparison.OrdinalIgnoreCase))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        await using var update = new SqliteCommand(@"
+UPDATE watchlist_finalization_outbox
+SET plex_handoff_state='promotable', next_attempt_utc=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+WHERE queue_uuid=@queueUuid AND plex_handoff_required=1 AND plex_handoff_state='awaiting_ingestion';",
+            connection, transaction);
+        update.Parameters.AddWithValue("queueUuid", normalizedUuid);
+        var updated = await update.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return updated > 0;
+    }
+
+    internal static string ComputePlexHandoffEvidenceHash(
+        IEnumerable<(string Path, long FolderId, long TrackId, string Version)> tuples)
+    {
+        var lines = tuples
+            .Select(tuple => (
+                Path: tuple.Path.Trim().ToUpperInvariant(),
+                tuple.FolderId,
+                tuple.TrackId,
+                tuple.Version))
+            .OrderBy(tuple => tuple.Path, StringComparer.Ordinal)
+            .ThenBy(tuple => tuple.TrackId)
+            .Select(tuple => $"{tuple.Path}|{tuple.FolderId}|{tuple.TrackId}|{tuple.Version}");
+        var payload = "plex-handoff-v1\n" + string.Join("\n", lines);
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Atomically merges verified promotable watchlist rows into the Plex refresh outbox
+    /// (one transaction: outbox merge + rows marked <c>promoted</c> with their evidence
+    /// hash). Repeated calls are no-ops because promoted rows leave the promotable set.
+    /// When <paramref name="queueUuids"/> is null every promotable row is considered.
+    /// </summary>
+    public async Task<int> PromoteVerifiedWatchlistPlexBatchAsync(
+        IReadOnlyCollection<string>? queueUuids = null,
+        CancellationToken cancellationToken = default)
+    {
+        var requested = queueUuids?
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Select(static uuid => uuid.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var candidates = new List<(string QueueUuid, List<string> Paths, long FolderId)>();
+        await using (var connection = await OpenConnectionAsync(cancellationToken))
+        {
+            await using var command = new SqliteCommand(@"
+SELECT queue_uuid, final_file_paths_json, destination_folder_id
+FROM watchlist_finalization_outbox
+WHERE COALESCE(plex_handoff_required,0)=1 AND plex_handoff_state='promotable'
+  AND destination_folder_id IS NOT NULL AND destination_folder_id>0;", connection);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var uuid = reader.GetString(0);
+                if (requested is { Count: > 0 } && !requested.Contains(uuid, StringComparer.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                candidates.Add((uuid, DeserializeFinalizationPaths(reader.GetString(1)), reader.GetInt64(2)));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return 0;
+        }
+
+        var promotable = new List<(string QueueUuid, long FolderId, List<string> Paths, List<long> TrackIds, string EvidenceHash)>();
+        foreach (var candidate in candidates)
+        {
+            if (candidate.Paths.Count == 0)
+            {
+                continue;
+            }
+
+            var trackIdsByPath = await GetTrackIdsByFilePathsAsync(candidate.Paths, cancellationToken);
+            var versionsByPath = await GetAudioFileVersionsByPathsAsync(candidate.Paths, cancellationToken);
+            if (trackIdsByPath.Count < candidate.Paths.Count || versionsByPath.Count < candidate.Paths.Count)
+            {
+                continue;
+            }
+
+            var tuples = candidate.Paths
+                .Select(path => (Path: path, FolderId: candidate.FolderId,
+                    TrackId: trackIdsByPath[path], Version: versionsByPath[path]))
+                .ToList();
+            promotable.Add((candidate.QueueUuid, candidate.FolderId, candidate.Paths,
+                tuples.Select(tuple => tuple.TrackId).Distinct().ToList(),
+                ComputePlexHandoffEvidenceHash(tuples)));
+        }
+
+        if (promotable.Count == 0)
+        {
+            return 0;
+        }
+
+        await using var writeConnection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await writeConnection.BeginTransactionAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var folderGroup in promotable.GroupBy(row => row.FolderId))
+        {
+            var mergedPaths = folderGroup.SelectMany(row => row.Paths)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var mergedTrackIds = folderGroup.SelectMany(row => row.TrackIds)
+                .Where(static id => id > 0).Distinct().ToList();
+            await MergePlexRefreshOutboxInTransactionAsync(
+                writeConnection, transaction, folderGroup.Key, mergedPaths, mergedTrackIds, now, cancellationToken);
+        }
+
+        var promoted = 0;
+        foreach (var row in promotable)
+        {
+            await using var update = new SqliteCommand(@"
+UPDATE watchlist_finalization_outbox
+SET plex_handoff_state='promoted', plex_handoff_evidence_hash=@hash, updated_at=CURRENT_TIMESTAMP
+WHERE queue_uuid=@queueUuid AND plex_handoff_required=1 AND plex_handoff_state='promotable';",
+                writeConnection, transaction);
+            update.Parameters.AddWithValue("queueUuid", row.QueueUuid);
+            update.Parameters.AddWithValue("hash", row.EvidenceHash);
+            promoted += await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return promoted;
+    }
+
+    private static async Task MergePlexRefreshOutboxInTransactionAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        long folderId,
+        List<string> paths,
+        List<long> trackIds,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        string? existingStatus = null;
+        List<string> existingPaths = [];
+        List<long> existingTrackIds = [];
+        DateTimeOffset? existingNextAttempt = null;
+        DateTimeOffset? existingLeaseUntil = null;
+        await using (var read = new SqliteCommand(@"
+SELECT changed_file_paths_json,requested_track_ids_json,status,next_attempt_utc,lease_until_utc
+FROM media_server_refresh_outbox
+WHERE destination_folder_id=@folderId AND target_service='plex';", connection, transaction))
+        {
+            read.Parameters.AddWithValue("folderId", folderId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                existingPaths = DeserializeStringList(reader.GetString(0))?.ToList() ?? [];
+                existingTrackIds = DeserializeLongList(reader.GetString(1));
+                existingStatus = reader.GetString(2);
+                existingNextAttempt = reader.IsDBNull(3) ? null : ParseDateTimeOffsetInvariant(reader.GetString(3));
+                existingLeaseUntil = reader.IsDBNull(4) ? null : ParseDateTimeOffsetInvariant(reader.GetString(4));
+            }
+        }
+
+        var normalizedStatus = (existingStatus ?? string.Empty).Trim().ToLowerInvariant();
+        var isActive = normalizedStatus is "pending" or "retry" or "processing";
+        if (isActive)
+        {
+            var leaseAlive = string.Equals(normalizedStatus, "processing", StringComparison.Ordinal)
+                && existingLeaseUntil.HasValue && existingLeaseUntil.Value > now;
+            var mergedPaths = existingPaths.Concat(paths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var mergedTrackIds = existingTrackIds.Concat(trackIds).Where(static id => id > 0).Distinct().ToList();
+            var nextAttempt = leaseAlive || (existingNextAttempt.HasValue && existingNextAttempt.Value > now)
+                ? existingNextAttempt ?? now.AddSeconds(5)
+                : now.AddSeconds(5);
+            // Preserve status, attempt count, lease, deadline, submitted scan and scope
+            // coverage of the active job; only merge the newly verified paths/IDs.
+            await using var update = new SqliteCommand(@"
+UPDATE media_server_refresh_outbox
+SET changed_file_paths_json=@paths, requested_track_ids_json=@trackIds, next_attempt_utc=@nextAttempt,
+    updated_at=CURRENT_TIMESTAMP
+WHERE destination_folder_id=@folderId AND target_service='plex';", connection, transaction);
+            update.Parameters.AddWithValue("paths", JsonSerializer.Serialize(mergedPaths));
+            update.Parameters.AddWithValue("trackIds", JsonSerializer.Serialize(mergedTrackIds));
+            update.Parameters.AddWithValue("nextAttempt", nextAttempt.ToString("O"));
+            update.Parameters.AddWithValue("folderId", folderId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        await using var insert = new SqliteCommand(@"
+INSERT INTO media_server_refresh_outbox
+    (destination_folder_id,target_service,changed_file_paths_json,requested_track_ids_json,status,attempt_count,
+     next_attempt_utc,deadline_utc,scan_submitted_utc,origin)
+VALUES (@folderId,'plex',@paths,@trackIds,'pending',0,@nextAttempt,@deadline,NULL,'download')
+ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
+    changed_file_paths_json=excluded.changed_file_paths_json,
+    requested_track_ids_json=excluded.requested_track_ids_json,
+    status='pending', attempt_count=0, next_attempt_utc=excluded.next_attempt_utc,
+    deadline_utc=excluded.deadline_utc, scan_submitted_utc=NULL,
+    submitted_scan_scopes_json='[]', submitted_scope_paths_json='{}',
+    lease_owner=NULL, lease_until_utc=NULL, last_error=NULL,
+    updated_at=CURRENT_TIMESTAMP;", connection, transaction);
+        insert.Parameters.AddWithValue("folderId", folderId);
+        insert.Parameters.AddWithValue("paths", JsonSerializer.Serialize(paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList()));
+        insert.Parameters.AddWithValue("trackIds", JsonSerializer.Serialize(trackIds.Distinct().ToList()));
+        insert.Parameters.AddWithValue("nextAttempt", now.AddSeconds(5).ToString("O"));
+        insert.Parameters.AddWithValue("deadline", now.AddMinutes(10).ToString("O"));
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static List<long> DeserializeLongList(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<long>>(json) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Due scanless Plex identity probes: active playlist sync jobs with tracks still
+    /// missing a Plex identity whose persisted probe is due (never probed, or the
+    /// deadline attempt is due). Blocked/resolved probes are excluded until reopened
+    /// by new evidence.
+    /// </summary>
+    public async Task<IReadOnlyList<PlexIdentityProbeJobDto>> GetDuePlexIdentityProbeJobsAsync(
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT j.id, j.source, j.playlist_id, j.destination_folder_id,
+       j.plex_identity_probe_deadline_utc, j.plex_identity_probe_state, track.local_track_id
+FROM watchlist_sync_job j
+JOIN playlist_watch_track track
+  ON track.source=j.source AND track.source_id=j.playlist_id AND track.local_track_id IS NOT NULL
+LEFT JOIN media_server_track_metadata metadata
+  ON metadata.track_id=track.local_track_id AND lower(metadata.service)='plex'
+WHERE lower(j.target_service)='plex' AND j.track_id='playlist'
+  AND lower(j.status) IN ('pending','retry')
+  AND NULLIF(TRIM(metadata.target_item_id), '') IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM playlist_watch_target_membership membership
+      WHERE membership.source=track.source AND membership.source_id=track.source_id
+        AND membership.track_source_id=track.track_source_id
+        AND lower(membership.target_service)='plex'
+        AND lower(membership.sync_status)='playlist_synced')
+  AND (j.plex_identity_probe_state IS NULL
+       OR (j.plex_identity_probe_state='awaiting_deadline'
+           AND j.plex_identity_probe_next_utc IS NOT NULL
+           AND datetime(j.plex_identity_probe_next_utc) <= datetime(@nowUtc)))
+ORDER BY j.id, track.local_track_id;", connection);
+        command.Parameters.AddWithValue("nowUtc", nowUtc.ToString("O"));
+        var jobs = new Dictionary<long, (string Source, string PlaylistId, long? FolderId,
+            DateTimeOffset? Deadline, string? State, HashSet<long> TrackIds)>();
+        var order = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var jobId = reader.GetInt64(0);
+            if (!jobs.TryGetValue(jobId, out var entry))
+            {
+                entry = (reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                    reader.IsDBNull(4) ? null : ParseDateTimeOffsetInvariant(reader.GetString(4)),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    new HashSet<long>());
+                jobs[jobId] = entry;
+                order.Add(jobId);
+            }
+
+            entry.TrackIds.Add(reader.GetInt64(6));
+        }
+
+        return order.Select(id =>
+        {
+            var entry = jobs[id];
+            return new PlexIdentityProbeJobDto(id, entry.Source, entry.PlaylistId, entry.FolderId,
+                entry.Deadline, entry.State, entry.TrackIds.Order().ToList());
+        }).ToList();
+    }
+
+    public async Task RecordPlexIdentityProbeAsync(
+        long syncJobId,
+        string state,
+        DateTimeOffset? nextAttemptUtc,
+        DateTimeOffset? deadlineUtc,
+        string? error,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+UPDATE watchlist_sync_job
+SET plex_identity_probe_state=@state,
+    plex_identity_probe_next_utc=@nextAttemptUtc,
+    plex_identity_probe_deadline_utc=@deadlineUtc,
+    last_error=CASE WHEN @state='blocked' THEN @error ELSE last_error END,
+    updated_at=CURRENT_TIMESTAMP
+WHERE id=@syncJobId;", connection);
+        command.Parameters.AddWithValue("syncJobId", syncJobId);
+        command.Parameters.AddWithValue("state", state);
+        command.Parameters.AddWithValue("nextAttemptUtc", (object?)nextAttemptUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("deadlineUtc", (object?)deadlineUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private static string ReopenWatchlistFinalizationOutboxUpdateSql(string? existingStatus)
     {
         var terminalEvidenceColumns = $@"
@@ -18378,10 +18938,11 @@ SET status='processing', lease_owner=@leaseOwner, lease_until_utc=@leaseUntilUtc
 WHERE id IN (
     SELECT id FROM watchlist_finalization_outbox
     WHERE ((lower(status) IN ('pending','retry') AND datetime(next_attempt_utc) <= datetime('now'))
-       OR (lower(status)='processing' AND datetime(lease_until_utc) <= datetime('now')))";
+       OR (lower(status)='processing' AND datetime(lease_until_utc) <= datetime('now')))
+      AND NOT (COALESCE(plex_handoff_required,0)=1 AND plex_handoff_state='awaiting_ingestion')";
         const string tail = @" ORDER BY next_attempt_utc,id LIMIT @limit
 )
-RETURNING id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at;";
+RETURNING id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,destination_folder_id,plex_handoff_required,plex_handoff_state,plex_handoff_evidence_hash;";
         var sql = excludeIds is { Count: > 0 }
             ? baseSql + " AND id NOT IN (SELECT value FROM json_each(@excludeIdsJson))" + tail
             : baseSql + tail;
@@ -18419,7 +18980,7 @@ RETURNING id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
-SELECT id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at
+SELECT id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,destination_folder_id,plex_handoff_required,plex_handoff_state,plex_handoff_evidence_hash
 FROM watchlist_finalization_outbox
 WHERE queue_uuid=@queueUuid
 LIMIT 1;", connection);
@@ -18445,7 +19006,13 @@ LIMIT 1;", connection);
             reader.IsDBNull(7) ? null : reader.GetString(7),
             reader.IsDBNull(8) ? null : ParseDateTimeOffsetInvariant(reader.GetString(8)),
             reader.IsDBNull(9) ? null : reader.GetString(9),
-            ParseDateTimeOffsetInvariant(reader.GetString(10)));
+            ParseDateTimeOffsetInvariant(reader.GetString(10)))
+        {
+            DestinationFolderId = reader.FieldCount > 11 && !reader.IsDBNull(11) ? reader.GetInt64(11) : null,
+            PlexHandoffRequired = reader.FieldCount > 12 && reader.GetInt64(12) != 0,
+            PlexHandoffState = reader.FieldCount > 13 && !reader.IsDBNull(13) ? reader.GetString(13) : "none",
+            PlexHandoffEvidenceHash = reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : null
+        };
 
     /// <summary>
     /// Extends the lease of a finalization row this worker still owns. Renewal keeps a long

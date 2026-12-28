@@ -1256,7 +1256,26 @@ public sealed record WatchlistFinalizationOutboxDto(
     string? LeaseOwner,
     DateTimeOffset? LeaseUntilUtc,
     string? LastError,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt)
+{
+    public long? DestinationFolderId { get; init; }
+    public bool PlexHandoffRequired { get; init; }
+    public string PlexHandoffState { get; init; } = "none";
+    public string? PlexHandoffEvidenceHash { get; init; }
+}
+
+/// <summary>
+/// One due scanless Plex identity probe: an active playlist sync job plus the local
+/// track IDs of that playlist still missing a Plex identity.
+/// </summary>
+public sealed record PlexIdentityProbeJobDto(
+    long SyncJobId,
+    string Source,
+    string PlaylistId,
+    long? DestinationFolderId,
+    DateTimeOffset? ProbeDeadlineUtc,
+    string? ProbeState,
+    IReadOnlyList<long> TrackIds);
 
 /// <summary>
 /// Finalization backlog disposition counts. Diagnostic only: finalization state
