@@ -2555,6 +2555,14 @@
     mix-blend-mode: soft-light;
 }
 
+.blocked-card-art img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
 .blocked-card-art span {
     position: absolute;
     left: 6px;
@@ -2642,6 +2650,11 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 9.5px;
     white-space: nowrap;
+}
+
+.blocked-card-main .blocked-card-unblock {
+    margin-top: auto;
+    align-self: flex-end;
 }
 
 .blocked-card-unblock {

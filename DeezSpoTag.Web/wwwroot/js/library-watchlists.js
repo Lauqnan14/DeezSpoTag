@@ -660,6 +660,7 @@ function normalizeBlockedTrackEntries(rows) {
                 title: String(row?.title || '').trim(),
                 artist: String(row?.artist || '').trim(),
                 album: String(row?.album || '').trim(),
+                artworkUrl: String(row?.artworkUrl || '').trim(),
                 isrc: String(row?.isrc || '').trim()
             };
         })
@@ -681,7 +682,7 @@ function normalizeBlocklistEntries(entries) {
                 return null;
             }
             seen.add(key);
-            return { id, field, value };
+            return { id, field, value, artworkUrl: String(entry?.artworkUrl || '').trim() };
         })
         .filter(Boolean);
 }
@@ -704,7 +705,7 @@ function filterBlocklistEntries(entries, filter = 'all', query = '') {
             return false;
         }
         const haystack = entry.kind === 'ignore'
-            ? `${entry.value} ${entry.field} ${entry.playlistName || ''}`
+            ? `${entry.value} ${entry.title || ''} ${entry.artist || ''} ${entry.album || ''} ${entry.field} ${entry.playlistName || ''}`
             : `${entry.value} ${entry.field}`;
         return !normalizedQuery || haystack.toLowerCase().includes(normalizedQuery);
     });
@@ -737,50 +738,58 @@ function getBlocklistEntryHint(field) {
     return 'Excluded everywhere';
 }
 
+function getBlocklistEntryArtworkUrl(entry) {
+    const art = String(entry?.artworkUrl || '').trim();
+    if (!art) {
+        return '';
+    }
+    // Remote provider covers are used directly; local library artwork paths go
+    // through the image endpoint, matching the rest of the library UI.
+    return /^https?:\/\//i.test(art)
+        ? (typeof toSafeHttpUrl === 'function' ? toSafeHttpUrl(art) : art)
+        : `/api/library/image?path=${encodeURIComponent(art)}&size=240`;
+}
+
+function renderBlocklistEntryArt(entry) {
+    const artworkUrl = getBlocklistEntryArtworkUrl(entry);
+    const image = artworkUrl
+        ? `<img src="${escapeHtml(artworkUrl)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`
+        : '';
+    return `<div class="blocked-card-art ${getBlocklistEntryArtClass(entry)}" aria-hidden="true">${image}<span>${escapeHtml(getBlocklistEntryInitials(entry))}</span></div>`;
+}
+
 function renderBlocklistEntryCard(entry) {
     const field = normalizeBlocklistField(entry.field);
     const value = String(entry.value || '').trim();
     if (entry.kind === 'ignore') {
-        const scope = entry.playlistName ? `Ignored · ${entry.playlistName}` : 'Ignored · monitored playlist';
+        // Everything in this tab is blocked: no status word and no type pill.
+        // Cards show the track name, its playlist context, and its artwork.
+        const subtitle = String(entry.playlistName || '').trim();
         return `<article class="blocked-card" data-blocked-card>
-        <div class="blocked-card-art ${getBlocklistEntryArtClass(entry)}" aria-hidden="true"><span>${escapeHtml(getBlocklistEntryInitials(entry))}</span></div>
+        ${renderBlocklistEntryArt(entry)}
         <div class="blocked-card-main">
             <div class="blocked-card-head">
                 <div class="blocked-card-title">${escapeHtml(value)}</div>
-                <button class="blocked-card-unblock" type="button" data-blocked-ignore-unblock
-                    data-blocked-source="${escapeHtml(entry.source)}"
-                    data-blocked-source-id="${escapeHtml(entry.sourceId)}"
-                    data-blocked-track-source-id="${escapeHtml(entry.trackSourceId)}">
-                    <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
-                </button>
             </div>
-            <div class="blocked-card-sub">${escapeHtml(scope)}</div>
-            <div class="blocked-card-meta">
-                <span class="blocked-card-tag"><i class="fa-solid fa-eye-slash" aria-hidden="true"></i> Playlist ignore</span>
-                <span class="blocked-card-id">${escapeHtml(entry.source)} · ${escapeHtml(entry.trackSourceId)}</span>
-            </div>
+            ${subtitle ? `<div class="blocked-card-sub">${escapeHtml(subtitle)}</div>` : ''}
+            <button class="blocked-card-unblock" type="button" data-blocked-ignore-unblock
+                data-blocked-source="${escapeHtml(entry.source)}"
+                data-blocked-source-id="${escapeHtml(entry.sourceId)}"
+                data-blocked-track-source-id="${escapeHtml(entry.trackSourceId)}">
+                <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
+            </button>
         </div>
     </article>`;
     }
-    const subtitle = field === 'artist'
-        ? 'Blocked artist · every release'
-        : field === 'album'
-            ? 'Blocked album · every track'
-            : 'Blocked track · every source';
     return `<article class="blocked-card" data-blocked-card>
-        <div class="blocked-card-art ${getBlocklistEntryArtClass(entry)}" aria-hidden="true"><span>${escapeHtml(getBlocklistEntryInitials(entry))}</span></div>
+        ${renderBlocklistEntryArt(entry)}
         <div class="blocked-card-main">
             <div class="blocked-card-head">
                 <div class="blocked-card-title">${escapeHtml(value)}</div>
-                <button class="blocked-card-unblock" type="button" data-blocked-unblock="${escapeHtml(String(entry.id))}">
-                    <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
-                </button>
             </div>
-            <div class="blocked-card-sub">${escapeHtml(subtitle)}</div>
-            <div class="blocked-card-meta">
-                <span class="blocked-card-tag"><i class="fa-solid fa-ban" aria-hidden="true"></i> Global block</span>
-                <span class="blocked-card-id">${escapeHtml(field)} · id ${escapeHtml(String(entry.id))}</span>
-            </div>
+            <button class="blocked-card-unblock" type="button" data-blocked-unblock="${escapeHtml(String(entry.id))}">
+                <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Unblock
+            </button>
         </div>
     </article>`;
 }
@@ -822,16 +831,6 @@ function renderBlockedWatchlist(entries, options = {}) {
             ${renderBlockedWatchlistSection('album', 'Albums', groups.album, hasActiveFilter)}
         </div>
     </div>`;
-}
-
-function updateBlockedWatchlistBadge() {
-    const badge = document.getElementById('blockedWatchlistTabCount');
-    if (!badge) {
-        return;
-    }
-    const total = blockedWatchlistEntries.length + blockedIgnoredEntries.length;
-    badge.textContent = String(total);
-    badge.hidden = total === 0;
 }
 
 function buildBlockedDisplayEntries() {
@@ -892,7 +891,7 @@ async function unblockBlockedWatchlistEntry(button) {
         }
         blockedWatchlistEntries = blockedWatchlistEntries.filter(item => item.id !== id);
         renderBlockedWatchlistInto(document.getElementById('blockedWatchlistContainer'));
-        updateBlockedWatchlistBadge();
+
         showToast(`Unblocked ${entry.value}.`);
     } catch (error) {
         button.disabled = false;
@@ -925,8 +924,8 @@ async function unblockIgnoredWatchlistEntry(button) {
         blockedIgnoredEntries = blockedIgnoredEntries.filter(item =>
             !(item.source === source && item.sourceId === sourceId && item.trackSourceId === trackSourceId));
         renderBlockedWatchlistInto(document.getElementById('blockedWatchlistContainer'));
-        updateBlockedWatchlistBadge();
-        showToast(`Ignored ${entry.value || entry.trackSourceId} removed from ${entry.playlistName || source}.`);
+
+        showToast(`Unblocked ${entry.value || entry.trackSourceId}.`);
     } catch (error) {
         button.disabled = false;
         showToast(`Failed to unblock ${entry.value || entry.trackSourceId}: ${error?.message || 'Unknown error'}`, true);
@@ -978,7 +977,7 @@ async function loadPlaylistBlockedRulesCore(signal) {
         blockedWatchlistEntries = normalizeBlocklistEntries(blocklistRaw);
         blockedIgnoredEntries = normalizeBlockedTrackEntries(ignoredRaw);
         renderBlockedWatchlistInto(container);
-        updateBlockedWatchlistBadge();
+
         container.dataset.stale = 'false';
         container.dataset.loadState = 'ready';
     } catch (error) {

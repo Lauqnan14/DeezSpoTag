@@ -4118,6 +4118,55 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         return freshCandidates;
     }
 
+    /// <summary>
+    /// Resolves a single Spotify track ID to its name/artwork directly. Used for
+    /// blocked-track display when neither the playlist candidate cache nor the
+    /// watch-track ledger still knows the track (e.g. it rotated out of a daily
+    /// playlist after being ignored).
+    /// </summary>
+    public async Task<PlaylistTrackCandidate?> ResolveSpotifyTrackCandidateByIdAsync(
+        string trackSourceId,
+        CancellationToken cancellationToken)
+    {
+        var trackId = trackSourceId?.Trim() ?? string.Empty;
+        if (trackId.Length == 0 || _spotifyMetadataService is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var metadata = await _spotifyMetadataService.FetchByUrlAsync(
+                $"https://open.spotify.com/track/{Uri.EscapeDataString(trackId)}",
+                cancellationToken);
+            if (metadata is null || string.IsNullOrWhiteSpace(metadata.Name))
+            {
+                return null;
+            }
+
+            return new PlaylistTrackCandidate(
+                trackId,
+                null,
+                metadata.Name,
+                metadata.Subtitle ?? string.Empty,
+                string.Empty,
+                null,
+                metadata.DurationMs,
+                null,
+                [],
+                CoverUrl: metadata.ImageUrl);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Spotify track resolution by ID failed for blocked-track display.");
+            return null;
+        }
+    }
+
     public async Task<IReadOnlyList<PlaylistTrackCandidate>> GetCachedPlaylistTrackCandidatesAsync(
         string source,
         string sourceId,
@@ -9405,15 +9454,35 @@ public sealed class PlaylistWatchReconciler
             foreach (var ignored in group)
             {
                 candidates.TryGetValue(ignored.TrackSourceId, out var candidate);
+                if (candidate is null
+                    && string.IsNullOrWhiteSpace(ignored.FallbackTitle)
+                    && string.Equals(ignored.Source, "spotify", StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = await _engine.ResolveSpotifyTrackCandidateByIdAsync(
+                        ignored.TrackSourceId, cancellationToken);
+                }
+                // Name/artwork fallback: candidate cache first, then the watch-track
+                // row recorded in the library. The raw track source ID is only the
+                // last resort when neither source knows the track.
+                var title = !string.IsNullOrWhiteSpace(candidate?.Title)
+                    ? candidate.Title
+                    : !string.IsNullOrWhiteSpace(ignored.FallbackTitle)
+                        ? ignored.FallbackTitle!
+                        : ignored.TrackSourceId;
                 rows.Add(new PlaylistWatchBlockedTrackDto(
                     ignored.Source,
                     ignored.SourceId,
                     ignored.PlaylistName,
                     ignored.TrackSourceId,
-                    string.IsNullOrWhiteSpace(candidate?.Title) ? ignored.TrackSourceId : candidate.Title,
-                    candidate?.Artist ?? string.Empty,
-                    candidate?.Album ?? string.Empty,
-                    candidate?.Isrc ?? ignored.Isrc ?? string.Empty));
+                    title,
+                    !string.IsNullOrWhiteSpace(candidate?.Artist) ? candidate.Artist : ignored.FallbackArtist ?? string.Empty,
+                    !string.IsNullOrWhiteSpace(candidate?.Album) ? candidate.Album : ignored.FallbackAlbum ?? string.Empty,
+                    candidate?.Isrc ?? ignored.Isrc ?? string.Empty)
+                {
+                    ArtworkUrl = !string.IsNullOrWhiteSpace(candidate?.CoverUrl)
+                        ? candidate.CoverUrl
+                        : ignored.FallbackArtworkUrl
+                });
             }
         }
 

@@ -13814,11 +13814,21 @@ SELECT ignored.source,
        ignored.source_id,
        playlist.name,
        ignored.track_source_id,
-       ignored.isrc
+       ignored.isrc,
+       wt.title,
+       wt.artist,
+       wt.album,
+       COALESCE(NULLIF(wt.cover_url, ''), album.preferred_cover_path)
 FROM playlist_watch_ignore ignored
 JOIN playlist_watchlist playlist
   ON playlist.source = ignored.source
  AND playlist.source_id = ignored.source_id
+LEFT JOIN playlist_watch_track wt
+  ON wt.source = ignored.source
+ AND wt.source_id = ignored.source_id
+ AND wt.track_source_id = ignored.track_source_id
+LEFT JOIN track libtrack ON libtrack.id = wt.local_track_id
+LEFT JOIN album ON album.id = libtrack.album_id
 ORDER BY playlist.name COLLATE NOCASE, ignored.source, ignored.source_id, ignored.track_source_id;";
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(sql, connection);
@@ -13831,7 +13841,13 @@ ORDER BY playlist.name COLLATE NOCASE, ignored.source, ignored.source_id, ignore
                 reader.GetString(1),
                 reader.GetString(2),
                 reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4)));
+                reader.IsDBNull(4) ? null : reader.GetString(4))
+            {
+                FallbackTitle = reader.IsDBNull(5) ? null : reader.GetString(5),
+                FallbackArtist = reader.IsDBNull(6) ? null : reader.GetString(6),
+                FallbackAlbum = reader.IsDBNull(7) ? null : reader.GetString(7),
+                FallbackArtworkUrl = reader.IsDBNull(8) ? null : reader.GetString(8)
+            });
         }
 
         return rows;
@@ -14696,7 +14712,26 @@ SELECT id,
        field,
        value,
        is_enabled,
-       created_at
+       created_at,
+       CASE field
+           WHEN 'artist' THEN (
+               SELECT preferred_image_path FROM artist
+               WHERE lower(name) = lower(download_blocklist.value)
+                 AND preferred_image_path IS NOT NULL AND preferred_image_path <> ''
+               ORDER BY id LIMIT 1)
+           WHEN 'album' THEN (
+               SELECT preferred_cover_path FROM album
+               WHERE lower(title) = lower(download_blocklist.value)
+                 AND preferred_cover_path IS NOT NULL AND preferred_cover_path <> ''
+               ORDER BY id LIMIT 1)
+           WHEN 'track' THEN (
+               SELECT album.preferred_cover_path FROM track
+               JOIN album ON album.id = track.album_id
+               WHERE lower(track.title) = lower(download_blocklist.value)
+                 AND album.preferred_cover_path IS NOT NULL AND album.preferred_cover_path <> ''
+               ORDER BY track.id LIMIT 1)
+           ELSE NULL
+       END AS artwork_path
 FROM download_blocklist
 ORDER BY field, value, id;";
         await using var command = new SqliteCommand(sql, connection);
@@ -14709,7 +14744,10 @@ ORDER BY field, value, id;";
                 reader.GetString(1),
                 reader.GetString(2),
                 !await reader.IsDBNullAsync(3, cancellationToken) && reader.GetInt64(3) != 0,
-                await reader.IsDBNullAsync(4, cancellationToken) ? DateTimeOffset.MinValue : ParseDateTimeOffsetInvariant(reader.GetString(4))));
+                await reader.IsDBNullAsync(4, cancellationToken) ? DateTimeOffset.MinValue : ParseDateTimeOffsetInvariant(reader.GetString(4)))
+            {
+                ArtworkUrl = reader.IsDBNull(5) ? null : reader.GetString(5)
+            });
         }
 
         return entries;

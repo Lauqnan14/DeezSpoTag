@@ -990,7 +990,8 @@ public sealed class WatchlistFrontendAuditRegressionTest
     }
 
     // M17: the Blocked tab is the global blocklist. It must render the three sections,
-    // generated artwork, a global-block tag and an unblock action for every entry.
+    // real artwork when available (initials fallback otherwise), no status wording
+    // or type pills, and an unblock action for every entry.
     [Fact]
     public async Task M17_BlockedTabRendersTheGlobalBlocklistWithArtworkAndThreeSections()
     {
@@ -1002,7 +1003,7 @@ public sealed class WatchlistFrontendAuditRegressionTest
 
             const entries = normalizeBlocklistEntries([
                 { id: 3, field: 'album', value: 'Album One', enabled: true },
-                { id: 1, field: 'track', value: 'Song One', enabled: true },
+                { id: 1, field: 'track', value: 'Song One', enabled: true, artworkUrl: 'https://img.example/song-one.jpg' },
                 { id: 2, field: 'artist', value: 'Artist One', enabled: true },
                 { id: 4, field: 'track', value: '  song   ONE ', enabled: true },
                 { id: 5, field: 'genre', value: 'Rock', enabled: true },
@@ -1014,7 +1015,11 @@ public sealed class WatchlistFrontendAuditRegressionTest
             for (const field of ['track', 'artist', 'album']) {
                 assert.ok(html.includes(`data-blocked-section="${field}"`), field);
             }
-            assert.ok(html.includes('Global block'), html);
+            assert.ok(!html.includes('Global block'), 'no global-block pill anywhere in the Blocked tab');
+            assert.ok(!html.includes('Blocked track'), 'no status wording on blocked cards');
+            assert.ok(html.includes('<img'), 'entries with artwork render a real image');
+            assert.ok(html.includes('https://img.example/song-one.jpg'), html);
+            assert.ok(!html.includes('blocked-card-id'), 'platform/internal id chips are not rendered on blocked cards');
             assert.ok(html.includes('data-blocked-unblock="1"'), html);
             assert.ok(html.includes('blocked-card-art'), html);
             assert.ok(html.includes('>SO<'), 'track artwork uses value initials');
@@ -1052,7 +1057,8 @@ public sealed class WatchlistFrontendAuditRegressionTest
                 if (url === '/api/library/playlists/blocked-track-details') {
                     return [{
                         source: 'deezer', sourceId: 'pl1', playlistName: 'Chill Mix',
-                        trackSourceId: 'tr9', title: 'Ignored Song', artist: 'Ignored Artist', album: '', isrc: ''
+                        trackSourceId: 'tr9', title: 'Ignored Song', artist: 'Ignored Artist', album: '',
+                        artworkUrl: 'https://img.example/ignored.jpg', isrc: ''
                     }];
                 }
                 return [];
@@ -1061,7 +1067,13 @@ public sealed class WatchlistFrontendAuditRegressionTest
             assert.equal(container.dataset.loadState, 'ready');
             assert.ok(container.innerHTML.includes('Ignored Song'), container.innerHTML);
             assert.ok(container.innerHTML.includes('Chill Mix'), container.innerHTML);
-            assert.ok(container.innerHTML.includes('Playlist ignore'), container.innerHTML);
+            assert.ok(!container.innerHTML.includes('Playlist ignore'), container.innerHTML);
+            assert.ok(!container.innerHTML.includes('Ignored ·'), container.innerHTML);
+            assert.ok(container.innerHTML.includes('https://img.example/ignored.jpg'), container.innerHTML);
+            assert.ok(!container.innerHTML.includes('blocked-card-id'), 'platform chip is not rendered on blocked cards');
+            assert.ok(
+                container.innerHTML.indexOf('data-blocked-ignore-unblock') > container.innerHTML.indexOf('Ignored Song'),
+                'unblock sits after the title/content, at the card bottom');
             assert.ok(container.innerHTML.includes('data-blocked-source="deezer"'), container.innerHTML);
             assert.ok(container.innerHTML.includes('data-blocked-source-id="pl1"'), container.innerHTML);
             assert.ok(container.innerHTML.includes('data-blocked-track-source-id="tr9"'), container.innerHTML);

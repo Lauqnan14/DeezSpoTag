@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Library;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -77,6 +78,68 @@ public sealed class WatchlistBlockedBulkTest : IAsyncLifetime
         });
         Assert.Equal("ISRC00000001", rows.Single(row => row.TrackSourceId == "track-one").Isrc);
         Assert.Null(rows.Single(row => row.TrackSourceId == "track-two").Isrc);
+    }
+
+    [Fact]
+    public async Task IgnoredTracks_FallbackTitleAndArtworkComeFromWatchTrackRowAndLocalAlbum()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "pl-fallback", new PlaylistWatchlistMetadataInput("Fallback Mix", null, null, 1));
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify", "pl-fallback",
+            [
+                new PlaylistWatchIgnoreInsert("t-cover", null),
+                new PlaylistWatchIgnoreInsert("t-local", null)
+            ]);
+        await ExecuteSqlAsync("""
+            INSERT INTO artist(id,name,preferred_image_path) VALUES(7101,'Fallback Artist','/artists/fallback.jpg');
+            INSERT INTO album(id,artist_id,title,preferred_cover_path) VALUES(7101,7101,'Fallback Album','/covers/local.jpg');
+            INSERT INTO track(id,album_id,title,duration_ms) VALUES(7101,7101,'Local Song',120000),(7102,7101,'Cover Song',120000);
+            INSERT INTO playlist_watch_track(source,source_id,track_source_id,title,artist,album,cover_url,local_track_id,status)
+            VALUES('spotify','pl-fallback','t-cover','Cover Song','Fallback Artist','Fallback Album','https://img.example/cover.jpg',7102,'blocked');
+            INSERT INTO playlist_watch_track(source,source_id,track_source_id,title,artist,album,cover_url,local_track_id,status)
+            VALUES('spotify','pl-fallback','t-local','Local Song','Fallback Artist','Fallback Album',NULL,7101,'blocked');
+            """);
+
+        var rows = await _repository.GetPlaylistWatchIgnoredTracksAsync(CancellationToken.None);
+
+        var cover = rows.Single(row => row.TrackSourceId == "t-cover");
+        Assert.Equal("Cover Song", cover.FallbackTitle);
+        Assert.Equal("Fallback Artist", cover.FallbackArtist);
+        Assert.Equal("https://img.example/cover.jpg", cover.FallbackArtworkUrl);
+        var local = rows.Single(row => row.TrackSourceId == "t-local");
+        Assert.Equal("Local Song", local.FallbackTitle);
+        Assert.Equal("/covers/local.jpg", local.FallbackArtworkUrl);
+    }
+
+    [Fact]
+    public async Task GlobalBlocklist_EntriesResolveLibraryArtworkByField()
+    {
+        await ExecuteSqlAsync("""
+            INSERT INTO artist(id,name,preferred_image_path) VALUES(7201,'Blocked Artist','/artists/blocked.jpg');
+            INSERT INTO album(id,artist_id,title,preferred_cover_path) VALUES(7201,7201,'Blocked Album','/covers/blocked.jpg');
+            INSERT INTO track(id,album_id,title,duration_ms) VALUES(7201,7201,'Blocked Song',120000);
+            """);
+        await _repository.UpsertDownloadBlocklistEntryAsync("track", "Blocked Song", enabled: true);
+        await _repository.UpsertDownloadBlocklistEntryAsync("artist", "Blocked Artist", enabled: true);
+        await _repository.UpsertDownloadBlocklistEntryAsync("album", "Blocked Album", enabled: true);
+        await _repository.UpsertDownloadBlocklistEntryAsync("track", "Unknown Song", enabled: true);
+
+        var entries = await _repository.GetDownloadBlocklistEntriesAsync(CancellationToken.None);
+
+        Assert.Equal("/covers/blocked.jpg", entries.Single(entry => entry.Value == "Blocked Song").ArtworkUrl);
+        Assert.Equal("/artists/blocked.jpg", entries.Single(entry => entry.Value == "Blocked Artist").ArtworkUrl);
+        Assert.Equal("/covers/blocked.jpg", entries.Single(entry => entry.Value == "Blocked Album").ArtworkUrl);
+        Assert.Null(entries.Single(entry => entry.Value == "Unknown Song").ArtworkUrl);
+    }
+
+    private async Task ExecuteSqlAsync(string sql)
+    {
+        await using var connection = new SqliteConnection($"Data Source={Path.Join(_tempRoot, "library.db")}");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync();
     }
 
     [Fact]

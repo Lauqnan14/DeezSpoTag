@@ -875,7 +875,15 @@ public sealed record PlaylistWatchIgnoredTrackDto(
     string SourceId,
     string PlaylistName,
     string TrackSourceId,
-    string? Isrc);
+    string? Isrc)
+{
+    /// <summary>Title recorded on the watch-track row when the candidate cache has no entry.</summary>
+    public string? FallbackTitle { get; init; }
+    public string? FallbackArtist { get; init; }
+    public string? FallbackAlbum { get; init; }
+    /// <summary>Remote cover URL or local album-cover path recorded for the watch track.</summary>
+    public string? FallbackArtworkUrl { get; init; }
+}
 
 public sealed record PlaylistWatchBlockedTrackDto(
     string Source,
@@ -885,7 +893,11 @@ public sealed record PlaylistWatchBlockedTrackDto(
     string Title,
     string Artist,
     string Album,
-    string Isrc);
+    string Isrc)
+{
+    /// <summary>Remote cover URL or local album-cover path for the blocked track.</summary>
+    public string? ArtworkUrl { get; init; }
+}
 
 public sealed record PlaylistWatchlistMetadataInput(
     string? Name,
@@ -1371,7 +1383,11 @@ public sealed record DownloadBlocklistEntryDto(
     string Field,
     string Value,
     bool Enabled,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt)
+{
+    /// <summary>Local artwork path resolved from the library for this blocked item, when available.</summary>
+    public string? ArtworkUrl { get; init; }
+}
 
 public sealed record DownloadBlocklistMatchDto(string Field, string Value);
 
